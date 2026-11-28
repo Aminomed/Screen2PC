@@ -262,7 +262,16 @@ void D3D11Renderer::SetColorConfig(const MonitorColorConfig& cfg) {
     }
     if (clamped != m_colorConfig) {
         m_colorConfig = clamped;
+        m_colorCbDirty = true;
         m_needRepaint.store(true);
+    }
+}
+
+void D3D11Renderer::SetSmoothVSync(bool enabled) {
+    bool prev = m_smoothVSync.exchange(enabled, std::memory_order_relaxed);
+    if (prev != enabled) {
+        m_needRepaint.store(true, std::memory_order_release);
+        SignalWake();
     }
 }
 
@@ -600,12 +609,17 @@ void D3D11Renderer::Destroy() {
         m_hudSrv.Reset();
         m_hudTex.Reset();
         m_hudLastKey.clear();
-        m_nv12UvSrv.Reset();
-        m_nv12YSrv.Reset();
-        m_nv12Tex.Reset();
+        for (int i = 0; i < 2; ++i) {
+            m_nv12UvSrv[i].Reset();
+            m_nv12YSrv[i].Reset();
+            m_nv12Tex[i].Reset();
+        }
+        m_nv12ReadIdx.store(0, std::memory_order_relaxed);
         m_frameSrv.Reset();
         m_frameTex.Reset();
+        m_colorCbOverlay.Reset();
         m_colorCb.Reset();
+        m_colorCbDirty = true;
         m_quadCb.Reset();
         m_alphaBlend.Reset();
         m_sampler.Reset();
@@ -723,6 +737,8 @@ bool D3D11Renderer::CreateDeviceAndShaders() {
     ccbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     ccbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(m_device->CreateBuffer(&ccbd, nullptr, &m_colorCb))) return false;
+    if (FAILED(m_device->CreateBuffer(&ccbd, nullptr, &m_colorCbOverlay))) return false;
+    m_colorCbDirty = true;
 
     CreateDefaultCursorTexture();
     return true;
@@ -895,6 +911,7 @@ bool D3D11Renderer::CreateSwapChain(uint32_t w, uint32_t h) {
         return false;
     }
 
+    m_colorCbDirty = true;
     Logger::Instance().Info("RND-CLR",
         L"Monitor #" + std::to_wstring(m_monitorIndex + 1) +
         (m_hdrSwapChain
@@ -921,6 +938,7 @@ void D3D11Renderer::RebuildSwapChainIfNeeded() {
     bool monitorChangedHdr = (hdrInfo.isHdr != m_monitorIsHdr) || (wantHdr != m_hdrSwapChain);
     m_monitorIsHdr = hdrInfo.isHdr;
     m_osSdrWhiteScale = hdrInfo.sdrWhiteScale;
+    m_colorCbDirty = true;
 
     if (monitorChangedHdr) {
         CreateSwapChain(m_winWidth, m_winHeight);
@@ -961,9 +979,12 @@ bool D3D11Renderer::EnsureFrameTexture(uint32_t width, uint32_t height) {
     UpdateTitle();
     m_frameSrv.Reset();
     m_frameTex.Reset();
-    m_nv12UvSrv.Reset();
-    m_nv12YSrv.Reset();
-    m_nv12Tex.Reset();
+    for (int i = 0; i < 2; ++i) {
+        m_nv12UvSrv[i].Reset();
+        m_nv12YSrv[i].Reset();
+        m_nv12Tex[i].Reset();
+    }
+    m_nv12ReadIdx.store(0, std::memory_order_relaxed);
     m_frameIsNv12.store(false);
 
     D3D11_TEXTURE2D_DESC td{};
@@ -990,18 +1011,22 @@ bool D3D11Renderer::EnsureFrameTexture(uint32_t width, uint32_t height) {
     nvd.SampleDesc.Count = 1;
     nvd.Usage = D3D11_USAGE_DEFAULT;
     nvd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (SUCCEEDED(m_device->CreateTexture2D(&nvd, nullptr, &m_nv12Tex)) && m_nv12Tex) {
-        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
-        yDesc.Format = DXGI_FORMAT_R8_UNORM;
-        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        yDesc.Texture2D.MipLevels = 1;
-        m_device->CreateShaderResourceView(m_nv12Tex.Get(), &yDesc, &m_nv12YSrv);
 
-        D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
-        uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
-        uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        uvDesc.Texture2D.MipLevels = 1;
-        m_device->CreateShaderResourceView(m_nv12Tex.Get(), &uvDesc, &m_nv12UvSrv);
+    D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
+    yDesc.Format = DXGI_FORMAT_R8_UNORM;
+    yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    yDesc.Texture2D.MipLevels = 1;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
+    uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    uvDesc.Texture2D.MipLevels = 1;
+
+    for (int i = 0; i < 2; ++i) {
+        if (SUCCEEDED(m_device->CreateTexture2D(&nvd, nullptr, &m_nv12Tex[i])) && m_nv12Tex[i]) {
+            m_device->CreateShaderResourceView(m_nv12Tex[i].Get(), &yDesc, &m_nv12YSrv[i]);
+            m_device->CreateShaderResourceView(m_nv12Tex[i].Get(), &uvDesc, &m_nv12UvSrv[i]);
+        }
     }
 
     return true;
@@ -1125,6 +1150,12 @@ void D3D11Renderer::MarkGpuFrameUpdated(bool isNv12) {
     m_frameIsNv12.store(isNv12, std::memory_order_release);
     m_hasPendingWork.store(true, std::memory_order_release);
     SignalWake();
+}
+
+void D3D11Renderer::SwapNv12BuffersAndMarkUpdated() {
+    uint32_t cur = m_nv12ReadIdx.load(std::memory_order_relaxed);
+    m_nv12ReadIdx.store(1u - cur, std::memory_order_release);
+    MarkGpuFrameUpdated(true);
 }
 
 void D3D11Renderer::UploadCpuBgra(const uint8_t* bgra,
@@ -1618,9 +1649,23 @@ void D3D11Renderer::Present() {
         RebuildSwapChainIfNeeded();
         if (!m_context || !m_swapChain || !m_rtv || !m_frameSrv) return;
 
-        const float clearHdr[4] = { 0.0004f, 0.0004f, 0.0008f, 1.0f };
-        const float clearSdr[4] = { 0.02f, 0.02f, 0.03f, 1.0f };
-        m_context->ClearRenderTargetView(m_rtv.Get(), m_hdrSwapChain ? clearHdr : clearSdr);
+        float winAspect = static_cast<float>(m_winWidth) / static_cast<float>(std::max<uint32_t>(1, m_winHeight));
+        float srcAspect = static_cast<float>(m_srcWidth) / static_cast<float>(std::max<uint32_t>(1, m_srcHeight));
+        float drawW = 2.0f, drawH = 2.0f, offX = -1.0f, offY = 1.0f;
+        if (winAspect > srcAspect) {
+            drawW = 2.0f * (srcAspect / winAspect);
+            offX = -drawW * 0.5f;
+        } else if (srcAspect > winAspect) {
+            drawH = 2.0f * (winAspect / srcAspect);
+            offY = drawH * 0.5f;
+        }
+
+        // Skip full-screen 16-bit HDR backbuffer clear when the video quad covers 100% of pixels
+        if (drawW < 1.999f || drawH < 1.999f) {
+            const float clearHdr[4] = { 0.0004f, 0.0004f, 0.0008f, 1.0f };
+            const float clearSdr[4] = { 0.02f, 0.02f, 0.03f, 1.0f };
+            m_context->ClearRenderTargetView(m_rtv.Get(), m_hdrSwapChain ? clearHdr : clearSdr);
+        }
         m_context->OMSetRenderTargets(1, m_rtv.GetAddressOf(), nullptr);
 
         D3D11_VIEWPORT vp{};
@@ -1634,31 +1679,32 @@ void D3D11Renderer::Present() {
         m_context->VSSetShader(m_vs.Get(), nullptr, 0);
         m_context->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
 
-        float winAspect = static_cast<float>(m_winWidth) / static_cast<float>(std::max<uint32_t>(1, m_winHeight));
-        float srcAspect = static_cast<float>(m_srcWidth) / static_cast<float>(std::max<uint32_t>(1, m_srcHeight));
-        float drawW = 2.0f, drawH = 2.0f, offX = -1.0f, offY = 1.0f;
-        if (winAspect > srcAspect) {
-            drawW = 2.0f * (srcAspect / winAspect);
-            offX = -drawW * 0.5f;
-        } else if (srcAspect > winAspect) {
-            drawH = 2.0f * (winAspect / srcAspect);
-            offY = drawH * 0.5f;
-        }
-
-        auto uploadColor = [&](bool isCursor) {
-            if (!m_colorCb) return;
+        // Update cached color constant buffers ONLY when color config, HDR mode, or white scale changes
+        if (m_colorCbDirty && m_colorCb && m_colorCbOverlay) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if (SUCCEEDED(m_context->Map(m_colorCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                ColorShaderConstants cb = ComputeColorShaderConstants(m_colorConfig, m_hdrSwapChain, m_osSdrWhiteScale, isCursor);
+                ColorShaderConstants cb = ComputeColorShaderConstants(m_colorConfig, m_hdrSwapChain, m_osSdrWhiteScale, false);
                 std::memcpy(mapped.pData, &cb, sizeof(cb));
                 m_context->Unmap(m_colorCb.Get(), 0);
-                m_context->PSSetConstantBuffers(1, 1, m_colorCb.GetAddressOf());
+            }
+            if (SUCCEEDED(m_context->Map(m_colorCbOverlay.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                ColorShaderConstants cb = ComputeColorShaderConstants(m_colorConfig, m_hdrSwapChain, m_osSdrWhiteScale, true);
+                std::memcpy(mapped.pData, &cb, sizeof(cb));
+                m_context->Unmap(m_colorCbOverlay.Get(), 0);
+            }
+            m_colorCbDirty = false;
+        }
+
+        auto bindColorCb = [&](bool isCursor) {
+            ID3D11Buffer* cb = isCursor ? m_colorCbOverlay.Get() : m_colorCb.Get();
+            if (cb) {
+                m_context->PSSetConstantBuffers(1, 1, &cb);
             }
         };
 
         auto drawQuad = [&](float x, float y, float w, float h, ID3D11ShaderResourceView* srv, bool blend, bool isCursor) {
             if (!m_quadCb) return;
-            uploadColor(isCursor);
+            bindColorCb(isCursor);
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if (SUCCEEDED(m_context->Map(m_quadCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                 QuadCB cb{ x, y, w, h };
@@ -1673,10 +1719,11 @@ void D3D11Renderer::Present() {
             }
         };
 
+        const uint32_t readIdx = m_nv12ReadIdx.load(std::memory_order_acquire);
         const bool useNv12 = m_frameIsNv12.load(std::memory_order_acquire) &&
-                             m_psNv12 && m_nv12YSrv && m_nv12UvSrv;
+                             m_psNv12 && m_nv12YSrv[readIdx] && m_nv12UvSrv[readIdx];
         if (useNv12 && m_quadCb) {
-            uploadColor(false);
+            bindColorCb(false);
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if (SUCCEEDED(m_context->Map(m_quadCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                 QuadCB cb{ offX, offY, drawW, drawH };
@@ -1684,7 +1731,7 @@ void D3D11Renderer::Present() {
                 m_context->Unmap(m_quadCb.Get(), 0);
                 m_context->VSSetConstantBuffers(0, 1, m_quadCb.GetAddressOf());
                 m_context->PSSetShader(m_psNv12.Get(), nullptr, 0);
-                ID3D11ShaderResourceView* srvs[2] = { m_nv12YSrv.Get(), m_nv12UvSrv.Get() };
+                ID3D11ShaderResourceView* srvs[2] = { m_nv12YSrv[readIdx].Get(), m_nv12UvSrv[readIdx].Get() };
                 m_context->PSSetShaderResources(0, 2, srvs);
                 m_context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
                 m_context->Draw(4, 0);
@@ -1715,13 +1762,14 @@ void D3D11Renderer::Present() {
         }
 
         scToPresent = m_swapChain;
-        if (m_allowTearing && m_useTearingOnPresent) {
+        if (!m_smoothVSync.load(std::memory_order_relaxed) && m_allowTearing && m_useTearingOnPresent) {
             presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
         }
     }
 
     // Never hold m_gpuMutex across IDXGISwapChain::Present()
-    HRESULT hr = scToPresent->Present(0, presentFlags);
+    const UINT syncInterval = m_smoothVSync.load(std::memory_order_relaxed) ? 1u : 0u;
+    HRESULT hr = scToPresent->Present(syncInterval, presentFlags);
     if (hr == DXGI_ERROR_INVALID_CALL && (presentFlags & DXGI_PRESENT_ALLOW_TEARING) != 0) {
         Logger::Instance().Warn("RND-D3D", L"DXGI_PRESENT_ALLOW_TEARING returned DXGI_ERROR_INVALID_CALL; falling back to standard flip Present.");
         m_useTearingOnPresent = false;
@@ -1759,12 +1807,17 @@ bool D3D11Renderer::RecreateDeviceAndResources() {
     m_hudSrv.Reset();
     m_hudTex.Reset();
     m_hudLastKey.clear();
-    m_nv12UvSrv.Reset();
-    m_nv12YSrv.Reset();
-    m_nv12Tex.Reset();
+    for (int i = 0; i < 2; ++i) {
+        m_nv12UvSrv[i].Reset();
+        m_nv12YSrv[i].Reset();
+        m_nv12Tex[i].Reset();
+    }
+    m_nv12ReadIdx.store(0, std::memory_order_relaxed);
     m_frameSrv.Reset();
     m_frameTex.Reset();
+    m_colorCbOverlay.Reset();
     m_colorCb.Reset();
+    m_colorCbDirty = true;
     m_quadCb.Reset();
     m_alphaBlend.Reset();
     m_sampler.Reset();

@@ -175,6 +175,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"HevcGOPSize", MakeInt64(300));
         setProp(L"HevcGOPSPerIDR", MakeInt64(1));
         setProp(L"HevcSlicesPerFrame", MakeInt64(1));
+        setProp(L"HevcEnableVBAQ", MakeBool(true));
         setProp(L"HevcQueryTimeout", MakeInt64(8));
     } else {
         setProp(L"Usage", MakeInt64(kAvcUsageUltraLowLatency));
@@ -196,6 +197,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"HeaderInsertionSpacing", MakeInt64(300));
         setProp(L"IDRPeriod", MakeInt64(300));
         setProp(L"SlicesPerFrame", MakeInt64(1));
+        setProp(L"EnableVBAQ", MakeBool(true));
         setProp(L"QueryTimeout", MakeInt64(8));
     }
 
@@ -365,6 +367,8 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
     if (!m_directVpWrite) {
         m_context->CopyResource(m_amfTextures[slot], m_vpNv12Tex.Get());
     }
+    // Kick off BGRA->NV12 conversion on the Radeon iGPU immediately before SubmitInput
+    m_context->Flush();
 
     AMFSurface* surf = m_amfSurfaces[slot];
     const amf_pts pts = static_cast<amf_pts>((m_frameCounter++ * 10000000ULL) / m_fps);
@@ -385,7 +389,7 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
     for (int retry = 0; retry < 30; ++retry) {
         res = m_encoder->pVtbl->SubmitInput(m_encoder, reinterpret_cast<AMFData*>(surf));
         if (res != AMF_INPUT_FULL) break;
-        Sleep(1);
+        if (retry < 4) SwitchToThread(); else Sleep(1);
     }
     if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
         return false;
@@ -396,7 +400,7 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
         res = m_encoder->pVtbl->QueryOutput(m_encoder, &outData);
         if (outData != nullptr) break;
         if (res != AMF_REPEAT && res != AMF_OK) break;
-        Sleep(1);
+        if (poll < 4) SwitchToThread(); else Sleep(1);
     }
     if (!outData) {
         return false;
@@ -436,7 +440,7 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
                 outAnnexB.swap(combined);
             }
 
-            if (m_codec == CodecType::H264) {
+            if (m_codec == CodecType::H264 && outIsKeyframe) {
                 EnsureLowLatencyH264Stream(outAnnexB);
             }
             ok = !outAnnexB.empty();

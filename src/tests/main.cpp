@@ -22,6 +22,7 @@
 #include "../common/Autostart.h"
 #include "../common/BitratePresets.h"
 #include "../common/ColorProfile.h"
+#include "../common/NvdecDecoder.h"
 #include "../common/Pairing.h"
 #include "../common/Updater.h"
 #include "../common/Protocol.h"
@@ -1925,6 +1926,81 @@ void TestRemoteConnectProtocolAndIdentity() {
     std::cout << "[PASS] TestRemoteConnectProtocolAndIdentity\n";
 }
 
+void TestPhase123NvdecPacingAndNonBlockingUdp() {
+    // 1. NvdecDecoder graceful fallback when D3D11 device or nvcuvid.dll is unavailable
+    s2p::NvdecDecoder nvdec;
+    CHECK(!nvdec.Initialize(nullptr, nullptr, 1920, 1080, s2p::CodecType::H264),
+          "NvdecDecoder must reject null D3D11 device");
+    CHECK(!nvdec.IsInitialized(), "NvdecDecoder must remain uninitialized after failed init");
+
+    // 2. Phase-locked QPC pacing cadence & idle re-anchor
+    const int64_t interval = 166; // ~16.6 ms in 10kHz ticks
+    int64_t t1 = s2p::AdvancePhaseLockedPacingQpc(0, 1000, interval, 20);
+    CHECK(t1 == 1166, "Initial phase-locked anchor mismatch");
+    int64_t t2 = s2p::AdvancePhaseLockedPacingQpc(t1, 1170, interval, 20); // 4 ticks late -> stays on grid!
+    CHECK(t2 == 1332, "Phase-locked cadence drifted instead of staying on grid");
+    int64_t t3 = s2p::AdvancePhaseLockedPacingQpc(t2, 1334, interval, 200); // workPace > interval
+    CHECK(t3 == 1532, "Work-pace clamp mismatch");
+    int64_t tIdle = s2p::AdvancePhaseLockedPacingQpc(t3, 5000, interval, 20); // idle gap > 2 intervals
+    CHECK(tIdle == 5166, "Idle re-anchor mismatch");
+
+    // 3. Non-blocking UdpSocket zero-select drain
+    s2p::UdpSocket rx, tx;
+    CHECK(rx.Bind(0) && rx.SetNonBlocking(true), "UdpSocket SetNonBlocking failed");
+    CHECK(tx.Bind(0), "TX UdpSocket Bind failed");
+
+    sockaddr_in rxAddr{};
+    int rxAddrLen = sizeof(rxAddr);
+    CHECK(getsockname(rx.Handle(), reinterpret_cast<sockaddr*>(&rxAddr), &rxAddrLen) == 0,
+          "getsockname failed on non-blocking UDP socket");
+    uint16_t rxPort = ntohs(rxAddr.sin_port);
+
+    uint8_t buf[64]{};
+    std::string peerIp;
+    uint16_t peerPort = 0;
+    CHECK(rx.RecvFrom(buf, sizeof(buf), peerIp, peerPort, -1) == 0,
+          "Non-blocking RecvFrom(-1) must return 0 immediately when empty");
+
+    const char msg[] = "S2P_NBUDP";
+    CHECK(tx.SendTo("127.0.0.1", rxPort, msg, sizeof(msg)), "Loopback UDP SendTo failed");
+    int got = 0;
+    for (int i = 0; i < 20 && got <= 0; ++i) {
+        got = rx.RecvFrom(buf, sizeof(buf), peerIp, peerPort, -1);
+        if (got <= 0) Sleep(2);
+    }
+    CHECK(got == static_cast<int>(sizeof(msg)) && std::memcmp(buf, msg, sizeof(msg)) == 0,
+          "Non-blocking RecvFrom(-1) did not receive loopback UDP packet");
+    CHECK(rx.RecvFrom(buf, sizeof(buf), peerIp, peerPort, -1) == 0,
+          "Non-blocking RecvFrom(-1) must return 0 again after draining");
+
+    // 4. Zero-alloc H264Decoder multi-frame reuse sanity
+    s2p::H264Encoder enc;
+    s2p::H264Decoder dec;
+    CHECK(enc.Init(nullptr, nullptr, 320, 180, 30, 15, false, s2p::CodecType::H264),
+          "Software H264Encoder 30 FPS init failed");
+    CHECK(dec.Init(nullptr, nullptr, 320, 180, false, 30, s2p::CodecType::H264),
+          "Software H264Decoder 30 FPS init failed");
+    CHECK(!dec.IsNvdecActive(), "Software H264Decoder must not report NVDEC active");
+
+    std::vector<uint8_t> frame(320 * 180 * 4, 0x80);
+    std::vector<uint8_t> annexB;
+    std::vector<uint8_t> decodedBgra;
+    int decodedCount = 0;
+    for (uint32_t f = 0; f < 10; ++f) {
+        frame[f * 16] = static_cast<uint8_t>(f * 25);
+        bool isKey = false;
+        if (enc.EncodeBgra(frame.data(), 320 * 4, f * 33333ULL, annexB, isKey) && !annexB.empty()) {
+            uint32_t ow = 0, oh = 0;
+            if (dec.Decode(annexB.data(), annexB.size(), f * 33333ULL, nullptr, &decodedBgra, &ow, &oh)) {
+                ++decodedCount;
+            }
+        }
+    }
+    CHECK(decodedCount >= 3, "Zero-alloc H264Decoder failed to decode multiple frames");
+
+    std::cout << "[PASS] TestPhase123NvdecPacingAndNonBlockingUdp\n";
+}
+
 } // namespace
 
 int main() {
@@ -1955,6 +2031,7 @@ int main() {
     TestAmfFallbackAndHevcHeaders();
     TestVddDeterministicGuid();
     TestRemoteConnectProtocolAndIdentity();
+    TestPhase123NvdecPacingAndNonBlockingUdp();
 
     CoUninitialize();
 

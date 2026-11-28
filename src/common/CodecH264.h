@@ -15,10 +15,13 @@ struct IMFTransform;
 struct IMFMediaEventGenerator;
 struct IMFDXGIDeviceManager;
 struct ICodecAPI;
+struct IMFSample;
+struct IMFMediaBuffer;
 
 namespace s2p {
 
 class AmfEncoder;
+class NvdecDecoder;
 
 class H264Encoder {
 public:
@@ -140,6 +143,7 @@ public:
     void Shutdown();
     bool IsInitialized() const { return m_initialized; }
     bool IsHardwareDxva() const { return m_dxvaEnabled; }
+    bool IsNvdecActive() const { return m_isNvdec; }
     CodecType ActiveCodec() const { return m_codec; }
     bool WasLastCallNeedMoreInput() const { return m_lastNeedMoreInput; }
 
@@ -184,14 +188,20 @@ private:
     bool m_initialized = false;
     bool m_mfStarted = false;
     bool m_dxvaEnabled = false;
+    bool m_isNvdec = false;
     bool m_lastNeedMoreInput = false;
     bool m_mftProvidesOutputSamples = false;
     DWORD m_outputBufferSize = 0;
+
+    std::unique_ptr<NvdecDecoder> m_nvdec;
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> m_dxgiMgr;
     Microsoft::WRL::ComPtr<IMFTransform> m_mft;
+    Microsoft::WRL::ComPtr<IMFSample> m_reusableSample;
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> m_reusableBuffer;
+    DWORD m_reusableBufferCap = 0;
 
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> m_videoDev;
     Microsoft::WRL::ComPtr<ID3D11VideoContext> m_videoCtx;

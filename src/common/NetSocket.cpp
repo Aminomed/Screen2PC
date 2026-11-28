@@ -439,6 +439,13 @@ bool UdpSocket::SetBufferSizes(int sndBufBytes, int rcvBufBytes) {
     return ok;
 }
 
+bool UdpSocket::SetNonBlocking(bool nonBlocking) {
+    SOCKET s = m_sock.load();
+    if (s == INVALID_SOCKET) return false;
+    u_long mode = nonBlocking ? 1UL : 0UL;
+    return ioctlsocket(s, FIONBIO, &mode) == 0;
+}
+
 int UdpSocket::WaitReadable(int timeoutMs) {
     SOCKET s = m_sock.load();
     if (s == INVALID_SOCKET) return -1;

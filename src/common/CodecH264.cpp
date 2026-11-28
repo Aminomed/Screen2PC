@@ -1,5 +1,6 @@
 #include "CodecH264.h"
 #include "AmfEncoder.h"
+#include "NvdecDecoder.h"
 #include "Logger.h"
 #include "Protocol.h"
 #include <d3d11_1.h>
@@ -1072,6 +1073,15 @@ H264Decoder::~H264Decoder() {
 }
 
 void H264Decoder::Shutdown() {
+    if (m_nvdec) {
+        m_nvdec->Shutdown();
+        m_nvdec.reset();
+    }
+    m_isNvdec = false;
+    m_reusableSample.Reset();
+    m_reusableBuffer.Reset();
+    m_reusableBufferCap = 0;
+
     if (m_mft) {
         m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
@@ -1140,6 +1150,19 @@ bool H264Decoder::Init(ID3D11Device* d3dDevice,
     m_decodedStride = width;
     m_device = d3dDevice;
     m_context = d3dCtx;
+
+    // Prefer Direct Nvidia NVDEC (nvcuvid.dll) when available on Nvidia GPUs:
+    // zero Media Foundation MFT overhead, 0-frame display delay, and no MS Store HEVC extension needed.
+    if (allowHardware && d3dDevice && d3dCtx) {
+        auto nvdec = std::make_unique<NvdecDecoder>();
+        if (nvdec->Initialize(d3dDevice, d3dCtx, width, height, m_codec)) {
+            m_nvdec = std::move(nvdec);
+            m_isNvdec = true;
+            m_dxvaEnabled = true;
+            m_initialized = true;
+            return true;
+        }
+    }
 
     HRESULT hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) {
@@ -1475,41 +1498,70 @@ bool H264Decoder::Decode(const uint8_t* annexBData,
                          bool* outDecodedToNv12) {
     m_lastNeedMoreInput = false;
     if (outDecodedToNv12) *outDecodedToNv12 = false;
-    if (!m_initialized || !m_mft || !annexBData || dataSize == 0 || dataSize > kMaxFrameBytes) return false;
+    if (!m_initialized || !annexBData || dataSize == 0 || dataSize > kMaxFrameBytes) return false;
+
+    if (m_isNvdec && m_nvdec) {
+        if (m_nvdec->Decode(annexBData, dataSize, timestampUs,
+                            outNv12Texture, outBgraCpu, outWidth, outHeight, outDecodedToNv12)) {
+            m_width = m_nvdec->Width();
+            m_height = m_nvdec->Height();
+            return true;
+        }
+        m_lastNeedMoreInput = true;
+        return false;
+    }
+
+    if (!m_mft) return false;
 
     std::vector<uint8_t> patched;
     const uint8_t* inputPtr = annexBData;
-    // Patch SPS NALUs if present so decoder uses 0-frame reorder buffer
-    for (size_t i = 0; i + 5 < std::min<size_t>(dataSize, 256); ++i) {
-        if (annexBData[i] == 0 && annexBData[i + 1] == 0 &&
-            (annexBData[i + 2] == 1 || (annexBData[i + 2] == 0 && annexBData[i + 3] == 1))) {
-            size_t hdr = (annexBData[i + 2] == 1) ? (i + 3) : (i + 4);
-            if (hdr < dataSize && (annexBData[hdr] & 0x1F) == 7) {
-                patched.assign(annexBData, annexBData + dataSize);
-                EnsureLowLatencyH264Stream(patched);
-                inputPtr = patched.data();
-                break;
+    // Patch H.264 SPS NALUs if present so decoder uses 0-frame reorder buffer (never run on HEVC!)
+    if (m_codec == CodecType::H264) {
+        for (size_t i = 0; i + 5 < std::min<size_t>(dataSize, 256); ++i) {
+            if (annexBData[i] == 0 && annexBData[i + 1] == 0 &&
+                (annexBData[i + 2] == 1 || (annexBData[i + 2] == 0 && annexBData[i + 3] == 1))) {
+                size_t hdr = (annexBData[i + 2] == 1) ? (i + 3) : (i + 4);
+                if (hdr < dataSize && (annexBData[hdr] & 0x1F) == 7) {
+                    patched.assign(annexBData, annexBData + dataSize);
+                    EnsureLowLatencyH264Stream(patched);
+                    inputPtr = patched.data();
+                    break;
+                }
             }
         }
     }
 
-    Microsoft::WRL::ComPtr<IMFMediaBuffer> inBuf;
-    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(dataSize), &inBuf))) return false;
+    const DWORD neededBytes = static_cast<DWORD>(dataSize);
+    if (!m_reusableBuffer || m_reusableBufferCap < neededBytes) {
+        DWORD allocCap = std::max<DWORD>(neededBytes, std::max<DWORD>(262144u, m_reusableBufferCap * 2u));
+        m_reusableBuffer.Reset();
+        if (FAILED(MFCreateMemoryBuffer(allocCap, &m_reusableBuffer)) || !m_reusableBuffer) {
+            m_reusableBufferCap = 0;
+            return false;
+        }
+        m_reusableBufferCap = allocCap;
+        if (m_reusableSample) {
+            m_reusableSample->RemoveAllBuffers();
+            m_reusableSample->AddBuffer(m_reusableBuffer.Get());
+        }
+    }
+    if (!m_reusableSample) {
+        if (FAILED(MFCreateSample(&m_reusableSample)) || !m_reusableSample) return false;
+        m_reusableSample->AddBuffer(m_reusableBuffer.Get());
+    }
+
     BYTE* ptr = nullptr;
-    if (FAILED(inBuf->Lock(&ptr, nullptr, nullptr)) || !ptr) return false;
+    if (FAILED(m_reusableBuffer->Lock(&ptr, nullptr, nullptr)) || !ptr) return false;
     std::memcpy(ptr, inputPtr, dataSize);
-    inBuf->Unlock();
-    inBuf->SetCurrentLength(static_cast<DWORD>(dataSize));
+    m_reusableBuffer->Unlock();
+    m_reusableBuffer->SetCurrentLength(neededBytes);
 
-    Microsoft::WRL::ComPtr<IMFSample> sample;
-    if (FAILED(MFCreateSample(&sample))) return false;
-    sample->AddBuffer(inBuf.Get());
-    sample->SetSampleTime(static_cast<LONGLONG>(timestampUs) * 10);
+    m_reusableSample->SetSampleTime(static_cast<LONGLONG>(timestampUs) * 10);
 
-    HRESULT hr = m_mft->ProcessInput(0, sample.Get(), 0);
+    HRESULT hr = m_mft->ProcessInput(0, m_reusableSample.Get(), 0);
     if (hr == MF_E_NOTACCEPTING) {
         DrainOutputs(outBgraTexture, outBgraCpu, outWidth, outHeight, outNv12Texture, outDecodedToNv12);
-        hr = m_mft->ProcessInput(0, sample.Get(), 0);
+        hr = m_mft->ProcessInput(0, m_reusableSample.Get(), 0);
     }
     if (FAILED(hr)) return false;
 

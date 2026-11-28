@@ -125,6 +125,8 @@ public:
     bool IsKvmEnabled() const { return m_kvmEnabled.load(); }
     void SetStreamHudEnabled(bool enabled);
     bool IsStreamHudEnabled() const { return m_streamHudEnabled.load(); }
+    void SetSmoothVSync(bool enabled);
+    bool IsSmoothVSync() const { return m_smoothVSync.load(); }
     void SetKvmMouseSpeedPct(uint32_t pct);
     uint32_t GetKvmMouseSpeedPct() const { return m_kvmMouseSpeedPct.load(); }
     void SetKvmScrollSpeedPct(uint32_t pct);
@@ -183,6 +185,7 @@ private:
     std::atomic<bool> m_clipboardEnabled{true};
     std::atomic<bool> m_kvmEnabled{true};
     std::atomic<bool> m_streamHudEnabled{true};
+    std::atomic<bool> m_smoothVSync{false};
     std::atomic<uint32_t> m_kvmMouseSpeedPct{150};
     std::atomic<uint32_t> m_kvmScrollSpeedPct{200};
 

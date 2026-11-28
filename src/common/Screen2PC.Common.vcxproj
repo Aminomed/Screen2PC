@@ -79,6 +79,7 @@
     <ClInclude Include="Lang.h" />
     <ClInclude Include="AmfMinimal.h" />
     <ClInclude Include="AmfEncoder.h" />
+    <ClInclude Include="NvdecDecoder.h" />
     <ClInclude Include="UdpVideoFec.h" />
   </ItemGroup>
   <ItemGroup>
@@ -95,6 +96,7 @@
     <ClCompile Include="Updater.cpp" />
     <ClCompile Include="UiTheme.cpp" />
     <ClCompile Include="AmfEncoder.cpp" />
+    <ClCompile Include="NvdecDecoder.cpp" />
     <ClCompile Include="UdpVideoFec.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -2287,11 +2287,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 ++windowEncodeCount;
                 smoothedEncMs = (smoothedEncMs <= 0.0) ? encMs : (smoothedEncMs * 0.75 + encMs * 0.25);
 
-                // Adaptive pacing: never run faster than the Surface iGPU/CPU + Wi-Fi can drain without queuing
-                const int64_t intervalQpc = std::max<int64_t>(1, (qpcFreq * 9) / (static_cast<int64_t>(effFps) * 10));
+                // Phase-locked adaptive pacing: steady inter-frame cadence without queuing ahead of GPU/Wi-Fi
+                const int64_t intervalQpc = std::max<int64_t>(1, (qpcFreq * 97) / (static_cast<int64_t>(effFps) * 100));
                 const double pacingMs = std::max(smoothedEncMs, smoothedSendMs) * 1.05;
                 const int64_t workPaceQpc = static_cast<int64_t>((pacingMs * static_cast<double>(qpcFreq)) / 1000.0);
-                nextEncodeQpc = nowQpc + std::max(intervalQpc, workPaceQpc);
+                nextEncodeQpc = AdvancePhaseLockedPacingQpc(nextEncodeQpc, nowQpc, intervalQpc, workPaceQpc);
             }
 
             if (encodeOk && !encodedPayload.empty()) {

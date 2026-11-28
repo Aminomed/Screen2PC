@@ -483,6 +483,17 @@ void ReceiverEngine::SetStreamHudEnabled(bool enabled) {
     }
 }
 
+void ReceiverEngine::SetSmoothVSync(bool enabled) {
+    m_smoothVSync.store(enabled);
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetSmoothVSync(enabled);
+        }
+    }
+}
+
 bool ReceiverEngine::Start(bool startFullscreen) {
     Stop();
     m_stop = false;
@@ -954,6 +965,7 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
         const uint16_t udpVideoPort = static_cast<uint16_t>(kPortVideoUdpBase + i);
         if (w->videoUdpSock.Bind(udpVideoPort)) {
             w->videoUdpSock.SetBufferSizes(256 * 1024, 8 * 1024 * 1024);
+            w->videoUdpSock.SetNonBlocking(true);
         } else {
             Logger::Instance().Warn("RCV-STRM", L"Could not bind video UDP port " + std::to_wstring(udpVideoPort));
         }
@@ -1202,6 +1214,7 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
     bool lastGlobalKvm = m_kvmEnabled.load();
     renderer.SetKvmEnabled(lastGlobalKvm);
     renderer.SetHudVisible(m_streamHudEnabled.load());
+    renderer.SetSmoothVSync(m_smoothVSync.load());
     renderer.SetKvmMouseSpeedPct(m_kvmMouseSpeedPct.load());
     renderer.SetKvmScrollSpeedPct(m_kvmScrollSpeedPct.load());
     renderer.SetKvmCallbacks(
@@ -1321,13 +1334,17 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                     deltaUnionFull = false;
                 }
                 if (pendingGpuCommit) {
-                    {
-                        std::lock_guard<std::mutex> gpuLock(renderer.GpuMutex());
-                        if (renderer.Context()) {
-                            renderer.Context()->Flush();
+                    if (pendingGpuIsNv12) {
+                        renderer.SwapNv12BuffersAndMarkUpdated();
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> gpuLock(renderer.GpuMutex());
+                            if (renderer.Context()) {
+                                renderer.Context()->Flush();
+                            }
                         }
+                        renderer.MarkGpuFrameUpdated(false);
                     }
-                    renderer.MarkGpuFrameUpdated(pendingGpuIsNv12);
                     pendingGpuCommit = false;
                 } else if (pendingCpuH264Commit && !cpuBgra.empty()) {
                     renderer.QueueCpuFrame(cpuBgra.data(), cpuH264W * 4, cpuH264W, cpuH264H);
@@ -1407,19 +1424,33 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                             if (h264.IsInitialized()) {
                                 if (h264.IsHardwareDxva()) {
                                     if (renderer.EnsureFrameTexture(vh.width, vh.height)) {
-                                        ID3D11Texture2D* nv12Target = renderer.HasNv12Pipeline() ? renderer.Nv12Texture() : nullptr;
-                                        decodedOk = h264.Decode(frameData, vh.dataSize, vh.timestampUs,
-                                                                nv12Target ? nullptr : renderer.FrameTexture(),
-                                                                nullptr, &outW, &outH,
-                                                                nv12Target, &decodedToNv12);
+                                        Microsoft::WRL::ComPtr<ID3D11Texture2D> backNv12 =
+                                            renderer.HasNv12Pipeline() ? renderer.BackNv12Texture() : nullptr;
+                                        if (backNv12) {
+                                            // Double-buffered NV12: decode into back buffer WITHOUT holding GpuMutex,
+                                            // so D3D11Renderer::Present() and 1000Hz WM_INPUT never block on video decode!
+                                            gpuLock.unlock();
+                                            decodedOk = h264.Decode(frameData, vh.dataSize, vh.timestampUs,
+                                                                    nullptr, nullptr, &outW, &outH,
+                                                                    backNv12.Get(), &decodedToNv12);
+                                        } else {
+                                            decodedOk = h264.Decode(frameData, vh.dataSize, vh.timestampUs,
+                                                                    renderer.FrameTexture(), nullptr, &outW, &outH,
+                                                                    nullptr, &decodedToNv12);
+                                        }
                                         if (decodedOk) {
                                             pushGpuFrame = true;
                                         }
                                     }
-                                    codecLabel = std::wstring(cname) + (decodedToNv12 ? L" (NVDEC Direct)" : L" (NVDEC/DXVA)");
+                                    if (h264.IsNvdecActive()) {
+                                        codecLabel = std::wstring(cname) + L" (NVDEC Direct)";
+                                    } else {
+                                        codecLabel = std::wstring(cname) + (decodedToNv12 ? L" (DXVA Direct)" : L" (DXVA)");
+                                    }
                                     isDxva = true;
                                     isDirectNv12 = decodedToNv12;
                                 } else {
+                                    gpuLock.unlock();
                                     decodedOk = h264.Decode(frameData, vh.dataSize, vh.timestampUs,
                                                             nullptr, &cpuBgra, &outW, &outH);
                                     if (decodedOk && !cpuBgra.empty()) {
@@ -1438,7 +1469,8 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                                     ++consecutiveH264Fails;
                                     if (!decodedAnyH264 && h264.IsHardwareDxva() && consecutiveH264Fails >= 4) {
                                         Logger::Instance().Warn("RCV-DEC",
-                                            L"DXVA decode failed at runtime; falling back to CPU decoder.");
+                                            L"Hardware decode failed at runtime; falling back to CPU decoder.");
+                                        if (!gpuLock.owns_lock()) gpuLock.lock();
                                         uint32_t fpsHint = w->desiredTargetFps.load();
                                         if (!h264.Init(renderer.Device(), renderer.Context(),
                                                        vh.width, vh.height, false, fpsHint, frameCodec)) {
@@ -1539,8 +1571,7 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
 
             if (w->videoUdpSock.IsValid()) {
                 for (int u = 0; u < 64 && !recvStop && !m_stop && !m_sessionStop && !w->stop; ++u) {
-                    if (w->videoUdpSock.WaitReadable(0) <= 0) break;
-                    int n = w->videoUdpSock.RecvFrom(udpBuf, sizeof(udpBuf), udpPeerIp, udpPeerPort, 0);
+                    int n = w->videoUdpSock.RecvFrom(udpBuf, sizeof(udpBuf), udpPeerIp, udpPeerPort, -1);
                     if (n <= 0) break;
                     VideoFrameHeader uvh{};
                     bool uNeedKey = false;

@@ -63,8 +63,17 @@ public:
     ID3D11Device* Device() const { return m_device.Get(); }
     ID3D11DeviceContext* Context() const { return m_context.Get(); }
     ID3D11Texture2D* FrameTexture() const { return m_frameTex.Get(); }
-    ID3D11Texture2D* Nv12Texture() const { return m_nv12Tex.Get(); }
-    bool HasNv12Pipeline() const { return m_psNv12 != nullptr && m_nv12Tex != nullptr && m_nv12YSrv != nullptr && m_nv12UvSrv != nullptr; }
+    ID3D11Texture2D* BackNv12Texture() const {
+        const uint32_t writeIdx = 1u - m_nv12ReadIdx.load(std::memory_order_acquire);
+        return m_nv12Tex[writeIdx].Get();
+    }
+    ID3D11Texture2D* Nv12Texture() const { return BackNv12Texture(); }
+    bool HasNv12Pipeline() const {
+        return m_psNv12 != nullptr &&
+               m_nv12Tex[0] != nullptr && m_nv12Tex[1] != nullptr &&
+               m_nv12YSrv[0] != nullptr && m_nv12YSrv[1] != nullptr &&
+               m_nv12UvSrv[0] != nullptr && m_nv12UvSrv[1] != nullptr;
+    }
     bool EnsureFrameTexture(uint32_t width, uint32_t height);
 
     void QueueCpuFrame(const uint8_t* bgra,
@@ -88,6 +97,7 @@ public:
                            const uint8_t* shapeData,
                            size_t shapeDataSize);
     void MarkGpuFrameUpdated(bool isNv12 = false);
+    void SwapNv12BuffersAndMarkUpdated();
 
     // Legacy direct calls (Render-thread only)
     void UploadCpuBgra(const uint8_t* bgra,
@@ -118,6 +128,9 @@ public:
     bool IsHdrSwapChain() const { return m_hdrSwapChain; }
     bool IsMonitorHdr() const { return m_monitorIsHdr; }
     float OsSdrWhiteScale() const { return m_osSdrWhiteScale; }
+
+    void SetSmoothVSync(bool enabled);
+    bool IsSmoothVSync() const { return m_smoothVSync.load(std::memory_order_relaxed); }
 
     void SetHudStats(double fps, double mbps, double latencyMs, const std::wstring& codecLabel);
     void SetHudVisible(bool visible);
@@ -231,10 +244,12 @@ private:
     bool m_needSwapChainRebuild = false;
     bool m_allowTearing = false;
     bool m_useTearingOnPresent = true;
+    std::atomic<bool> m_smoothVSync{false};
     UINT m_swapChainFlags = 0;
     HANDLE m_frameLatencyWaitable = nullptr;
     HANDLE m_wakeEvent = nullptr;
     MonitorColorConfig m_colorConfig{};
+    bool m_colorCbDirty = true;
 
     HWND m_hwnd = nullptr;
 
@@ -260,12 +275,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaBlend;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_quadCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_colorCb;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_colorCbOverlay;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_frameTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_frameSrv;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_nv12Tex;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nv12YSrv;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nv12UvSrv;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_nv12Tex[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nv12YSrv[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nv12UvSrv[2];
+    std::atomic<uint32_t> m_nv12ReadIdx{0};
 
     // Cursor overlay
     bool m_cursorVisible = false;

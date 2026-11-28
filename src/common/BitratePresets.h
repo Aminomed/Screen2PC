@@ -158,6 +158,23 @@ inline std::wstring FormatFpsLabel(uint32_t fpsSetting) {
     return std::to_wstring(fpsSetting) + L" FPS";
 }
 
+// Drift-free phase-locked QPC pacing: keeps inter-frame intervals steady instead of
+// accumulating AcquireFrame/encode jitter, while re-anchoring cleanly after idle periods.
+inline int64_t AdvancePhaseLockedPacingQpc(int64_t prevNextQpc,
+                                           int64_t nowQpc,
+                                           int64_t intervalQpc,
+                                           int64_t workPaceQpc) {
+    const int64_t stepQpc = std::max<int64_t>(1, std::max(intervalQpc, workPaceQpc));
+    if (prevNextQpc <= 0 || (nowQpc - prevNextQpc) > (stepQpc * 2)) {
+        return nowQpc + stepQpc;
+    }
+    int64_t candidate = prevNextQpc + stepQpc;
+    if (candidate <= nowQpc) {
+        candidate = nowQpc + stepQpc;
+    }
+    return candidate;
+}
+
 } // namespace s2p
 
 #endif // SCREEN2PC_BITRATE_PRESETS_H
