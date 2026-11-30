@@ -3,8 +3,6 @@
 
 #include <windows.h>
 #include <mmreg.h>
-#include <ks.h>
-#include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
@@ -45,10 +43,12 @@ bool SerializePacket(uint32_t sequence,
 
     AudioPacketHeader hdr{};
     hdr.magic = kAudioUdpMagic;
-    hdr.sequence = sequence;
+    hdr.seq = sequence;
     hdr.sampleRate = sampleRate;
     hdr.channels = channels;
+    hdr.bitsPerSample = 16;
     hdr.frameCount = frameCount;
+    hdr.dataBytes = static_cast<uint16_t>(pcmBytes);
 
     outPacket.resize(sizeof(AudioPacketHeader) + pcmBytes);
     std::memcpy(outPacket.data(), &hdr, sizeof(AudioPacketHeader));
@@ -68,12 +68,13 @@ bool ParsePacket(const uint8_t* data,
     if (outHeader.channels == 0 || outHeader.channels > 2 || outHeader.frameCount == 0 || outHeader.frameCount > 960) {
         return false;
     }
-    if (outHeader.sampleRate < 8000 || outHeader.sampleRate > 192000) {
+    if (outHeader.sampleRate < 8000 || outHeader.sampleRate > 192000 || outHeader.bitsPerSample != 16) {
         return false;
     }
-    const size_t expectedBytes = sizeof(AudioPacketHeader) +
-        static_cast<size_t>(outHeader.frameCount) * outHeader.channels * sizeof(int16_t);
-    if (len < expectedBytes) return false;
+    const size_t expectedPcmBytes = static_cast<size_t>(outHeader.frameCount) * outHeader.channels * sizeof(int16_t);
+    if (outHeader.dataBytes != expectedPcmBytes || len < sizeof(AudioPacketHeader) + expectedPcmBytes) {
+        return false;
+    }
 
     outPcmSamples = reinterpret_cast<const int16_t*>(data + sizeof(AudioPacketHeader));
     return true;
@@ -82,6 +83,11 @@ bool ParsePacket(const uint8_t* data,
 } // namespace AudioCodec
 
 namespace {
+
+// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT ({00000003-0000-0010-8000-00aa00389b71})
+constexpr GUID kSubFormatIeeeFloat = {
+    0x00000003u, 0x0000u, 0x0010u, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
 
 inline int16_t FloatToPcm16(float v) {
     float c = std::clamp(v, -1.0f, 1.0f);
@@ -94,7 +100,7 @@ bool IsFloatFormat(const WAVEFORMATEX* wf) {
     if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
     if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
-        return IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+        return IsEqualGUID(ext->SubFormat, kSubFormatIeeeFloat) != FALSE;
     }
     return false;
 }

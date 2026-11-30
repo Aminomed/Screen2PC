@@ -2050,10 +2050,12 @@ void TestPhase4AudioHudHevc10AndEdgeKvm() {
     CHECK(s2p::AudioCodec::ParsePacket(pkt.data(), pkt.size(), parsedHdr, parsedPcm),
           "AudioCodec::ParsePacket failed on valid packet");
     CHECK(parsedHdr.magic == s2p::kAudioUdpMagic &&
-          parsedHdr.sequence == 12345u &&
+          parsedHdr.seq == 12345u &&
           parsedHdr.sampleRate == s2p::kAudioSampleRate &&
           parsedHdr.channels == s2p::kAudioChannels &&
+          parsedHdr.bitsPerSample == 16u &&
           parsedHdr.frameCount == s2p::kAudioPacketFrames &&
+          parsedHdr.dataBytes == s2p::kAudioPacketPcmBytes &&
           parsedPcm != nullptr &&
           std::memcmp(parsedPcm, tone.data(), s2p::kAudioPacketPcmBytes) == 0,
           "AudioCodec::ParsePacket round-trip payload mismatch");
