@@ -494,6 +494,44 @@ void ReceiverEngine::SetSmoothVSync(bool enabled) {
     }
 }
 
+void ReceiverEngine::SetAudioEnabled(bool enabled) {
+    m_audioEnabled.store(enabled);
+    m_audioReceiver.SetEnabled(enabled);
+}
+
+void ReceiverEngine::SetAudioMuted(bool muted) {
+    m_audioMuted.store(muted);
+    m_audioReceiver.SetMuted(muted);
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetHudAudioMuted(muted);
+        }
+    }
+}
+
+void ReceiverEngine::SetEdgeKvmMode(EdgeKvmMode mode) {
+    m_edgeKvmMode.store(static_cast<uint8_t>(mode));
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetEdgeKvmMode(mode);
+        }
+    }
+}
+
+void ReceiverEngine::SendHudStreamControl(CodecType codec, uint32_t targetFps) {
+    HudStreamControlPayload req{};
+    req.codec = static_cast<uint8_t>(codec);
+    req.targetFps = targetFps;
+    std::lock_guard<std::mutex> lock(m_ctrlSendMutex);
+    if (m_activeCtrlSock.IsValid()) {
+        m_activeCtrlSock.SendPacket(MsgType::HudStreamControl, &req, sizeof(req));
+    }
+}
+
 bool ReceiverEngine::Start(bool startFullscreen) {
     Stop();
     m_stop = false;
@@ -1038,6 +1076,12 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
                              L") - " + std::to_wstring(streamCount) + L" Display(s)";
     }
 
+    m_activeCodec.store(startReq.streams[0].codec);
+    m_activeTargetFps.store(0); // 0 = Auto until user cycles FPS
+    m_audioReceiver.SetEnabled(m_audioEnabled.load());
+    m_audioReceiver.SetMuted(m_audioMuted.load());
+    m_audioReceiver.Start(kPortAudioUdp);
+
     m_clipboard.SetEnabled(m_clipboardEnabled.load());
     m_clipboard.Start([this](uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data) {
         SendClipboardData(kind, hash64, data);
@@ -1215,8 +1259,38 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
     renderer.SetKvmEnabled(lastGlobalKvm);
     renderer.SetHudVisible(m_streamHudEnabled.load());
     renderer.SetSmoothVSync(m_smoothVSync.load());
+    renderer.SetEdgeKvmMode(GetEdgeKvmMode());
+    renderer.SetHudAudioMuted(m_audioMuted.load());
     renderer.SetKvmMouseSpeedPct(m_kvmMouseSpeedPct.load());
     renderer.SetKvmScrollSpeedPct(m_kvmScrollSpeedPct.load());
+    renderer.SetHudActionCallback([this](D3D11Renderer::HudAction action) {
+        if (action == D3D11Renderer::HudAction::CycleCodec) {
+            CodecType cur = static_cast<CodecType>(m_activeCodec.load());
+            CodecType next = CodecType::HEVC;
+            if (cur == CodecType::H264) next = CodecType::HEVC;
+            else if (cur == CodecType::HEVC) next = CodecType::HEVC10;
+            else if (cur == CodecType::HEVC10) next = CodecType::DeltaLossless;
+            else next = CodecType::H264;
+            m_activeCodec.store(static_cast<uint8_t>(next));
+            SendHudStreamControl(next, 0xFFFFFFFFu);
+        } else if (action == D3D11Renderer::HudAction::CycleFps) {
+            constexpr uint32_t kCycle[] = { 0u, 30u, 60u, 90u, 120u };
+            uint32_t cur = m_activeTargetFps.load();
+            uint32_t next = 30u;
+            for (size_t i = 0; i < _countof(kCycle); ++i) {
+                if (kCycle[i] == cur) {
+                    next = kCycle[(i + 1) % _countof(kCycle)];
+                    break;
+                }
+            }
+            m_activeTargetFps.store(next);
+            SendHudStreamControl(CodecType::Auto, next);
+        } else if (action == D3D11Renderer::HudAction::ToggleSmooth) {
+            SetSmoothVSync(!IsSmoothVSync());
+        } else if (action == D3D11Renderer::HudAction::ToggleAudioMute) {
+            SetAudioMuted(!IsAudioMuted());
+        }
+    });
     renderer.SetKvmCallbacks(
         [this](const KvmMouseEvent& ev) { SendKvmMouse(ev); },
         [this](const KvmKeyEvent& ev) { SendKvmKey(ev); },
@@ -1367,11 +1441,15 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                 QueryPerformanceCounter(&decStartLi);
 
                 const CodecType frameCodec = static_cast<CodecType>(vh.codec);
-                if (frameCodec == CodecType::H264 || frameCodec == CodecType::HEVC) {
+                m_activeCodec.store(vh.codec, std::memory_order_relaxed);
+                if (frameCodec == CodecType::H264 || frameCodec == CodecType::HEVC || frameCodec == CodecType::HEVC10) {
                     if (pendingDeltaCommit) {
                         flushPendingBurstFrames();
                     }
-                    const wchar_t* cname = (frameCodec == CodecType::HEVC) ? L"HEVC" : L"H.264";
+                    const bool is10Bit = (frameCodec == CodecType::HEVC10) || ((vh.flags & kFrameFlag10Bit) != 0);
+                    const wchar_t* cname = (frameCodec == CodecType::HEVC10) ? L"HEVC 10-Bit"
+                                         : (frameCodec == CodecType::HEVC)   ? L"HEVC"
+                                                                             : L"H.264";
                     uint32_t outW = vh.width, outH = vh.height;
                     bool pushCpuFrame = false;
                     bool pushGpuFrame = false;
@@ -1417,13 +1495,13 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                                 if (!initOk) {
                                     h264InitFailed = true;
                                 } else {
-                                    renderer.EnsureFrameTexture(vh.width, vh.height);
+                                    renderer.EnsureFrameTexture(vh.width, vh.height, is10Bit);
                                 }
                             }
 
                             if (h264.IsInitialized()) {
                                 if (h264.IsHardwareDxva()) {
-                                    if (renderer.EnsureFrameTexture(vh.width, vh.height)) {
+                                    if (renderer.EnsureFrameTexture(vh.width, vh.height, is10Bit)) {
                                         Microsoft::WRL::ComPtr<ID3D11Texture2D> backNv12 =
                                             renderer.HasNv12Pipeline() ? renderer.BackNv12Texture() : nullptr;
                                         if (backNv12) {
@@ -1818,6 +1896,7 @@ void ReceiverEngine::StopStreamWorkers() {
 void ReceiverEngine::DisconnectSession() {
     m_sessionStop = true;
     std::lock_guard<std::mutex> dl(m_disconnectMutex);
+    m_audioReceiver.Stop();
     m_clipboard.Stop();
     m_fileListenSock.Close();
     if (m_fileAcceptThread.joinable()) m_fileAcceptThread.join();

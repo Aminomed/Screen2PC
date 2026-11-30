@@ -437,4 +437,62 @@ bool GpuDeltaAnalyzer::AnalyzeDirty(ID3D11Texture2D* curBgraTex,
     return true;
 }
 
+bool GpuDeltaAnalyzer::HasAnyChange(ID3D11Texture2D* curBgraTex) {
+    if (!m_initialized || !curBgraTex || !m_device || !m_context) return true;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    curBgraTex->GetDesc(&desc);
+    if (desc.Width < m_width || desc.Height < m_height || !IsSupportedBgraFormat(desc.Format)) {
+        return true;
+    }
+
+    if (!m_hasPrevValid) {
+        SyncPrevTexture(curBgraTex);
+        return true;
+    }
+
+    ID3D11ShaderResourceView* curSrv = nullptr;
+    if (!EnsureCurSrv(curBgraTex, desc.Format, &curSrv) || !curSrv) {
+        return true;
+    }
+
+    ID3D11ShaderResourceView* srvs[2] = { curSrv, m_prevSrv.Get() };
+    ID3D11UnorderedAccessView* uav = m_flagsUav.Get();
+    ID3D11Buffer* cb = m_cbParams.Get();
+
+    m_context->CSSetShader(m_cs.Get(), nullptr, 0);
+    m_context->CSSetConstantBuffers(0, 1, &cb);
+    m_context->CSSetShaderResources(0, 2, srvs);
+    m_context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    m_context->Dispatch(m_tilesX, m_tilesY, 1);
+
+    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    m_context->CSSetShaderResources(0, 2, nullSrvs);
+    m_context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    m_context->CSSetShader(nullptr, nullptr, 0);
+
+    m_context->CopyResource(m_flagsStaging.Get(), m_flagsBuf.Get());
+    D3D11_MAPPED_SUBRESOURCE mappedFlags{};
+    if (FAILED(m_context->Map(m_flagsStaging.Get(), 0, D3D11_MAP_READ, 0, &mappedFlags)) || !mappedFlags.pData) {
+        return true;
+    }
+    const auto* flags = static_cast<const uint32_t*>(mappedFlags.pData);
+    const size_t n = m_tileFlagsCpu.size();
+    bool anyDirty = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (flags[i] != 0) {
+            anyDirty = true;
+            break;
+        }
+    }
+    m_context->Unmap(m_flagsStaging.Get(), 0);
+
+    if (anyDirty) {
+        D3D11_BOX fullBox{ 0, 0, 0, m_width, m_height, 1 };
+        m_context->CopySubresourceRegion(m_prevGpuTex.Get(), 0, 0, 0, 0, curBgraTex, 0, &fullBox);
+    }
+    return anyDirty;
+}
+
 } // namespace s2p

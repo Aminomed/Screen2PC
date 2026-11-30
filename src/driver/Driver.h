@@ -51,6 +51,8 @@ public:
     IndirectMonitorContext(IDDCX_MONITOR monitor, const VddMonitorSpec& preferredMode);
     ~IndirectMonitorContext();
 
+    void SetupHardwareCursor();
+    void StopHardwareCursor();
     void AssignSwapChain(IDDCX_SWAPCHAIN swapChain, LUID renderAdapter, HANDLE newFrameEvent);
     void UnassignSwapChain();
 
@@ -58,9 +60,16 @@ public:
     VddMonitorSpec PreferredMode() const { return m_preferredMode; }
 
 private:
+    static DWORD CALLBACK CursorThreadProc(LPVOID arg);
+    void RunCursorLoop();
+
     IDDCX_MONITOR m_monitor = nullptr;
     VddMonitorSpec m_preferredMode{};
     std::unique_ptr<SwapChainProcessor> m_processingThread;
+
+    HANDLE m_hCursorEvent = nullptr;
+    HANDLE m_hCursorStopEvent = nullptr;
+    HANDLE m_hCursorThread = nullptr;
 };
 
 class IndirectDeviceContext {

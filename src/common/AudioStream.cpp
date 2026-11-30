@@ -1,0 +1,518 @@
+#include "AudioStream.h"
+#include "Logger.h"
+
+#include <windows.h>
+#include <mmreg.h>
+#include <ksmedia.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <avrt.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "avrt.lib")
+
+namespace s2p {
+
+namespace AudioCodec {
+
+bool IsSilencePcm16(const int16_t* samples, size_t sampleCount, int16_t silenceThreshold) {
+    if (!samples || sampleCount == 0) return true;
+    const int thr = static_cast<int>(silenceThreshold < 0 ? -silenceThreshold : silenceThreshold);
+    for (size_t i = 0; i < sampleCount; ++i) {
+        int v = static_cast<int>(samples[i]);
+        if (v < -thr || v > thr) return false;
+    }
+    return true;
+}
+
+bool SerializePacket(uint32_t sequence,
+                     uint32_t sampleRate,
+                     uint16_t channels,
+                     const int16_t* pcmSamples,
+                     uint16_t frameCount,
+                     std::vector<uint8_t>& outPacket) {
+    if (!pcmSamples || frameCount == 0 || channels == 0 || channels > 2 || sampleRate == 0) {
+        return false;
+    }
+    const size_t pcmBytes = static_cast<size_t>(frameCount) * channels * sizeof(int16_t);
+    if (pcmBytes > 1400) return false;
+
+    AudioPacketHeader hdr{};
+    hdr.magic = kAudioUdpMagic;
+    hdr.sequence = sequence;
+    hdr.sampleRate = sampleRate;
+    hdr.channels = channels;
+    hdr.frameCount = frameCount;
+
+    outPacket.resize(sizeof(AudioPacketHeader) + pcmBytes);
+    std::memcpy(outPacket.data(), &hdr, sizeof(AudioPacketHeader));
+    std::memcpy(outPacket.data() + sizeof(AudioPacketHeader), pcmSamples, pcmBytes);
+    return true;
+}
+
+bool ParsePacket(const uint8_t* data,
+                 size_t len,
+                 AudioPacketHeader& outHeader,
+                 const int16_t*& outPcmSamples) {
+    outPcmSamples = nullptr;
+    if (!data || len < sizeof(AudioPacketHeader)) return false;
+
+    std::memcpy(&outHeader, data, sizeof(AudioPacketHeader));
+    if (outHeader.magic != kAudioUdpMagic) return false;
+    if (outHeader.channels == 0 || outHeader.channels > 2 || outHeader.frameCount == 0 || outHeader.frameCount > 960) {
+        return false;
+    }
+    if (outHeader.sampleRate < 8000 || outHeader.sampleRate > 192000) {
+        return false;
+    }
+    const size_t expectedBytes = sizeof(AudioPacketHeader) +
+        static_cast<size_t>(outHeader.frameCount) * outHeader.channels * sizeof(int16_t);
+    if (len < expectedBytes) return false;
+
+    outPcmSamples = reinterpret_cast<const int16_t*>(data + sizeof(AudioPacketHeader));
+    return true;
+}
+
+} // namespace AudioCodec
+
+namespace {
+
+inline int16_t FloatToPcm16(float v) {
+    float c = std::clamp(v, -1.0f, 1.0f);
+    int scaled = static_cast<int>(std::lrintf(c * 32767.0f));
+    return static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
+}
+
+bool IsFloatFormat(const WAVEFORMATEX* wf) {
+    if (!wf) return false;
+    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
+        return IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+    }
+    return false;
+}
+
+// Extracts stereo float samples (L, R) from an arbitrary WASAPI capture buffer.
+void ExtractStereoFloat(const uint8_t* src,
+                        uint32_t frames,
+                        const WAVEFORMATEX* wf,
+                        bool isSilent,
+                        std::vector<float>& outStereo) {
+    outStereo.resize(static_cast<size_t>(frames) * 2);
+    if (isSilent || !src || !wf || wf->nChannels == 0) {
+        std::fill(outStereo.begin(), outStereo.end(), 0.0f);
+        return;
+    }
+
+    const uint16_t ch = wf->nChannels;
+    const bool isFloat = IsFloatFormat(wf);
+    const uint16_t bits = wf->wBitsPerSample;
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        float l = 0.0f;
+        float r = 0.0f;
+        if (isFloat && bits == 32) {
+            const float* f = reinterpret_cast<const float*>(src) + static_cast<size_t>(i) * ch;
+            l = f[0];
+            r = (ch >= 2) ? f[1] : f[0];
+        } else if (!isFloat && bits == 16) {
+            const int16_t* s = reinterpret_cast<const int16_t*>(src) + static_cast<size_t>(i) * ch;
+            l = static_cast<float>(s[0]) / 32768.0f;
+            r = static_cast<float>((ch >= 2) ? s[1] : s[0]) / 32768.0f;
+        } else if (!isFloat && bits == 32) {
+            const int32_t* s = reinterpret_cast<const int32_t*>(src) + static_cast<size_t>(i) * ch;
+            l = static_cast<float>(s[0]) / 2147483648.0f;
+            r = static_cast<float>((ch >= 2) ? s[1] : s[0]) / 2147483648.0f;
+        }
+        outStereo[static_cast<size_t>(i) * 2 + 0] = l;
+        outStereo[static_cast<size_t>(i) * 2 + 1] = r;
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// AudioSender (Laptop WASAPI Loopback -> UDP 48219)
+// ============================================================================
+
+AudioSender::~AudioSender() {
+    Stop();
+}
+
+bool AudioSender::Start(const std::string& targetIp, uint16_t port) {
+    Stop();
+    if (targetIp.empty() || port == 0) return false;
+    m_targetIp = targetIp;
+    m_port = port;
+    m_running.store(true);
+    m_thread = std::thread(&AudioSender::WorkerLoop, this);
+    return true;
+}
+
+void AudioSender::Stop() {
+    m_running.store(false);
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
+}
+
+void AudioSender::WorkerLoop() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInited = SUCCEEDED(hrCom);
+
+    DWORD taskIdx = 0;
+    HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+
+    UdpSocket udp;
+    if (!udp.Bind(0, false)) {
+        if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
+        if (comInited) CoUninitialize();
+        m_running.store(false);
+        return;
+    }
+    udp.SetBufferSizes(65536, 16384);
+
+    std::vector<float> stereoIn;
+    std::vector<int16_t> pcmQueue;
+    pcmQueue.reserve(kAudioPacketFrames * kAudioChannels * 4);
+    std::vector<uint8_t> pktBuf;
+    uint32_t seq = 1;
+    uint32_t consecutiveSilentPackets = 0;
+
+    while (m_running.load()) {
+        if (!m_enabled.load()) {
+            Sleep(40);
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        Microsoft::WRL::ComPtr<IAudioClient> client;
+        Microsoft::WRL::ComPtr<IAudioCaptureClient> capture;
+
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+        if (SUCCEEDED(hr) && enumerator) {
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        }
+        if (SUCCEEDED(hr) && device) {
+            hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
+        }
+        WAVEFORMATEX* mixFmt = nullptr;
+        if (SUCCEEDED(hr) && client) {
+            hr = client->GetMixFormat(&mixFmt);
+        }
+        if (SUCCEEDED(hr) && mixFmt) {
+            // 20 ms shared-mode loopback buffer
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                    200000, // 20 ms in 100ns units
+                                    0,
+                                    mixFmt,
+                                    nullptr);
+        }
+        if (SUCCEEDED(hr) && client) {
+            hr = client->GetService(IID_PPV_ARGS(&capture));
+        }
+        if (FAILED(hr) || !capture || !mixFmt) {
+            if (mixFmt) CoTaskMemFree(mixFmt);
+            Sleep(500);
+            continue;
+        }
+
+        const uint32_t srcRate = mixFmt->nSamplesPerSec ? mixFmt->nSamplesPerSec : kAudioSampleRate;
+        const double step = static_cast<double>(srcRate) / static_cast<double>(kAudioSampleRate);
+        double fracPos = 0.0;
+        float prevL = 0.0f;
+        float prevR = 0.0f;
+        pcmQueue.clear();
+        consecutiveSilentPackets = 0;
+
+        if (SUCCEEDED(client->Start())) {
+            Logger::Instance().Info("AUDIO_SEND",
+                L"WASAPI Loopback audio capture started (" + std::to_wstring(srcRate) + L" Hz -> 48000 Hz Stereo)");
+
+            while (m_running.load() && m_enabled.load()) {
+                UINT32 pktFrames = 0;
+                hr = capture->GetNextPacketSize(&pktFrames);
+                if (FAILED(hr)) break; // Device invalidated / default endpoint changed
+
+                if (pktFrames == 0) {
+                    Sleep(2);
+                    continue;
+                }
+
+                while (pktFrames > 0 && m_running.load() && m_enabled.load()) {
+                    BYTE* data = nullptr;
+                    UINT32 framesAvail = 0;
+                    DWORD flags = 0;
+                    hr = capture->GetBuffer(&data, &framesAvail, &flags, nullptr, nullptr);
+                    if (FAILED(hr)) break;
+
+                    const bool isSilent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                    ExtractStereoFloat(data, framesAvail, mixFmt, isSilent, stereoIn);
+                    capture->ReleaseBuffer(framesAvail);
+
+                    if (srcRate == kAudioSampleRate) {
+                        for (uint32_t i = 0; i < framesAvail; ++i) {
+                            pcmQueue.push_back(FloatToPcm16(stereoIn[static_cast<size_t>(i) * 2 + 0]));
+                            pcmQueue.push_back(FloatToPcm16(stereoIn[static_cast<size_t>(i) * 2 + 1]));
+                        }
+                    } else if (framesAvail > 0) {
+                        // Linear resampler from srcRate -> 48000 Hz
+                        while (fracPos < static_cast<double>(framesAvail)) {
+                            const int idx0 = static_cast<int>(std::floor(fracPos));
+                            const float alpha = static_cast<float>(fracPos - static_cast<double>(idx0));
+                            float l0 = (idx0 < 0) ? prevL : stereoIn[static_cast<size_t>(idx0) * 2 + 0];
+                            float r0 = (idx0 < 0) ? prevR : stereoIn[static_cast<size_t>(idx0) * 2 + 1];
+                            int idx1 = idx0 + 1;
+                            float l1 = (idx1 < static_cast<int>(framesAvail)) ? stereoIn[static_cast<size_t>(idx1) * 2 + 0] : l0;
+                            float r1 = (idx1 < static_cast<int>(framesAvail)) ? stereoIn[static_cast<size_t>(idx1) * 2 + 1] : r0;
+                            pcmQueue.push_back(FloatToPcm16(l0 + (l1 - l0) * alpha));
+                            pcmQueue.push_back(FloatToPcm16(r0 + (r1 - r0) * alpha));
+                            fracPos += step;
+                        }
+                        prevL = stereoIn[static_cast<size_t>(framesAvail - 1) * 2 + 0];
+                        prevR = stereoIn[static_cast<size_t>(framesAvail - 1) * 2 + 1];
+                        fracPos -= static_cast<double>(framesAvail);
+                    }
+
+                    const size_t pktSamples = static_cast<size_t>(kAudioPacketFrames) * kAudioChannels;
+                    size_t offset = 0;
+                    while (pcmQueue.size() - offset >= pktSamples) {
+                        const int16_t* chunk = pcmQueue.data() + offset;
+                        if (AudioCodec::IsSilencePcm16(chunk, pktSamples)) {
+                            ++consecutiveSilentPackets;
+                        } else {
+                            consecutiveSilentPackets = 0;
+                        }
+                        // Silence gating: after 200 ms (40 packets) of pure silence, stop sending to save Wi-Fi airtime
+                        if (consecutiveSilentPackets <= 40) {
+                            if (AudioCodec::SerializePacket(seq++, kAudioSampleRate, kAudioChannels, chunk, kAudioPacketFrames, pktBuf)) {
+                                udp.SendTo(m_targetIp, m_port, pktBuf.data(), pktBuf.size());
+                            }
+                        }
+                        offset += pktSamples;
+                    }
+                    if (offset > 0) {
+                        pcmQueue.erase(pcmQueue.begin(), pcmQueue.begin() + static_cast<ptrdiff_t>(offset));
+                    }
+
+                    hr = capture->GetNextPacketSize(&pktFrames);
+                    if (FAILED(hr)) break;
+                }
+            }
+
+            client->Stop();
+        }
+
+        CoTaskMemFree(mixFmt);
+        if (m_running.load() && m_enabled.load()) {
+            Sleep(250);
+        }
+    }
+
+    udp.Close();
+    if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
+    if (comInited) CoUninitialize();
+}
+
+// ============================================================================
+// AudioReceiver (PC UDP 48219 -> WASAPI Shared Render)
+// ============================================================================
+
+AudioReceiver::~AudioReceiver() {
+    Stop();
+}
+
+void AudioReceiver::SetVolumePct(uint32_t pct) {
+    m_volumePct.store(std::clamp<uint32_t>(pct, 0u, 100u));
+}
+
+bool AudioReceiver::Start(uint16_t listenPort) {
+    Stop();
+    m_listenPort = listenPort;
+    if (!m_udp.Bind(m_listenPort, true)) {
+        Logger::Instance().Warn("AUDIO_RECV", L"Failed to bind UDP audio port " + std::to_wstring(m_listenPort));
+        return false;
+    }
+    m_udp.SetBufferSizes(16384, 131072);
+
+    {
+        std::lock_guard<std::mutex> lk(m_ringMutex);
+        m_ring.assign(kRingCapacitySamples, 0);
+        m_ringRead = 0;
+        m_ringWrite = 0;
+        m_ringCount = 0;
+        m_lastPacketTick = 0;
+    }
+
+    m_running.store(true);
+    m_recvThread = std::thread(&AudioReceiver::RecvLoop, this);
+    m_renderThread = std::thread(&AudioReceiver::RenderLoop, this);
+    return true;
+}
+
+void AudioReceiver::Stop() {
+    m_running.store(false);
+    m_udp.Close();
+    if (m_recvThread.joinable()) m_recvThread.join();
+    if (m_renderThread.joinable()) m_renderThread.join();
+}
+
+void AudioReceiver::RecvLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    uint8_t buf[2048];
+    std::string senderIp;
+    uint16_t senderPort = 0;
+
+    while (m_running.load()) {
+        int n = m_udp.RecvFrom(buf, sizeof(buf), senderIp, senderPort, 25);
+        if (n <= 0) continue;
+        if (!m_enabled.load()) continue;
+
+        AudioPacketHeader hdr{};
+        const int16_t* pcm = nullptr;
+        if (!AudioCodec::ParsePacket(buf, static_cast<size_t>(n), hdr, pcm)) continue;
+        if (hdr.sampleRate != kAudioSampleRate || hdr.channels != kAudioChannels) continue;
+
+        const size_t sampleCount = static_cast<size_t>(hdr.frameCount) * hdr.channels;
+        std::lock_guard<std::mutex> lk(m_ringMutex);
+        m_lastPacketTick = GetTickCount64();
+
+        // Keep latency bounded: if ring exceeds ~60 ms (2880 frames = 5760 samples), trim to ~15 ms
+        constexpr size_t kMaxBufferedSamples = 2880 * 2;
+        constexpr size_t kTargetTrimSamples = 720 * 2;
+        if (m_ringCount + sampleCount > kMaxBufferedSamples && m_ringCount > kTargetTrimSamples) {
+            size_t drop = (m_ringCount - kTargetTrimSamples) & ~static_cast<size_t>(1);
+            m_ringRead = (m_ringRead + drop) % kRingCapacitySamples;
+            m_ringCount -= drop;
+        }
+
+        for (size_t i = 0; i < sampleCount && m_ringCount < kRingCapacitySamples; ++i) {
+            m_ring[m_ringWrite] = pcm[i];
+            m_ringWrite = (m_ringWrite + 1) % kRingCapacitySamples;
+            ++m_ringCount;
+        }
+    }
+}
+
+void AudioReceiver::RenderLoop() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInited = SUCCEEDED(hrCom);
+
+    DWORD taskIdx = 0;
+    HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = kAudioChannels;
+    wf.nSamplesPerSec = kAudioSampleRate;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = static_cast<WORD>(wf.nChannels * (wf.wBitsPerSample / 8));
+    wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+    wf.cbSize = 0;
+
+    while (m_running.load()) {
+        if (!m_enabled.load()) {
+            Sleep(50);
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        Microsoft::WRL::ComPtr<IAudioClient> client;
+        Microsoft::WRL::ComPtr<IAudioRenderClient> render;
+
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+        if (SUCCEEDED(hr) && enumerator) {
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        }
+        if (SUCCEEDED(hr) && device) {
+            hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
+        }
+        if (SUCCEEDED(hr) && client) {
+            const DWORD streamFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, 250000, 0, &wf, nullptr);
+        }
+        UINT32 bufferFrames = 0;
+        if (SUCCEEDED(hr) && client) {
+            hr = client->GetBufferSize(&bufferFrames);
+        }
+        if (SUCCEEDED(hr) && client) {
+            hr = client->GetService(IID_PPV_ARGS(&render));
+        }
+        if (FAILED(hr) || !render || bufferFrames == 0) {
+            Sleep(500);
+            continue;
+        }
+
+        if (SUCCEEDED(client->Start())) {
+            Logger::Instance().Info("AUDIO_RECV", L"WASAPI audio playback active (48000 Hz Stereo)");
+            while (m_running.load() && m_enabled.load()) {
+                UINT32 padding = 0;
+                hr = client->GetCurrentPadding(&padding);
+                if (FAILED(hr)) break;
+
+                UINT32 availFrames = (bufferFrames > padding) ? (bufferFrames - padding) : 0;
+                if (availFrames < 120) {
+                    Sleep(2);
+                    continue;
+                }
+
+                BYTE* dst = nullptr;
+                hr = render->GetBuffer(availFrames, &dst);
+                if (FAILED(hr) || !dst) break;
+
+                auto* outSamples = reinterpret_cast<int16_t*>(dst);
+                const size_t wantSamples = static_cast<size_t>(availFrames) * kAudioChannels;
+                const bool muted = m_muted.load();
+                const uint32_t volPct = m_volumePct.load();
+
+                size_t copied = 0;
+                {
+                    std::lock_guard<std::mutex> lk(m_ringMutex);
+                    const size_t take = std::min(wantSamples, m_ringCount) & ~static_cast<size_t>(1);
+                    if (muted || volPct == 0) {
+                        m_ringRead = (m_ringRead + take) % kRingCapacitySamples;
+                        m_ringCount -= take;
+                        std::memset(outSamples, 0, wantSamples * sizeof(int16_t));
+                        copied = wantSamples;
+                    } else {
+                        for (size_t i = 0; i < take; ++i) {
+                            int32_t s = m_ring[m_ringRead];
+                            m_ringRead = (m_ringRead + 1) % kRingCapacitySamples;
+                            if (volPct < 100) {
+                                s = (s * static_cast<int32_t>(volPct)) / 100;
+                            }
+                            outSamples[i] = static_cast<int16_t>(s);
+                        }
+                        m_ringCount -= take;
+                        copied = take;
+                    }
+                }
+                if (copied < wantSamples) {
+                    std::memset(outSamples + copied, 0, (wantSamples - copied) * sizeof(int16_t));
+                }
+
+                hr = render->ReleaseBuffer(availFrames, 0);
+                if (FAILED(hr)) break;
+            }
+            client->Stop();
+        }
+
+        if (m_running.load() && m_enabled.load()) {
+            Sleep(250);
+        }
+    }
+
+    if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
+    if (comInited) CoUninitialize();
+}
+
+} // namespace s2p

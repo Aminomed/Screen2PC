@@ -91,6 +91,9 @@ constexpr int IDC_REMOTE_LAPTOP_COMBO = 234;
 constexpr int IDC_BTN_REMOTE_CONNECT  = 235;
 constexpr int IDC_BTN_REMOTE_SCAN     = 236;
 constexpr int IDC_CHK_SMOOTH_VSYNC    = 237;
+constexpr int IDC_CHK_AUDIO           = 238;
+constexpr int IDC_LBL_EDGE_KVM        = 239;
+constexpr int IDC_EDGE_KVM_COMBO      = 243;
 
 constexpr int IDC_TAB_OVERVIEW      = 240;
 constexpr int IDC_TAB_TRANSFER      = 241;
@@ -303,6 +306,9 @@ void ApplyReceiverTabVisibility(HWND hwnd) {
     vis(IDC_CHK_AUTOUPDATE, t2);
     vis(IDC_CHK_STREAM_HUD, t2);
     vis(IDC_CHK_SMOOTH_VSYNC, t2);
+    vis(IDC_CHK_AUDIO, t2);
+    vis(IDC_LBL_EDGE_KVM, t2);
+    vis(IDC_EDGE_KVM_COMBO, t2);
     vis(IDC_LBL_LANG, t2);
     vis(IDC_LANG_COMBO, t2);
     vis(IDC_BTN_COLORS, t2);
@@ -320,6 +326,7 @@ void ApplyReceiverTheme(HWND hwnd, bool dark) {
     g_theme.Init(dark);
     s2p::ui::ApplyWindowTheme(hwnd, dark);
     s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_REMOTE_LAPTOP_COMBO), dark, L"DarkMode_CFD");
+    s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_EDGE_KVM_COMBO), dark, L"DarkMode_CFD");
     s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_LANG_COMBO), dark, L"DarkMode_CFD");
     s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_STATS_TEXT), dark);
     if (g_colorWnd && IsWindow(g_colorWnd)) s2p::ui::ApplyWindowTheme(g_colorWnd, dark);
@@ -1553,7 +1560,7 @@ void OpenFirewallPortsElevated() {
         L"/c netsh advfirewall firewall delete rule name=\"Screen2PC\" >nul 2>&1 & "
         L"netsh advfirewall firewall delete rule name=\"Screen2PC Discovery\" >nul 2>&1 & "
         L"netsh advfirewall firewall add rule name=\"Screen2PC\" dir=in action=allow protocol=TCP localport=48211-48215 & "
-        L"netsh advfirewall firewall add rule name=\"Screen2PC Discovery\" dir=in action=allow protocol=UDP localport=48210,48215,48216,48217";
+        L"netsh advfirewall firewall add rule name=\"Screen2PC Discovery\" dir=in action=allow protocol=UDP localport=48210,48215,48216,48217,48219";
     ShellExecuteW(g_hwnd, L"runas", L"cmd.exe", cmdArgs, nullptr, SW_HIDE);
 }
 
@@ -1629,19 +1636,22 @@ void LayoutMainControls(HWND hwnd, UINT dpi) {
     mv(IDC_FILE_STATUS,      30, 474, 520, 20);
 
     // Tab 2: Einstellungen
-    // Card 1: App & Autostart (16, 222, 548, 178)
-    mv(IDC_CHK_AUTOSTART,    30, 234, 520, 26);
-    mv(IDC_CHK_AUTOUPDATE,   30, 264, 520, 26);
-    mv(IDC_CHK_STREAM_HUD,   30, 294, 520, 26);
-    mv(IDC_CHK_SMOOTH_VSYNC, 30, 324, 520, 26);
-    mv(IDC_LBL_LANG,         30, 358, 164, 22, g_boldFont);
-    mv(IDC_LANG_COMBO,      198, 355, 352, 140);
+    // Card 1: App & Autostart (16, 222, 548, 240)
+    mv(IDC_CHK_AUTOSTART,    30, 232, 520, 26);
+    mv(IDC_CHK_AUTOUPDATE,   30, 260, 520, 26);
+    mv(IDC_CHK_STREAM_HUD,   30, 288, 520, 26);
+    mv(IDC_CHK_SMOOTH_VSYNC, 30, 316, 520, 26);
+    mv(IDC_CHK_AUDIO,        30, 344, 520, 26);
+    mv(IDC_LBL_EDGE_KVM,     30, 378, 164, 22, g_boldFont);
+    mv(IDC_EDGE_KVM_COMBO,  198, 375, 352, 160);
+    mv(IDC_LBL_LANG,         30, 418, 164, 22, g_boldFont);
+    mv(IDC_LANG_COMBO,      198, 415, 352, 140);
 
-    // Card 2: Werkzeuge & Sicherheit (16, 412, 548, 106)
-    mv(IDC_BTN_COLORS,       30, 428, 256, 34);
-    mv(IDC_BTN_TRUSTED,     294, 428, 256, 34);
-    mv(IDC_BTN_FIREWALL,     30, 470, 256, 34);
-    mv(IDC_BTN_UPDATE,      294, 470, 256, 34);
+    // Card 2: Werkzeuge & Sicherheit (16, 474, 548, 106)
+    mv(IDC_BTN_COLORS,       30, 490, 256, 34);
+    mv(IDC_BTN_TRUSTED,     294, 490, 256, 34);
+    mv(IDC_BTN_FIREWALL,     30, 532, 256, 34);
+    mv(IDC_BTN_UPDATE,      294, 532, 256, 34);
 }
 
 void ApplyReceiverLanguage(HWND hwnd) {
@@ -1682,6 +1692,8 @@ void ApplyReceiverLanguage(HWND hwnd) {
     SetDlgItemTextW(hwnd, IDC_CHK_AUTOUPDATE,   Tr(L"Beim Start auf GitHub-Updates pruefen", L"Check GitHub updates on startup"));
     SetDlgItemTextW(hwnd, IDC_CHK_STREAM_HUD,   Tr(L"In-Stream-Overlay (FPS / Latenz / Mbit/s) anzeigen", L"Show In-Stream Overlay (FPS / Latency / Mbps)"));
     SetDlgItemTextW(hwnd, IDC_CHK_SMOOTH_VSYNC, Tr(L"Smooth-Modus (VSync / G-Sync, kein Tearing)", L"Smooth Mode (VSync / G-Sync, Tear-Free)"));
+    SetDlgItemTextW(hwnd, IDC_CHK_AUDIO,        Tr(L"Laptop-Ton am PC wiedergeben (WASAPI Audio)", L"Play laptop audio on PC (WASAPI Audio)"));
+    SetDlgItemTextW(hwnd, IDC_LBL_EDGE_KVM,     Tr(L"Edge-KVM Kante:", L"Edge KVM Border:"));
     SetDlgItemTextW(hwnd, IDC_LBL_LANG,         Tr(L"Sprache / Language:", L"Language / Sprache:"));
     SetDlgItemTextW(hwnd, IDC_BTN_COLORS,       Tr(L"Farbe & HDR pro Monitor...", L"Color & HDR per Monitor..."));
     SetDlgItemTextW(hwnd, IDC_BTN_TRUSTED,      Tr(L"Vertraute Geraete...", L"Trusted Devices..."));
@@ -1803,6 +1815,22 @@ void CreateUiControls(HWND hwnd) {
     SetToggleChecked(hwnd, IDC_CHK_SMOOTH_VSYNC, smoothPref);
     if (g_engine) g_engine->SetSmoothVSync(smoothPref);
     (void)chkSmooth;
+
+    addCtrl(L"BUTTON", L"Laptop-Ton am PC wiedergeben (WASAPI Audio)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUDIO);
+    bool audioPref = LoadBoolPref(L"AudioEnabled", 1);
+    SetToggleChecked(hwnd, IDC_CHK_AUDIO, audioPref);
+    if (g_engine) g_engine->SetAudioEnabled(audioPref);
+
+    addCtrl(L"STATIC", L"Edge-KVM Kante:", SS_CENTERIMAGE, IDC_LBL_EDGE_KVM);
+    HWND edgeCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_EDGE_KVM_COMBO);
+    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Aus (Manuell / ESC)"));
+    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Linke Kante"));
+    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Rechte Kante"));
+    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Obere Kante"));
+    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Untere Kante"));
+    int savedEdge = std::clamp(static_cast<int>(LoadUintPref(L"EdgeKvmMode", 0)), 0, 4);
+    SendMessageW(edgeCb, CB_SETCURSEL, savedEdge, 0);
+    if (g_engine) g_engine->SetEdgeKvmMode(static_cast<s2p::EdgeKvmMode>(savedEdge));
 
     addCtrl(L"STATIC", L"Sprache / Language:", SS_CENTERIMAGE, IDC_LBL_LANG);
     HWND langCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_LANG_COMBO);
@@ -1948,8 +1976,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             s2p::ui::DrawCard(hdc, scRect(16, 222, 548, 146), g_theme, g_currentDpi, true);
             s2p::ui::DrawCard(hdc, scRect(16, 380, 548, 134), g_theme, g_currentDpi);
         } else if (g_activeTab == 2) {
-            s2p::ui::DrawCard(hdc, scRect(16, 222, 548, 178), g_theme, g_currentDpi);
-            s2p::ui::DrawCard(hdc, scRect(16, 412, 548, 106), g_theme, g_currentDpi);
+            s2p::ui::DrawCard(hdc, scRect(16, 222, 548, 240), g_theme, g_currentDpi);
+            s2p::ui::DrawCard(hdc, scRect(16, 474, 548, 106), g_theme, g_currentDpi);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -2003,7 +2031,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (id == IDC_CHK_FULLSCR || id == IDC_CHK_CLIPBOARD || id == IDC_CHK_KVM ||
             id == IDC_CHK_AUTOSTART || id == IDC_CHK_AUTOUPDATE ||
-            id == IDC_CHK_STREAM_HUD || id == IDC_CHK_SMOOTH_VSYNC) {
+            id == IDC_CHK_STREAM_HUD || id == IDC_CHK_SMOOTH_VSYNC || id == IDC_CHK_AUDIO) {
             s2p::ui::DrawToggleSwitch(dis, g_theme, IsToggleChecked(hwnd, id), g_currentDpi);
             return TRUE;
         }
@@ -2102,6 +2130,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SaveBoolPref(L"SmoothVSync", checked);
             return 0;
         }
+        case IDC_CHK_AUDIO: {
+            bool checked = ToggleSwitch(hwnd, IDC_CHK_AUDIO);
+            if (g_engine) g_engine->SetAudioEnabled(checked);
+            SaveBoolPref(L"AudioEnabled", checked);
+            return 0;
+        }
+        case IDC_EDGE_KVM_COMBO:
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                int em = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_EDGE_KVM_COMBO, CB_GETCURSEL, 0, 0)), 0, 4);
+                SaveUintPref(L"EdgeKvmMode", static_cast<uint32_t>(em));
+                if (g_engine) g_engine->SetEdgeKvmMode(static_cast<s2p::EdgeKvmMode>(em));
+            }
+            return 0;
         case IDC_LANG_COMBO:
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 int lm = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_LANG_COMBO, CB_GETCURSEL, 0, 0));

@@ -54,6 +54,7 @@ constexpr UINT WM_UPDATE_DL_DONE    = WM_APP + 5;
 constexpr UINT WM_SHOW_PIN_PROMPT   = WM_APP + 6;
 constexpr UINT WM_APP_DIM_DISMISSED  = WM_APP + 7;
 constexpr UINT WM_REMOTE_CONNECT_REQ = WM_APP + 8;
+constexpr UINT WM_APP_HUD_SYNC       = WM_APP + 9;
 
 constexpr UINT_PTR TIMER_TELEMETRY  = 1;
 constexpr UINT_PTR TIMER_TRAY_RETRY = 2;
@@ -88,6 +89,7 @@ constexpr int IDC_FILE_STATUS       = 126;
 constexpr int IDC_CHK_ALLOW_REMOTE  = 127;
 constexpr int IDC_BTN_TRUSTED_PCS   = 128;
 constexpr int IDC_SW_STREAM_MODE    = 129;
+constexpr int IDC_CHK_AUDIO         = 130;
 
 constexpr int IDC_LBL_PEERS         = 150;
 constexpr int IDC_LBL_IP            = 151;
@@ -412,6 +414,7 @@ void ApplySenderTabVisibility(HWND hwnd) {
 
     vis(IDC_CHK_CLIPBOARD, t2);
     vis(IDC_CHK_KVM, t2);
+    vis(IDC_CHK_AUDIO, t2);
     vis(IDC_CHK_AUTOSTART, t2);
     vis(IDC_CHK_AUTOCONNECT, t2);
     vis(IDC_CHK_AUTORECONNECT, t2);
@@ -539,6 +542,7 @@ void ReadStreamSettingsFromUi(HWND hwnd,
     outCodecIdx = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_CODEC_COMBO, CB_GETCURSEL, 0, 0));
     if (outCodecIdx == 1) outCodec = s2p::CodecType::HEVC;
     else if (outCodecIdx == 2) outCodec = s2p::CodecType::DeltaLossless;
+    else if (outCodecIdx == 3) outCodec = s2p::CodecType::HEVC10;
     else outCodec = s2p::CodecType::H264;
 
     outBrIdx = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_BITRATE_COMBO, CB_GETCURSEL, 0, 0));
@@ -1218,15 +1222,16 @@ void LayoutMainControls(HWND hwnd, UINT dpi) {
 
     // Tab 2: Einstellungen
     // Card: Verhalten & Energie (16, 178, 508, 286)
-    mv(IDC_CHK_CLIPBOARD,    30, 188, 480, 26);
-    mv(IDC_CHK_KVM,          30, 218, 480, 26);
-    mv(IDC_CHK_AUTOSTART,    30, 248, 480, 26);
-    mv(IDC_CHK_AUTOCONNECT,  30, 278, 480, 26);
-    mv(IDC_CHK_AUTORECONNECT,30, 308, 480, 26);
-    mv(IDC_CHK_LID_BYPASS,   30, 338, 480, 26);
-    mv(IDC_CHK_DIM_SURFACE,  30, 368, 480, 26);
-    mv(IDC_CHK_AUTOUPDATE,   30, 398, 480, 26);
-    mv(IDC_CHK_ALLOW_REMOTE, 30, 428, 480, 26);
+    mv(IDC_CHK_CLIPBOARD,    30, 184, 480, 26);
+    mv(IDC_CHK_KVM,          30, 212, 480, 26);
+    mv(IDC_CHK_AUDIO,        30, 240, 480, 26);
+    mv(IDC_CHK_AUTOSTART,    30, 268, 480, 26);
+    mv(IDC_CHK_AUTOCONNECT,  30, 296, 480, 26);
+    mv(IDC_CHK_AUTORECONNECT,30, 324, 480, 26);
+    mv(IDC_CHK_LID_BYPASS,   30, 352, 480, 26);
+    mv(IDC_CHK_DIM_SURFACE,  30, 380, 480, 26);
+    mv(IDC_CHK_AUTOUPDATE,   30, 408, 480, 26);
+    mv(IDC_CHK_ALLOW_REMOTE, 30, 436, 480, 26);
 
     // Card: Updates, Vertrauen & Sprache (16, 476, 508, 148)
     mv(IDC_LBL_LANG,         30, 490, 150, 22, g_boldFont);
@@ -1262,6 +1267,7 @@ void ApplySenderLanguage(HWND hwnd) {
 
     SetDlgItemTextW(hwnd, IDC_CHK_CLIPBOARD,     Tr(L"Geteilte Zwischenablage (Text & Bilder)", L"Shared Clipboard (Text & Images)"));
     SetDlgItemTextW(hwnd, IDC_CHK_KVM,           Tr(L"KVM-Steuerung (Maus & Tastatur vom PC)", L"KVM Control (PC Mouse & Keyboard)"));
+    SetDlgItemTextW(hwnd, IDC_CHK_AUDIO,         Tr(L"Laptop-Ton an PC streamen (WASAPI Audio)", L"Stream laptop audio to PC (WASAPI Audio)"));
     SetDlgItemTextW(hwnd, IDC_CHK_AUTOSTART,     Tr(L"Mit Windows starten (System-Tray)", L"Start with Windows (System Tray)"));
     SetDlgItemTextW(hwnd, IDC_CHK_AUTOCONNECT,   Tr(L"Beim Start automatisch verbinden", L"Auto-connect on startup"));
     SetDlgItemTextW(hwnd, IDC_CHK_AUTORECONNECT, Tr(L"Bei Abbruch automatisch wiederverbinden", L"Auto-reconnect on disconnect"));
@@ -1343,7 +1349,8 @@ void CreateUiControls(HWND hwnd) {
     SendMessageW(codecCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"H.264 Low-Latency"));
     SendMessageW(codecCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"HEVC (H.265) Low-Latency"));
     SendMessageW(codecCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Delta Lossless (4:4:4)"));
-    int savedCodec = std::clamp(LoadSetting(L"CodecIdx", 0), 0, 2);
+    SendMessageW(codecCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"HEVC 10-Bit (P010)"));
+    int savedCodec = std::clamp(LoadSetting(L"CodecIdx", 0), 0, 3);
     SendMessageW(codecCb, CB_SETCURSEL, savedCodec, 0);
 
     addCtrl(L"BUTTON", L"Auto | Erweitert", BS_OWNERDRAW | WS_TABSTOP, IDC_SW_STREAM_MODE);
@@ -1395,6 +1402,11 @@ void CreateUiControls(HWND hwnd) {
     bool kvmEnabled = LoadSetting(L"KvmEnabled", 1) != 0;
     SetToggleChecked(hwnd, IDC_CHK_KVM, kvmEnabled);
     if (g_engine) g_engine->SetKvmEnabled(kvmEnabled);
+
+    addCtrl(L"BUTTON", L"Laptop-Ton an PC streamen (WASAPI Audio)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUDIO);
+    bool audioEnabled = LoadSetting(L"AudioEnabled", 1) != 0;
+    SetToggleChecked(hwnd, IDC_CHK_AUDIO, audioEnabled);
+    if (g_engine) g_engine->SetAudioEnabled(audioEnabled);
 
     addCtrl(L"BUTTON", L"Mit Windows starten (System-Tray)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOSTART);
     SetToggleChecked(hwnd, IDC_CHK_AUTOSTART, s2p::IsAutostartEnabled(s2p::kAutostartSenderValueName));
@@ -2098,7 +2110,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                          g_currentDpi);
             return TRUE;
         }
-        if (id == IDC_CHK_CLIPBOARD || id == IDC_CHK_KVM || id == IDC_CHK_AUTOSTART ||
+        if (id == IDC_CHK_CLIPBOARD || id == IDC_CHK_KVM || id == IDC_CHK_AUDIO || id == IDC_CHK_AUTOSTART ||
             id == IDC_CHK_AUTOCONNECT || id == IDC_CHK_AUTORECONNECT || id == IDC_CHK_LID_BYPASS ||
             id == IDC_CHK_DIM_SURFACE || id == IDC_CHK_AUTOUPDATE || id == IDC_CHK_ALLOW_REMOTE) {
             s2p::ui::DrawToggleSwitch(dis, g_theme, IsToggleChecked(hwnd, id), g_currentDpi);
@@ -2186,6 +2198,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool checked = ToggleSwitch(hwnd, IDC_CHK_KVM);
             if (g_engine) g_engine->SetKvmEnabled(checked);
             SaveSetting(L"KvmEnabled", checked ? 1 : 0);
+            return 0;
+        }
+        case IDC_CHK_AUDIO: {
+            bool checked = ToggleSwitch(hwnd, IDC_CHK_AUDIO);
+            if (g_engine) g_engine->SetAudioEnabled(checked);
+            SaveSetting(L"AudioEnabled", checked ? 1 : 0);
             return 0;
         }
         case IDC_CHK_AUTOSTART: {
@@ -2443,6 +2461,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SaveSetting(L"DimSurfaceOnExternal", 0);
         return 0;
 
+    case WM_APP_HUD_SYNC: {
+        auto codec = static_cast<s2p::CodecType>(wp);
+        uint32_t fps = static_cast<uint32_t>(lp);
+        int codecIdx = 0;
+        if (codec == s2p::CodecType::HEVC) codecIdx = 1;
+        else if (codec == s2p::CodecType::DeltaLossless) codecIdx = 2;
+        else if (codec == s2p::CodecType::HEVC10) codecIdx = 3;
+        SendDlgItemMessageW(hwnd, IDC_CODEC_COMBO, CB_SETCURSEL, codecIdx, 0);
+        SaveSetting(L"CodecIdx", codecIdx);
+        int fpsIdx = s2p::FindFpsPresetIndex(fps);
+        SendDlgItemMessageW(hwnd, IDC_FPS_COMBO, CB_SETCURSEL, fpsIdx, 0);
+        SaveSetting(L"FpsSetting", static_cast<int>(fps));
+        SaveSetting(L"FpsIdx", fpsIdx);
+        return 0;
+    }
+
     case WM_CONNECT_DONE: {
         EnableWindow(GetDlgItem(hwnd, IDC_BTN_CONNECT), TRUE);
         if (g_engine && !g_closing.load()) {
@@ -2675,6 +2709,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
         if (!PostMessageW(g_hwnd, WM_REMOTE_CONNECT_REQ, 0, reinterpret_cast<LPARAM>(msg))) {
             delete msg;
         }
+    });
+    engine.SetHudStreamControlCallback([](s2p::CodecType codec, uint32_t targetFps) {
+        if (g_closing.load() || !g_hwnd || !IsWindow(g_hwnd)) return;
+        PostMessageW(g_hwnd, WM_APP_HUD_SYNC, static_cast<WPARAM>(codec), static_cast<LPARAM>(targetFps));
     });
     engine.StartRemoteConnectListener();
     if (allowRemoteInit) {

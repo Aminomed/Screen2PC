@@ -417,6 +417,59 @@ void D3D11Renderer::FlushRelativeMouseMove() {
     ev.normY = static_cast<float>(scaledDy);
     ev.wheelDelta = 0;
     m_kvmMouseCb(ev);
+
+    // Seamless Edge KVM (100% user-mode, hook-free): if the Laptop cursor is already against
+    // the configured edge and the user pushes further past it, release KVM capture cleanly.
+    const auto edge = static_cast<EdgeKvmMode>(m_edgeKvmMode.load(std::memory_order_relaxed));
+    if (m_kvmCaptured && edge != EdgeKvmMode::Off && m_cursorVisible && m_srcWidth >= 64 && m_srcHeight >= 64) {
+        const int32_t maxX = static_cast<int32_t>(m_srcWidth) - 1;
+        const int32_t maxY = static_cast<int32_t>(m_srcHeight) - 1;
+        int32_t pushDelta = 0;
+        if (edge == EdgeKvmMode::Left && m_cursorX <= 3 && scaledDx < 0) pushDelta = -scaledDx;
+        else if (edge == EdgeKvmMode::Right && m_cursorX >= maxX - 3 && scaledDx > 0) pushDelta = scaledDx;
+        else if (edge == EdgeKvmMode::Top && m_cursorY <= 3 && scaledDy < 0) pushDelta = -scaledDy;
+        else if (edge == EdgeKvmMode::Bottom && m_cursorY >= maxY - 3 && scaledDy > 0) pushDelta = scaledDy;
+
+        if (pushDelta > 0) {
+            const uint64_t now = GetTickCount64();
+            if (m_edgePushStartTick == 0) m_edgePushStartTick = now;
+            m_edgeOvershootPx += pushDelta;
+            if (m_edgeOvershootPx >= 24 && (now - m_edgePushStartTick) >= 70) {
+                m_edgeOvershootPx = 0;
+                m_edgePushStartTick = 0;
+                m_edgeReleaseTick = now;
+                m_escReleasedCapture = false;
+                SetKvmCapture(false);
+                if (m_hwnd) {
+                    RECT wr{};
+                    if (GetWindowRect(m_hwnd, &wr)) {
+                        int px = (wr.left + wr.right) / 2;
+                        int py = (wr.top + wr.bottom) / 2;
+                        if (edge == EdgeKvmMode::Left) {
+                            px = wr.left - 8;
+                            py = wr.top + static_cast<int>((static_cast<int64_t>(std::clamp(m_cursorY, 0, maxY)) * (wr.bottom - wr.top)) / std::max(1, maxY));
+                        } else if (edge == EdgeKvmMode::Right) {
+                            px = wr.right + 8;
+                            py = wr.top + static_cast<int>((static_cast<int64_t>(std::clamp(m_cursorY, 0, maxY)) * (wr.bottom - wr.top)) / std::max(1, maxY));
+                        } else if (edge == EdgeKvmMode::Top) {
+                            px = wr.left + static_cast<int>((static_cast<int64_t>(std::clamp(m_cursorX, 0, maxX)) * (wr.right - wr.left)) / std::max(1, maxX));
+                            py = wr.top - 8;
+                        } else if (edge == EdgeKvmMode::Bottom) {
+                            px = wr.left + static_cast<int>((static_cast<int64_t>(std::clamp(m_cursorX, 0, maxX)) * (wr.right - wr.left)) / std::max(1, maxX));
+                            py = wr.bottom + 8;
+                        }
+                        SetCursorPos(px, py);
+                    }
+                }
+            }
+        } else {
+            m_edgeOvershootPx = 0;
+            m_edgePushStartTick = 0;
+        }
+    } else {
+        m_edgeOvershootPx = 0;
+        m_edgePushStartTick = 0;
+    }
 }
 
 void D3D11Renderer::WarpSurfaceCursorToClientPoint(int32_t clientX, int32_t clientY) {
@@ -982,11 +1035,12 @@ void D3D11Renderer::ResizeSwapChain(uint32_t w, uint32_t h) {
     m_needRepaint.store(true);
 }
 
-bool D3D11Renderer::EnsureFrameTexture(uint32_t width, uint32_t height) {
+bool D3D11Renderer::EnsureFrameTexture(uint32_t width, uint32_t height, bool is10Bit) {
     if (!m_device) return false;
     uint32_t targetW = std::max<uint32_t>(width, 2) & ~1u;
     uint32_t targetH = std::max<uint32_t>(height, 2) & ~1u;
-    if (m_frameTex && m_srcWidth == std::max<uint32_t>(width, 1) && m_srcHeight == std::max<uint32_t>(height, 1)) {
+    if (m_frameTex && m_srcWidth == std::max<uint32_t>(width, 1) && m_srcHeight == std::max<uint32_t>(height, 1) &&
+        m_nv12Is10Bit == is10Bit && m_nv12Tex[0] != nullptr) {
         return true;
     }
     m_srcWidth = std::max<uint32_t>(width, 1);
@@ -1001,6 +1055,7 @@ bool D3D11Renderer::EnsureFrameTexture(uint32_t width, uint32_t height) {
     }
     m_nv12ReadIdx.store(0, std::memory_order_relaxed);
     m_frameIsNv12.store(false);
+    m_nv12Is10Bit = false;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = m_srcWidth;
@@ -1017,31 +1072,50 @@ bool D3D11Renderer::EnsureFrameTexture(uint32_t width, uint32_t height) {
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC nvd{};
-    nvd.Width = targetW;
-    nvd.Height = targetH;
-    nvd.MipLevels = 1;
-    nvd.ArraySize = 1;
-    nvd.Format = DXGI_FORMAT_NV12;
-    nvd.SampleDesc.Count = 1;
-    nvd.Usage = D3D11_USAGE_DEFAULT;
-    nvd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    auto createYuvRing = [&](bool use10Bit) -> bool {
+        D3D11_TEXTURE2D_DESC nvd{};
+        nvd.Width = targetW;
+        nvd.Height = targetH;
+        nvd.MipLevels = 1;
+        nvd.ArraySize = 1;
+        nvd.Format = use10Bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        nvd.SampleDesc.Count = 1;
+        nvd.Usage = D3D11_USAGE_DEFAULT;
+        nvd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
-    yDesc.Format = DXGI_FORMAT_R8_UNORM;
-    yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    yDesc.Texture2D.MipLevels = 1;
+        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
+        yDesc.Format = use10Bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        yDesc.Texture2D.MipLevels = 1;
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
-    uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
-    uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    uvDesc.Texture2D.MipLevels = 1;
+        D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
+        uvDesc.Format = use10Bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+        uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        uvDesc.Texture2D.MipLevels = 1;
 
-    for (int i = 0; i < 2; ++i) {
-        if (SUCCEEDED(m_device->CreateTexture2D(&nvd, nullptr, &m_nv12Tex[i])) && m_nv12Tex[i]) {
-            m_device->CreateShaderResourceView(m_nv12Tex[i].Get(), &yDesc, &m_nv12YSrv[i]);
-            m_device->CreateShaderResourceView(m_nv12Tex[i].Get(), &uvDesc, &m_nv12UvSrv[i]);
+        for (int i = 0; i < 2; ++i) {
+            m_nv12UvSrv[i].Reset();
+            m_nv12YSrv[i].Reset();
+            m_nv12Tex[i].Reset();
+            if (FAILED(m_device->CreateTexture2D(&nvd, nullptr, &m_nv12Tex[i])) || !m_nv12Tex[i] ||
+                FAILED(m_device->CreateShaderResourceView(m_nv12Tex[i].Get(), &yDesc, &m_nv12YSrv[i])) ||
+                FAILED(m_device->CreateShaderResourceView(m_nv12Tex[i].Get(), &uvDesc, &m_nv12UvSrv[i]))) {
+                for (int j = 0; j <= i; ++j) {
+                    m_nv12UvSrv[j].Reset();
+                    m_nv12YSrv[j].Reset();
+                    m_nv12Tex[j].Reset();
+                }
+                return false;
+            }
         }
+        return true;
+    };
+
+    if (is10Bit && createYuvRing(true)) {
+        m_nv12Is10Bit = true;
+    } else {
+        createYuvRing(false);
+        m_nv12Is10Bit = false;
     }
 
     return true;
@@ -1417,10 +1491,13 @@ void D3D11Renderer::UpdateHudTextureIfNeeded() {
 
     const std::wstring text = ss.str();
     const bool showActions = (m_hudHovered && !m_kvmCaptured);
+    const bool smoothOn = m_smoothVSync.load(std::memory_order_relaxed);
+    const bool audioMuted = m_hudAudioMuted.load(std::memory_order_relaxed);
 
     std::wostringstream keySs;
     keySs << text << L"#" << (showActions ? 1 : 0) << L"#" << m_hudHoverBtn
-          << L"#" << (m_fullscreen ? 1 : 0) << L"#" << (m_kvmEnabled ? 1 : 0) << L"#" << dpi;
+          << L"#" << (m_fullscreen ? 1 : 0) << L"#" << (m_kvmEnabled ? 1 : 0)
+          << L"#" << (smoothOn ? 1 : 0) << L"#" << (audioMuted ? 1 : 0) << L"#" << dpi;
     const std::wstring key = keySs.str();
 
     // Update m_hudRect position even if texture content didn't change
@@ -1446,14 +1523,24 @@ void D3D11Renderer::UpdateHudTextureIfNeeded() {
     const int padX = sc(14);
     const int dotArea = sc(16);
     const int pillH = sc(30);
-    const int btnGap = sc(6);
-    const int btnW[3] = { sc(48), sc(68), sc(84) };
-    const wchar_t* btnLbl[3] = { L"KVM", m_fullscreen ? L"Fenster" : L"Vollbild", L"Ausblenden" };
+    const int btnGap = sc(5);
+    const int btnW[kHudBtnCount] = { sc(52), sc(42), sc(60), sc(52), sc(44), sc(66), sc(80) };
+    const wchar_t* btnLbl[kHudBtnCount] = {
+        L"Codec",
+        L"FPS",
+        L"Smooth",
+        audioMuted ? L"Stumm" : L"Ton",
+        L"KVM",
+        m_fullscreen ? L"Fenster" : L"Vollbild",
+        L"Ausblenden"
+    };
 
-    int actionsW = 0;
-    if (showActions) {
-        actionsW = sc(10) + btnW[0] + btnGap + btnW[1] + btnGap + btnW[2];
+    int totalBtnsW = 0;
+    for (int i = 0; i < kHudBtnCount; ++i) {
+        totalBtnsW += btnW[i];
+        if (i + 1 < kHudBtnCount) totalBtnsW += btnGap;
     }
+    int actionsW = showActions ? (sc(10) + totalBtnsW) : 0;
 
     int pillW = std::min<int>(static_cast<int>(m_winWidth) - sc(20),
                               padX + dotArea + txtSz.cx + actionsW + padX);
@@ -1515,15 +1602,22 @@ void D3D11Renderer::UpdateHudTextureIfNeeded() {
     int left = (static_cast<int>(m_winWidth) - pillW) / 2;
     int top = sc(10);
     m_hudRect = RECT{ left, top, left + pillW, top + pillH };
-    for (int i = 0; i < 3; ++i) m_hudBtnRects[i] = RECT{};
+    for (int i = 0; i < kHudBtnCount; ++i) m_hudBtnRects[i] = RECT{};
 
     if (showActions) {
-        int bx = pillW - padX - (btnW[0] + btnGap + btnW[1] + btnGap + btnW[2]);
+        int bx = pillW - padX - totalBtnsW;
         int bh = pillH - sc(8);
         int by = sc(4);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kHudBtnCount; ++i) {
             RECT brc{ bx, by, bx + btnW[i], by + bh };
-            COLORREF bFill = (m_hudHoverBtn == i) ? RGB(59, 130, 246) : RGB(44, 48, 60);
+            COLORREF bFill = RGB(44, 48, 60);
+            if (m_hudHoverBtn == i) {
+                bFill = RGB(59, 130, 246);
+            } else if (i == 2 && smoothOn) {
+                bFill = RGB(37, 99, 235);
+            } else if (i == 3 && audioMuted) {
+                bFill = RGB(180, 83, 9);
+            }
             HBRUSH bBr = CreateSolidBrush(bFill);
             HPEN bPen = CreatePen(PS_SOLID, 1, RGB(84, 90, 110));
             ob = SelectObject(memDc, bBr);
@@ -1901,7 +1995,7 @@ bool D3D11Renderer::RecreateDeviceAndResources() {
 
     if (!CreateDeviceAndShaders() ||
         !CreateSwapChain(m_winWidth, m_winHeight) ||
-        !EnsureFrameTexture(m_srcWidth, m_srcHeight)) {
+        !EnsureFrameTexture(m_srcWidth, m_srcHeight, m_nv12Is10Bit)) {
         return false;
     }
 
@@ -2129,7 +2223,7 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             bool inHud = PtInRect(&hitRc, POINT{ mx, my }) != FALSE;
             int hoverBtn = -1;
             if (inHud) {
-                for (int i = 0; i < 3; ++i) {
+                for (int i = 0; i < kHudBtnCount; ++i) {
                     if (PtInRect(&m_hudBtnRects[i], POINT{ mx, my })) {
                         hoverBtn = i;
                         break;
@@ -2148,6 +2242,30 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             m_needRepaint.store(true);
             SignalWake();
         }
+        // Seamless Edge KVM Auto-Enter (100% user-mode, hook-free):
+        // When the PC cursor enters through the configured edge after cooldown, engage KVM capture cleanly.
+        const auto edge = static_cast<EdgeKvmMode>(m_edgeKvmMode.load(std::memory_order_relaxed));
+        if (!m_kvmCaptured && m_kvmEnabled && edge != EdgeKvmMode::Off && !m_hudHovered &&
+            m_winWidth >= 64 && m_winHeight >= 64) {
+            const uint64_t now = GetTickCount64();
+            if (now - m_edgeReleaseTick >= 450) {
+                bool atEdge = false;
+                if (edge == EdgeKvmMode::Left && mx <= 8) atEdge = true;
+                else if (edge == EdgeKvmMode::Right && mx >= static_cast<int>(m_winWidth) - 9) atEdge = true;
+                else if (edge == EdgeKvmMode::Top && my <= 8) atEdge = true;
+                else if (edge == EdgeKvmMode::Bottom && my >= static_cast<int>(m_winHeight) - 9) atEdge = true;
+                if (atEdge) {
+                    m_escReleasedCapture = false;
+                    if (GetFocus() != hwnd) {
+                        SetForegroundWindow(hwnd);
+                        SetFocus(hwnd);
+                    }
+                    WarpSurfaceCursorToClientPoint(mx, my);
+                    SetKvmCapture(true);
+                    break;
+                }
+            }
+        }
         EmitMouseEvent(kMouseMove, mx, my);
         break;
     }
@@ -2155,16 +2273,24 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         int mx = static_cast<int16_t>(LOWORD(lp));
         int my = static_cast<int16_t>(HIWORD(lp));
         if (!m_kvmCaptured && m_hudVisible.load(std::memory_order_relaxed) && m_hudHovered) {
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < kHudBtnCount; ++i) {
                 if (PtInRect(&m_hudBtnRects[i], POINT{ mx, my })) {
                     if (i == 0) {
+                        if (m_hudActionCb) m_hudActionCb(HudAction::CycleCodec);
+                    } else if (i == 1) {
+                        if (m_hudActionCb) m_hudActionCb(HudAction::CycleFps);
+                    } else if (i == 2) {
+                        if (m_hudActionCb) m_hudActionCb(HudAction::ToggleSmooth);
+                    } else if (i == 3) {
+                        if (m_hudActionCb) m_hudActionCb(HudAction::ToggleAudioMute);
+                    } else if (i == 4) {
                         bool enabling = !m_kvmEnabled;
                         m_escReleasedCapture = false;
                         SetKvmEnabled(enabling);
                         if (m_kvmToggleCb) m_kvmToggleCb(enabling);
-                    } else if (i == 1) {
+                    } else if (i == 5) {
                         ToggleFullscreen();
-                    } else if (i == 2) {
+                    } else if (i == 6) {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                     return 0;

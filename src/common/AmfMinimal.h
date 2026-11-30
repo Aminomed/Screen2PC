@@ -525,6 +525,7 @@ inline constexpr amf_int64 kAvcOutI = 1;
 // HEVC enums & keys
 inline constexpr amf_int64 kHevcUsageUltraLowLatency = 1;
 inline constexpr amf_int64 kHevcProfileMain = 1;
+inline constexpr amf_int64 kHevcProfileMain10 = 2;
 inline constexpr amf_int64 kHevcQualitySpeed = 10;
 inline constexpr amf_int64 kHevcRcLatencyConstrainedVbr = 1;
 inline constexpr amf_int64 kHevcRcCbr = 3;

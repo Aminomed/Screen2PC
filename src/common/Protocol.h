@@ -17,9 +17,11 @@ constexpr uint16_t kPortFileTransfer = 48214; // Dedicated bidirectional TCP Fil
 constexpr uint16_t kPortRealtimeUdp  = 48215; // Ultra-low-latency bidirectional UDP for KvmMouse & CursorUpdate
 constexpr uint16_t kPortVideoUdpBase = 48216; // UDP Video + RS-FEC stream per monitor (48216 + monitorIndex)
 constexpr uint16_t kPortRemoteConnect = 48218; // UDP Remote-Connect trigger & probe (PC -> Laptop)
+constexpr uint16_t kPortAudioUdp     = 48219; // UDP Low-Latency WASAPI Loopback Audio (Laptop -> PC)
 
 constexpr uint32_t kVideoUdpFecMagic      = 0x53325646; // "S2VF"
 constexpr uint32_t kHelloReceiverExtMagic = 0x53324944; // "S2ID"
+constexpr uint32_t kAudioUdpMagic         = 0x53324155; // "S2AU"
 
 constexpr size_t   kMaxMonitors     = 2;
 constexpr size_t   kMaxFrameBytes   = 64 * 1024 * 1024; // 64 MB safety cap
@@ -28,7 +30,16 @@ enum class CodecType : uint8_t {
     Auto          = 0,
     H264          = 1,
     DeltaLossless = 2,
-    HEVC          = 3
+    HEVC          = 3,
+    HEVC10        = 4  // 10-bit HEVC Main10 (P010), automatic fallback to 8-bit HEVC
+};
+
+enum class EdgeKvmMode : uint8_t {
+    Off    = 0,
+    Left   = 1,
+    Right  = 2,
+    Top    = 3,
+    Bottom = 4
 };
 
 enum class MsgType : uint16_t {
@@ -58,6 +69,7 @@ enum class MsgType : uint16_t {
     // TCP Control - Pairing & Live Reconfiguration
     PairResult        = 23,
     ReconfigureStream = 24,
+    HudStreamControl  = 25, // PC Quick-HUD -> Laptop live codec/FPS switch
 
     // TCP Control - Shared Clipboard
     ClipboardSync     = 30,
@@ -93,6 +105,7 @@ enum FrameFlags : uint32_t {
     kFrameFlagNone     = 0,
     kFrameFlagKeyframe = 1 << 0,
     kFrameFlagFullRect = 1 << 1,
+    kFrameFlag10Bit    = 1 << 2
 };
 
 enum RemoteConnectStatus : uint8_t {
@@ -257,6 +270,22 @@ struct ReconfigureStreamPayload {
     uint8_t  pad[3];
     uint32_t bitrateMbps;
     uint32_t targetFps;
+};
+
+struct HudStreamControlPayload {
+    uint8_t  codec;            // CodecType, or 0xFF = keep current
+    uint8_t  pad[3];
+    uint32_t targetFps;        // 0 = Auto, 30/60/90/120, or 0xFFFFFFFFu = keep current
+};
+
+struct AudioPacketHeader {
+    uint32_t magic;            // kAudioUdpMagic ("S2AU")
+    uint32_t seq;              // Monotonic packet sequence number
+    uint32_t sampleRate;       // 48000 Hz
+    uint16_t channels;         // 2 (Stereo)
+    uint16_t bitsPerSample;    // 16 (PCM S16LE)
+    uint16_t frameCount;       // Number of audio frames (e.g. 240 = 5 ms @ 48 kHz)
+    uint16_t dataBytes;        // Payload bytes following this header (frameCount * channels * 2)
 };
 
 struct SessionAckPayload {

@@ -59,7 +59,7 @@ german.TaskGroupSetup=Systemeinrichtung:
 german.TaskGroupIcons=Verknuepfungen:
 german.TaskAutostart=Beim Windows-Start minimiert im System-Tray starten
 german.TaskInstallDriver=Virtuellen Display-Treiber installieren (Zertifikat + UMDF v2 IddCx)
-german.TaskOpenFirewall=Windows-Firewall-Ports freigeben (TCP 48211-48215, UDP 48210/48215-48217)
+german.TaskOpenFirewall=Windows-Firewall-Ports freigeben (TCP 48211-48215, UDP 48210/48215-48217/48219)
 german.TaskDesktopIcon=Desktop-Verknuepfung erstellen
 german.StatusInstallingDriver=Installiere Screen2PC Virtual Display Treiber (Laptop)...
 german.StatusOpeningFirewall=Richte Windows-Firewall-Regeln fuer Screen2PC Receiver ein...
@@ -76,7 +76,7 @@ english.TaskGroupSetup=System Setup:
 english.TaskGroupIcons=Shortcuts:
 english.TaskAutostart=Start minimized in system tray at Windows logon
 english.TaskInstallDriver=Install Virtual Display Driver (certificate + UMDF v2 IddCx)
-english.TaskOpenFirewall=Open Windows Firewall ports (TCP 48211-48215, UDP 48210/48215-48217)
+english.TaskOpenFirewall=Open Windows Firewall ports (TCP 48211-48215, UDP 48210/48215-48217/48219)
 english.TaskDesktopIcon=Create desktop shortcut
 english.StatusInstallingDriver=Installing Screen2PC Virtual Display Driver (Laptop)...
 english.StatusOpeningFirewall=Configuring Windows Firewall rules for Screen2PC Receiver...
@@ -137,7 +137,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""S
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Screen2PC"""; StatusMsg: "{cm:StatusOpeningFirewall}"; Components: pc; Tasks: openfirewall; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Screen2PC Discovery"""; StatusMsg: "{cm:StatusOpeningFirewall}"; Components: pc; Tasks: openfirewall; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Screen2PC"" dir=in action=allow protocol=TCP localport=48211-48215"; StatusMsg: "{cm:StatusOpeningFirewall}"; Components: pc; Tasks: openfirewall; Flags: runhidden waituntilterminated
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Screen2PC Discovery"" dir=in action=allow protocol=UDP localport=48210,48215,48216,48217"; StatusMsg: "{cm:StatusOpeningFirewall}"; Components: pc; Tasks: openfirewall; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Screen2PC Discovery"" dir=in action=allow protocol=UDP localport=48210,48215,48216,48217,48219"; StatusMsg: "{cm:StatusOpeningFirewall}"; Components: pc; Tasks: openfirewall; Flags: runhidden waituntilterminated
 
 ; Configure or clear autostart via the executables themselves
 Filename: "{app}\Screen2PC.Sender.exe"; Parameters: "--install-autostart"; StatusMsg: "{cm:StatusConfigAutostart}"; Components: laptop; Tasks: autostart; Flags: runhidden waituntilterminated

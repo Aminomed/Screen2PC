@@ -90,7 +90,7 @@ bool ContainsIdrNalu(const uint8_t* data, size_t size, CodecType codec) {
                 hdrIdx = i + 4;
             }
             if (hdrIdx > 0 && hdrIdx < size) {
-                if (codec == CodecType::HEVC) {
+                if (codec == CodecType::HEVC || codec == CodecType::HEVC10) {
                     const uint8_t nalType = static_cast<uint8_t>((data[hdrIdx] >> 1) & 0x3F);
                     if (nalType >= 16 && nalType <= 21) return true; // BLA / IDR / CRA IRAP
                 } else {
@@ -349,8 +349,10 @@ bool H264Encoder::Init(ID3D11Device* d3dDevice,
                        CodecType codec) {
     Shutdown();
 
-    m_codec = (codec == CodecType::HEVC) ? CodecType::HEVC : CodecType::H264;
-    const bool isHevc = (m_codec == CodecType::HEVC);
+    m_codec = (codec == CodecType::HEVC10) ? CodecType::HEVC10
+            : (codec == CodecType::HEVC)   ? CodecType::HEVC
+                                           : CodecType::H264;
+    const bool isHevc = (m_codec == CodecType::HEVC || m_codec == CodecType::HEVC10);
 
     // H.264/HEVC 4:2:0 requires even dimensions
     m_width = width & ~1u;
@@ -390,6 +392,13 @@ bool H264Encoder::Init(ID3D11Device* d3dDevice,
                                      std::to_wstring(m_fps) + L"fps, " + std::to_wstring(m_bitrateBps / 1000000u) + L"Mbit/s)");
             return true;
         }
+    }
+
+    // 10-bit HEVC (P010) requires Direct AMD AMF hardware encoder; fail cleanly so SenderEngine falls back to 8-bit HEVC.
+    if (m_codec == CodecType::HEVC10) {
+        Logger::Instance().Warn("HEVC10_FALLBACK", L"HEVC 10-Bit (AMF P010) unavailable on this GPU; falling back to 8-bit HEVC.");
+        Shutdown();
+        return false;
     }
 
     HRESULT hr = MFStartup(MF_VERSION);
@@ -1138,8 +1147,10 @@ bool H264Decoder::Init(ID3D11Device* d3dDevice,
         return false;
     }
 
-    m_codec = (codec == CodecType::HEVC) ? CodecType::HEVC : CodecType::H264;
-    const bool isHevc = (m_codec == CodecType::HEVC);
+    m_codec = (codec == CodecType::HEVC10) ? CodecType::HEVC10
+            : (codec == CodecType::HEVC)   ? CodecType::HEVC
+                                           : CodecType::H264;
+    const bool isHevc = (m_codec == CodecType::HEVC || m_codec == CodecType::HEVC10);
     const GUID subtype = isHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
 
     m_width = width;
@@ -1317,42 +1328,47 @@ bool H264Decoder::Init(ID3D11Device* d3dDevice,
 }
 
 bool H264Decoder::ConfigureOutputType() {
-    for (DWORD i = 0; ; ++i) {
-        Microsoft::WRL::ComPtr<IMFMediaType> outType;
-        HRESULT hr = m_mft->GetOutputAvailableType(0, i, &outType);
-        if (FAILED(hr)) break;
-        GUID sub{};
-        outType->GetGUID(MF_MT_SUBTYPE, &sub);
-        if (sub == MFVideoFormat_NV12) {
-            if (SUCCEEDED(m_mft->SetOutputType(0, outType.Get(), 0))) {
-                UINT32 w = 0, h = 0;
-                if (SUCCEEDED(MFGetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
-                    m_codedWidth = w;
-                    m_codedHeight = h;
-                    if (m_width == 0 || m_height == 0) {
-                        m_width = w;
-                        m_height = h;
+    const GUID preferredSub = (m_codec == CodecType::HEVC10) ? MFVideoFormat_P010 : MFVideoFormat_NV12;
+    for (int pass = 0; pass < 2; ++pass) {
+        const GUID wantSub = (pass == 0) ? preferredSub : MFVideoFormat_NV12;
+        if (pass == 1 && preferredSub == MFVideoFormat_NV12) break;
+        for (DWORD i = 0; ; ++i) {
+            Microsoft::WRL::ComPtr<IMFMediaType> outType;
+            HRESULT hr = m_mft->GetOutputAvailableType(0, i, &outType);
+            if (FAILED(hr)) break;
+            GUID sub{};
+            outType->GetGUID(MF_MT_SUBTYPE, &sub);
+            if (sub == wantSub) {
+                if (SUCCEEDED(m_mft->SetOutputType(0, outType.Get(), 0))) {
+                    UINT32 w = 0, h = 0;
+                    if (SUCCEEDED(MFGetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                        m_codedWidth = w;
+                        m_codedHeight = h;
+                        if (m_width == 0 || m_height == 0) {
+                            m_width = w;
+                            m_height = h;
+                        }
                     }
+                    MFVideoArea area{};
+                    UINT32 areaBytes = 0;
+                    if (SUCCEEDED(outType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &areaBytes)) &&
+                        areaBytes == sizeof(MFVideoArea) && area.Area.cx > 0 && area.Area.cy > 0) {
+                        m_width = static_cast<uint32_t>(area.Area.cx);
+                        m_height = static_cast<uint32_t>(area.Area.cy);
+                    }
+                    UINT32 stride = 0;
+                    if (SUCCEEDED(outType->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)) && stride > 0) {
+                        m_decodedStride = stride;
+                    } else {
+                        m_decodedStride = (wantSub == MFVideoFormat_P010) ? (m_codedWidth * 2u) : m_codedWidth;
+                    }
+                    MFT_OUTPUT_STREAM_INFO osi{};
+                    if (SUCCEEDED(m_mft->GetOutputStreamInfo(0, &osi))) {
+                        m_mftProvidesOutputSamples = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+                        m_outputBufferSize = osi.cbSize;
+                    }
+                    return true;
                 }
-                MFVideoArea area{};
-                UINT32 areaBytes = 0;
-                if (SUCCEEDED(outType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &areaBytes)) &&
-                    areaBytes == sizeof(MFVideoArea) && area.Area.cx > 0 && area.Area.cy > 0) {
-                    m_width = static_cast<uint32_t>(area.Area.cx);
-                    m_height = static_cast<uint32_t>(area.Area.cy);
-                }
-                UINT32 stride = 0;
-                if (SUCCEEDED(outType->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)) && stride > 0) {
-                    m_decodedStride = stride;
-                } else {
-                    m_decodedStride = m_codedWidth;
-                }
-                MFT_OUTPUT_STREAM_INFO osi{};
-                if (SUCCEEDED(m_mft->GetOutputStreamInfo(0, &osi))) {
-                    m_mftProvidesOutputSamples = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
-                    m_outputBufferSize = osi.cbSize;
-                }
-                return true;
             }
         }
     }
@@ -1413,7 +1429,9 @@ bool H264Decoder::CopyNv12TexToTarget(ID3D11Texture2D* srcNv12Tex, uint32_t subr
     D3D11_TEXTURE2D_DESC dstDesc{};
     srcNv12Tex->GetDesc(&srcDesc);
     dstNv12Tex->GetDesc(&dstDesc);
-    if (srcDesc.Format != DXGI_FORMAT_NV12 || dstDesc.Format != DXGI_FORMAT_NV12) return false;
+    const bool fmtOk = (srcDesc.Format == dstDesc.Format) &&
+                       (srcDesc.Format == DXGI_FORMAT_NV12 || srcDesc.Format == DXGI_FORMAT_P010);
+    if (!fmtOk) return false;
 
     uint32_t copyW = std::min(srcDesc.Width, dstDesc.Width);
     uint32_t copyH = std::min(srcDesc.Height, dstDesc.Height);

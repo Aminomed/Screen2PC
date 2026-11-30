@@ -47,6 +47,10 @@ public:
                       std::vector<uint8_t>& outCpuBgra,
                       uint32_t& outCpuStride);
 
+    // Fast GPU-only change check for Zero-Encode Idle-Skip in H.264 / HEVC / HEVC10:
+    // returns false when 0 tiles changed (skip encode + send completely), true when changed (and updates prev GPU tex).
+    bool HasAnyChange(ID3D11Texture2D* curBgraTex);
+
 private:
     bool CreateResources();
     bool EnsureCurSrv(ID3D11Texture2D* curBgraTex, DXGI_FORMAT fmt, ID3D11ShaderResourceView** outSrv);

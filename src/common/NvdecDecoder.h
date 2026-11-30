@@ -35,12 +35,13 @@ public:
     void Shutdown();
 
     bool IsInitialized() const { return m_initialized; }
+    bool Is10Bit() const { return m_is10Bit; }
     uint32_t Width() const { return m_width; }
     uint32_t Height() const { return m_height; }
     CodecType ActiveCodec() const { return m_codec; }
     std::wstring BackendName() const;
 
-    // Decodes an Annex-B H.264/HEVC access unit directly into outNv12Texture (DXGI_FORMAT_NV12)
+    // Decodes an Annex-B H.264/HEVC access unit directly into outNv12Texture (DXGI_FORMAT_NV12 or DXGI_FORMAT_P010)
     // and/or outBgraCpu. Returns true if a frame was produced on this call.
     bool Decode(const uint8_t* annexBData,
                 size_t dataSize,
@@ -67,6 +68,7 @@ private:
     CodecType m_codec = CodecType::H264;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
+    bool m_is10Bit = false;
     bool m_initialized = false;
 
     // Per-Decode output targets (valid only during cuvidParseVideoData call)

@@ -138,6 +138,11 @@ void SenderEngine::SetRemoteConnectCallback(RemoteConnectCallback cb) {
     m_remoteConnectCb = std::move(cb);
 }
 
+void SenderEngine::SetHudStreamControlCallback(HudStreamControlCallback cb) {
+    std::lock_guard<std::mutex> lock(m_cfgIoMutex);
+    m_hudControlCb = std::move(cb);
+}
+
 void SenderEngine::SetAllowRemoteConnect(bool enabled) {
     m_allowRemoteConnect.store(enabled, std::memory_order_release);
 }
@@ -795,7 +800,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         uint32_t effFps = ResolveWorkerEffectiveFps(cfg.targetFps, monHz, streamCount);
         AutoBitratePlan brPlan = ResolveStreamBitratePlan(
             cfg.bitrateMbps, captureOutputs[i].width, captureOutputs[i].height,
-            effFps, cfg.codec == CodecType::HEVC, i, streamCount);
+            effFps, (cfg.codec == CodecType::HEVC || cfg.codec == CodecType::HEVC10), i, streamCount);
         startReq.streams[i].monitorIndex = targetPcMon;
         startReq.streams[i].width = captureOutputs[i].width;
         startReq.streams[i].height = captureOutputs[i].height;
@@ -909,6 +914,9 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
     } else {
         m_realtimeUdpThread = std::thread(&SenderEngine::RealtimeUdpLoop, this);
     }
+
+    m_audioSender.SetEnabled(m_audioEnabled.load());
+    m_audioSender.Start(cfg.targetIp, kPortAudioUdp);
 
     m_controlThread = std::thread(&SenderEngine::ControlLoop, this);
 
@@ -1191,7 +1199,7 @@ bool SenderEngine::ReconfigureStream(CodecType codec, uint32_t bitrateMbps, uint
         for (auto& w : m_workers) {
             uint32_t effFps = ResolveWorkerEffectiveFps(targetFps, w->refreshHz, streamCount);
             AutoBitratePlan brPlan = ResolveStreamBitratePlan(
-                bitrateMbps, w->width, w->height, effFps, codec == CodecType::HEVC, w->streamIndex, streamCount);
+                bitrateMbps, w->width, w->height, effFps, (codec == CodecType::HEVC || codec == CodecType::HEVC10), w->streamIndex, streamCount);
             w->desiredCodec.store(static_cast<uint8_t>(codec));
             w->desiredBitrateMbps.store(bitrateMbps);
             w->desiredTargetFps.store(targetFps);
@@ -1282,6 +1290,40 @@ void SenderEngine::ControlLoop() {
                         KvmKeyEvent ev{};
                         std::memcpy(&ev, payload.data(), sizeof(ev));
                         KvmInput::InjectKey(ev);
+                    }
+                } else if (hdr.type == static_cast<uint16_t>(MsgType::HudStreamControl) &&
+                           payload.size() >= sizeof(HudStreamControlPayload)) {
+                    HudStreamControlPayload ctrl{};
+                    std::memcpy(&ctrl, payload.data(), sizeof(ctrl));
+                    CodecType nextCodec{};
+                    uint32_t curBitrate = 0;
+                    uint32_t nextFps = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(m_stateMutex);
+                        nextCodec = m_cfg.codec;
+                        curBitrate = m_cfg.bitrateMbps;
+                        nextFps = m_cfg.targetFps;
+                    }
+                    if (ctrl.codec != 0) {
+                        CodecType reqC = static_cast<CodecType>(ctrl.codec);
+                        if (reqC == CodecType::H264 || reqC == CodecType::HEVC ||
+                            reqC == CodecType::HEVC10 || reqC == CodecType::DeltaLossless) {
+                            nextCodec = reqC;
+                        }
+                    }
+                    if (ctrl.targetFps != 0xFFFFFFFFu && ctrl.targetFps <= 240u) {
+                        nextFps = ctrl.targetFps;
+                    }
+                    Logger::Instance().Info("SND-HUD", L"PC Quick-HUD requested stream update: codec=" +
+                        std::to_wstring(static_cast<uint32_t>(nextCodec)) + L", fps=" + std::to_wstring(nextFps));
+                    ReconfigureStream(nextCodec, curBitrate, nextFps);
+                    HudStreamControlCallback cbCopy;
+                    {
+                        std::lock_guard<std::mutex> lk(m_cfgIoMutex);
+                        cbCopy = m_hudControlCb;
+                    }
+                    if (cbCopy) {
+                        cbCopy(nextCodec, nextFps);
                     }
                 }
             } else {
@@ -1465,7 +1507,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     uint32_t rawBitrateSetting = w->desiredBitrateMbps.load();
     bool autoBitrate = (rawBitrateSetting == kBitrateAutoMbps);
     AutoBitratePlan brPlan = ResolveStreamBitratePlan(
-        rawBitrateSetting, w->width, w->height, effFps, activeCodec == CodecType::HEVC, w->streamIndex, sessionStreams);
+        rawBitrateSetting, w->width, w->height, effFps, (activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10), w->streamIndex, sessionStreams);
     uint32_t minBitrateMbps = brPlan.minMbps;
     uint32_t configBitrateMbps = brPlan.maxMbps;
     uint32_t liveBitrateMbps = brPlan.startMbps;
@@ -1475,14 +1517,18 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     w->remoteKeyframeReqCount.store(0, std::memory_order_relaxed);
 
     auto isVideoCodec = [](CodecType c) {
-        return c == CodecType::H264 || c == CodecType::HEVC;
+        return c == CodecType::H264 || c == CodecType::HEVC || c == CodecType::HEVC10;
     };
 
     H264Encoder h264;
     if (isVideoCodec(activeCodec)) {
         if (!h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, activeCodec)) {
-            if (activeCodec == CodecType::HEVC &&
-                h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
+            if (activeCodec == CodecType::HEVC10 &&
+                h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
+                Logger::Instance().Warn("SND-WRK", L"HEVC 10-Bit init failed; falling back to 8-bit HEVC.");
+                activeCodec = CodecType::HEVC;
+            } else if ((activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10) &&
+                       h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
                 Logger::Instance().Warn("SND-WRK", L"HEVC encoder init failed; falling back to H.264.");
                 activeCodec = CodecType::H264;
             } else {
@@ -1494,7 +1540,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
 
     auto h264Label = [&]() -> std::wstring {
         if (h264.IsAmfActive()) {
+            if (activeCodec == CodecType::HEVC10) return L"HEVC 10-Bit (AMF Direct)";
             return (activeCodec == CodecType::HEVC) ? L"HEVC (AMF Direct)" : L"H.264 (AMF Direct)";
+        }
+        if (activeCodec == CodecType::HEVC10) {
+            return h264.IsHardware() ? L"HEVC 10-Bit (GPU)" : L"HEVC 10-Bit (CPU)";
         }
         if (activeCodec == CodecType::HEVC) {
             return h264.IsHardware() ? L"HEVC (GPU)" : L"HEVC (CPU)";
@@ -1719,7 +1769,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         pkt.header.width = capture.Width();
         pkt.header.height = capture.Height();
         pkt.header.codec = static_cast<uint8_t>(pktCodec);
-        pkt.header.flags = (isKeyframe ? kFrameFlagKeyframe : kFrameFlagNone);
+        pkt.header.flags = static_cast<uint8_t>((isKeyframe ? kFrameFlagKeyframe : kFrameFlagNone) |
+                                                ((pktCodec == CodecType::HEVC10) ? kFrameFlag10Bit : kFrameFlagNone));
         pkt.header.dataSize = static_cast<uint32_t>(payloadBytes.size());
         pkt.payload = payloadBytes;
 
@@ -1787,7 +1838,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         activeD3dDevice = curDev;
         if (autoBitrate) {
             brPlan = ResolveStreamBitratePlan(
-                rawBitrateSetting, cw, ch, effFps, activeCodec == CodecType::HEVC, w->streamIndex, sessionStreams);
+                rawBitrateSetting, cw, ch, effFps, (activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10), w->streamIndex, sessionStreams);
             minBitrateMbps = brPlan.minMbps;
             configBitrateMbps = brPlan.maxMbps;
             liveBitrateMbps = std::clamp(liveBitrateMbps, minBitrateMbps, configBitrateMbps);
@@ -1849,7 +1900,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         uint32_t newEffFps = ResolveWorkerEffectiveFps(newRawFps, w->refreshHz, sessionStreams);
         bool newAutoBitrate = (newRawBitrate == kBitrateAutoMbps);
         AutoBitratePlan newPlan = ResolveStreamBitratePlan(
-            newRawBitrate, w->width, w->height, newEffFps, newCodec == CodecType::HEVC, w->streamIndex, sessionStreams);
+            newRawBitrate, w->width, w->height, newEffFps, (newCodec == CodecType::HEVC || newCodec == CodecType::HEVC10), w->streamIndex, sessionStreams);
 
         const bool codecChanged = (newCodec != activeCodec);
         const bool fpsChanged = (newEffFps != effFps);
@@ -1891,7 +1942,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 gpuDelta.Shutdown();
                 if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, newCodec)) {
                     activeCodec = newCodec;
-                } else if (newCodec == CodecType::HEVC &&
+                } else if (newCodec == CodecType::HEVC10 &&
+                           h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
+                    Logger::Instance().Warn("SND-WRK", L"Live switch to HEVC 10-Bit failed; using 8-bit HEVC.");
+                    activeCodec = CodecType::HEVC;
+                } else if ((newCodec == CodecType::HEVC || newCodec == CodecType::HEVC10) &&
                            h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
                     Logger::Instance().Warn("SND-WRK", L"Live switch to HEVC failed; using H.264.");
                     activeCodec = CodecType::H264;
@@ -2171,40 +2226,69 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             QueryPerformanceCounter(&encStartLi);
 
             if (isVideoCodec(activeCodec)) {
-                if (needKey) h264.RequestKeyframe();
-                encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
-                if (!encodeOk && !sentInitialFrame && !h264.WasLastCallWarmup()) {
-                    if (++consecutiveH264Fails >= 4) {
-                        if (h264.IsHardware()) {
-                            Logger::Instance().Warn("SND-WRK", L"GPU video encode failed at runtime; trying fallback encoder.");
-                            if (activeCodec == CodecType::HEVC &&
-                                h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
-                                activeCodec = CodecType::H264;
-                                std::lock_guard<std::mutex> sl(w->statsMutex);
-                                w->stats.codecName = h264Label();
-                                w->stats.hardwareAccelerated = h264.IsHardware();
-                                consecutiveH264Fails = 0;
-                            } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, false, activeCodec)) {
-                                std::lock_guard<std::mutex> sl(w->statsMutex);
-                                w->stats.codecName = h264Label();
-                                w->stats.hardwareAccelerated = false;
-                                consecutiveH264Fails = 0;
+                // Zero-Encode Idle-Skip: run the lightweight 64x64 GPU tile diff shader (~3.6 KB readback)
+                // so static desktop frames skip AMF/MFT encoding and Wi-Fi transmission completely!
+                if (capture.Device() && capture.Context() &&
+                    (!gpuDelta.IsInitialized() || gpuDelta.Width() != capture.Width() || gpuDelta.Height() != capture.Height())) {
+                    gpuDelta.Init(capture.Device(), capture.Context(), capture.Width(), capture.Height());
+                }
+                if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                    if (!needKey && sentInitialFrame) {
+                        if (!gpuDelta.HasAnyChange(capture.FrameTexture())) {
+                            gpuReportedIdle = true;
+                            pendingImageUpdate = false;
+                            pendingDirtyRects.clear();
+                            pendingMoveRects.clear();
+                            forceFullDirtyRect = false;
+                        }
+                    } else {
+                        gpuDelta.SyncPrevTexture(capture.FrameTexture());
+                    }
+                }
+
+                if (!gpuReportedIdle) {
+                    if (needKey) h264.RequestKeyframe();
+                    encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
+                    if (!encodeOk && !sentInitialFrame && !h264.WasLastCallWarmup()) {
+                        if (++consecutiveH264Fails >= 4) {
+                            if (h264.IsHardware()) {
+                                Logger::Instance().Warn("SND-WRK", L"GPU video encode failed at runtime; trying fallback encoder.");
+                                if (activeCodec == CodecType::HEVC10 &&
+                                    h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
+                                    activeCodec = CodecType::HEVC;
+                                    std::lock_guard<std::mutex> sl(w->statsMutex);
+                                    w->stats.codecName = h264Label();
+                                    w->stats.hardwareAccelerated = h264.IsHardware();
+                                    consecutiveH264Fails = 0;
+                                } else if ((activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10) &&
+                                           h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
+                                    activeCodec = CodecType::H264;
+                                    std::lock_guard<std::mutex> sl(w->statsMutex);
+                                    w->stats.codecName = h264Label();
+                                    w->stats.hardwareAccelerated = h264.IsHardware();
+                                    consecutiveH264Fails = 0;
+                                } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, false, activeCodec)) {
+                                    std::lock_guard<std::mutex> sl(w->statsMutex);
+                                    w->stats.codecName = h264Label();
+                                    w->stats.hardwareAccelerated = false;
+                                    consecutiveH264Fails = 0;
+                                } else {
+                                    activeCodec = CodecType::DeltaLossless;
+                                    std::lock_guard<std::mutex> sl(w->statsMutex);
+                                    w->stats.codecName = L"Delta Lossless";
+                                    w->stats.hardwareAccelerated = false;
+                                }
                             } else {
+                                Logger::Instance().Warn("SND-WRK", L"Video encode failed at runtime; switching to Delta Lossless.");
                                 activeCodec = CodecType::DeltaLossless;
                                 std::lock_guard<std::mutex> sl(w->statsMutex);
                                 w->stats.codecName = L"Delta Lossless";
                                 w->stats.hardwareAccelerated = false;
                             }
-                        } else {
-                            Logger::Instance().Warn("SND-WRK", L"Video encode failed at runtime; switching to Delta Lossless.");
-                            activeCodec = CodecType::DeltaLossless;
-                            std::lock_guard<std::mutex> sl(w->statsMutex);
-                            w->stats.codecName = L"Delta Lossless";
-                            w->stats.hardwareAccelerated = false;
                         }
+                    } else if (encodeOk) {
+                        consecutiveH264Fails = 0;
                     }
-                } else if (encodeOk) {
-                    consecutiveH264Fails = 0;
                 }
             }
 
@@ -2396,6 +2480,7 @@ void SenderEngine::Disconnect() {
 
 void SenderEngine::CleanupSessionResources() {
     std::lock_guard<std::mutex> cleanLock(m_cleanupMutex);
+    m_audioSender.Stop();
     m_clipboard.Stop();
     m_fileTransfer.Stop();
     m_controlSock.Close();

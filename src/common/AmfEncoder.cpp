@@ -3,14 +3,84 @@
 #include "CodecH264.h"
 #include "Logger.h"
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <algorithm>
 #include <cstring>
+
+#pragma comment(lib, "d3dcompiler.lib")
 
 namespace s2p {
 
 using namespace s2p::amf_abi;
 
 namespace {
+
+inline bool IsHevcCodec(CodecType c) {
+    return c == CodecType::HEVC || c == CodecType::HEVC10;
+}
+
+// Ultra-fast cs_5_0 Compute Shader: converts BGRA Full (0..255) -> exact BT.709 Studio NV12 or P010
+// on free Radeon shader cores, avoiding multimedia-engine contention with VCN VideoProcessorBlt!
+const char* kBgraToYuvCsHlsl = R"HLSL(
+Texture2D<float4> SrcBgra : register(t0);
+RWTexture2D<unorm float>  OutY  : register(u0);
+RWTexture2D<unorm float2> OutUV : register(u1);
+
+cbuffer Params : register(b0) {
+    uint Width;
+    uint Height;
+    uint Is10Bit;
+    uint Pad;
+};
+
+float RgbToY709(float3 rgb) {
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    return (16.0 / 255.0) + luma * (219.0 / 255.0);
+}
+
+float2 RgbToUv709(float3 rgb) {
+    float u = dot(rgb, float3(-0.114572, -0.385428,  0.500000));
+    float v = dot(rgb, float3( 0.500000, -0.454153, -0.045847));
+    return float2((128.0 / 255.0) + u * (224.0 / 255.0),
+                  (128.0 / 255.0) + v * (224.0 / 255.0));
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    uint x = tid.x * 2u;
+    uint y = tid.y * 2u;
+    if (x >= Width || y >= Height) return;
+
+    uint x1 = min(x + 1u, Width - 1u);
+    uint y1 = min(y + 1u, Height - 1u);
+
+    float3 c00 = SrcBgra.Load(int3(int(x),  int(y),  0)).rgb;
+    float3 c10 = SrcBgra.Load(int3(int(x1), int(y),  0)).rgb;
+    float3 c01 = SrcBgra.Load(int3(int(x),  int(y1), 0)).rgb;
+    float3 c11 = SrcBgra.Load(int3(int(x1), int(y1), 0)).rgb;
+
+    OutY[uint2(x,  y )] = saturate(RgbToY709(c00));
+    if (x + 1u < Width) {
+        OutY[uint2(x1, y )] = saturate(RgbToY709(c10));
+    }
+    if (y + 1u < Height) {
+        OutY[uint2(x,  y1)] = saturate(RgbToY709(c01));
+        if (x + 1u < Width) {
+            OutY[uint2(x1, y1)] = saturate(RgbToY709(c11));
+        }
+    }
+
+    float3 avgRgb = 0.25 * (c00 + c10 + c01 + c11);
+    OutUV[tid.xy] = saturate(RgbToUv709(avgRgb));
+}
+)HLSL";
+
+struct alignas(16) CsColorParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t is10Bit;
+    uint32_t pad;
+};
 
 bool AnnexBHasStartHeaders(const uint8_t* data, size_t size, CodecType codec) {
     if (!data || size < 5) return false;
@@ -24,7 +94,7 @@ bool AnnexBHasStartHeaders(const uint8_t* data, size_t size, CodecType codec) {
         }
         if (scLen > 0 && i + scLen < size) {
             const uint8_t h = data[i + scLen];
-            if (codec == CodecType::HEVC) {
+            if (IsHevcCodec(codec)) {
                 const uint8_t nalu = static_cast<uint8_t>((h >> 1) & 0x3F);
                 if (nalu == 32 || nalu == 33 || nalu == 34) return true; // VPS/SPS/PPS
             } else {
@@ -48,7 +118,7 @@ bool AnnexBHasIdr(const uint8_t* data, size_t size, CodecType codec) {
         }
         if (scLen > 0 && i + scLen < size) {
             const uint8_t h = data[i + scLen];
-            if (codec == CodecType::HEVC) {
+            if (IsHevcCodec(codec)) {
                 const uint8_t nalu = static_cast<uint8_t>((h >> 1) & 0x3F);
                 if (nalu >= 16 && nalu <= 21) return true; // BLA/IDR/CRA IRAP
             } else {
@@ -67,7 +137,13 @@ AmfEncoder::~AmfEncoder() {
 }
 
 std::wstring AmfEncoder::BackendName() const {
-    return (m_codec == CodecType::HEVC) ? L"HEVC (AMF Direct)" : L"H.264 (AMF Direct)";
+    if (m_codec == CodecType::HEVC10) {
+        return m_useCsColor ? L"HEVC 10-Bit (AMF+CS)" : L"HEVC 10-Bit (AMF Direct)";
+    }
+    if (m_codec == CodecType::HEVC) {
+        return m_useCsColor ? L"HEVC (AMF+CS)" : L"HEVC (AMF Direct)";
+    }
+    return m_useCsColor ? L"H.264 (AMF+CS)" : L"H.264 (AMF Direct)";
 }
 
 bool AmfEncoder::Initialize(ID3D11Device* device,
@@ -79,7 +155,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
                             CodecType codec) {
     Shutdown();
     if (!device || !context || width == 0 || height == 0) return false;
-    if (codec != CodecType::H264 && codec != CodecType::HEVC) return false;
+    if (codec != CodecType::H264 && codec != CodecType::HEVC && codec != CodecType::HEVC10) return false;
 
     HMODULE dll = LoadLibraryW(L"amfrt64.dll");
     if (!dll) {
@@ -125,7 +201,12 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         return false;
     }
 
-    const wchar_t* compId = (codec == CodecType::HEVC) ? kCompHevc : kCompAvc;
+    const bool isHevc = IsHevcCodec(codec);
+    const bool is10Bit = (codec == CodecType::HEVC10);
+    const AMF_SURFACE_FORMAT amfSurfFmt = is10Bit ? AMF_SURFACE_P010 : AMF_SURFACE_NV12;
+    const DXGI_FORMAT dxgiYuvFmt = is10Bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+
+    const wchar_t* compId = isHevc ? kCompHevc : kCompAvc;
     AMFComponent* enc = nullptr;
     if (factory->pVtbl->CreateComponent(factory, amfCtx, compId, &enc) != AMF_OK || !enc) {
         amfCtx->pVtbl->Terminate(amfCtx);
@@ -139,6 +220,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     m_amfCtx = amfCtx;
     m_encoder = enc;
     m_codec = codec;
+    m_is10Bit = is10Bit;
     m_width = width;
     m_height = height;
     m_fps = std::max<uint32_t>(30, fps);
@@ -158,10 +240,13 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     // Give AMF enough VBV burst room (~6 frames) so crisp text/UI keyframes & scroll jumps never crush QP to 45+
     const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(fr / 6, 6), 1000000);
 
-    if (codec == CodecType::HEVC) {
+    if (isHevc) {
         setProp(L"HevcUsage", MakeInt64(kHevcUsageUltraLowLatency));
         setProp(L"HevcQualityPreset", MakeInt64(kHevcQualitySpeed));
-        setProp(L"HevcProfile", MakeInt64(kHevcProfileMain));
+        setProp(L"HevcProfile", MakeInt64(is10Bit ? kHevcProfileMain10 : kHevcProfileMain));
+        if (is10Bit) {
+            setProp(L"HevcColorBitDepth", MakeInt64(10)); // AMF_COLOR_BIT_DEPTH_10
+        }
         setProp(L"HevcFrameSize", MakeSize(w, h));
         setProp(L"HevcFrameRate", MakeRate(fr, 1));
         setProp(L"HevcMaxNumRefFrames", MakeInt64(1));
@@ -172,9 +257,9 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"HevcVBVBufferSize", MakeInt64(vbvBits));
         setProp(L"HevcInitialVBVBufferFullness", MakeInt64(64));
         setProp(L"HevcMinQP_I", MakeInt64(12));
-        setProp(L"HevcMaxQP_I", MakeInt64(28));
+        setProp(L"HevcMaxQP_I", MakeInt64(is10Bit ? 26 : 28));
         setProp(L"HevcMinQP_P", MakeInt64(12));
-        setProp(L"HevcMaxQP_P", MakeInt64(30));
+        setProp(L"HevcMaxQP_P", MakeInt64(is10Bit ? 28 : 30));
         setProp(L"HevcDeBlockingFilter", MakeBool(true));
         setProp(L"HevcFillerDataEnable", MakeBool(false));
         setProp(L"HevcRateControlSkipFrameEnable", MakeBool(false));
@@ -221,7 +306,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"QueryTimeout", MakeInt64(8));
     }
 
-    res = enc->pVtbl->Init(enc, AMF_SURFACE_NV12, w, h);
+    res = enc->pVtbl->Init(enc, amfSurfFmt, w, h);
     if (res != AMF_OK && codec == CodecType::H264) {
         // Fallback to Baseline profile if ConstrainedBaseline was rejected by older VCE
         setProp(L"Profile", MakeInt64(kAvcProfileBaseline));
@@ -237,7 +322,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
 
     // Grab ExtraData (SPS/PPS[/VPS]) if exposed
     AMFVariantStruct extraVar{};
-    const wchar_t* extraKey = (codec == CodecType::HEVC) ? L"HevcExtraData" : L"ExtraData";
+    const wchar_t* extraKey = isHevc ? L"HevcExtraData" : L"ExtraData";
     if (enc->pVtbl->GetProperty(enc, extraKey, &extraVar) == AMF_OK) {
         if (extraVar.type == AMF_VARIANT_INTERFACE && extraVar.pInterface) {
             AMFBuffer* buf = nullptr;
@@ -255,56 +340,9 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         ClearVariant(extraVar);
     }
 
-    // Setup D3D11 VideoProcessor for exact BGRA Full (0..255) -> NV12 BT.709 Studio (16..235) color conversion
-    if (FAILED(device->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(m_videoDev.GetAddressOf()))) ||
-        FAILED(context->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(m_videoCtx.GetAddressOf())))) {
-        Shutdown();
-        return false;
-    }
-
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
-    contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    contentDesc.InputFrameRate = { m_fps, 1 };
-    contentDesc.InputWidth = width;
-    contentDesc.InputHeight = height;
-    contentDesc.OutputFrameRate = { m_fps, 1 };
-    contentDesc.OutputWidth = width;
-    contentDesc.OutputHeight = height;
-    contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL; // Full-precision chroma downsampling & color matrix!
-    if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&contentDesc, m_vpEnum.GetAddressOf())) ||
-        FAILED(m_videoDev->CreateVideoProcessor(m_vpEnum.Get(), 0, m_vp.GetAddressOf()))) {
-        Shutdown();
-        return false;
-    }
-
-    m_videoCtx->VideoProcessorSetStreamAutoProcessingMode(m_vp.Get(), 0, FALSE);
-    Microsoft::WRL::ComPtr<ID3D11VideoContext1> vc1;
-    if (SUCCEEDED(m_videoCtx.As(&vc1)) && vc1) {
-        // Explicit DXGI_COLOR_SPACE guarantees Radeon iGPU writes true BT.709 Studio 16..235 (never double-compressed!)
-        vc1->VideoProcessorSetStreamColorSpace1(m_vp.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        vc1->VideoProcessorSetOutputColorSpace1(m_vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-    } else {
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
-        inCs.Usage = 0;
-        inCs.RGB_Range = 0; // Full 0..255 sRGB
-        inCs.YCbCr_Matrix = 1; // BT.709
-        inCs.YCbCr_xvYCC = 0;
-        inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-        m_videoCtx->VideoProcessorSetStreamColorSpace(m_vp.Get(), 0, &inCs);
-
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
-        outCs.Usage = 0;
-        outCs.RGB_Range = 1; // Studio 16..235
-        outCs.YCbCr_Matrix = 1; // BT.709
-        outCs.YCbCr_xvYCC = 0;
-        outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-        m_videoCtx->VideoProcessorSetOutputColorSpace(m_vp.Get(), &outCs);
-    }
-
-    // Allocate 3 AMF DX11 NV12 surfaces in a ring
-    m_directVpWrite = true;
+    // Allocate 3 AMF DX11 NV12/P010 surfaces in a ring
     for (size_t i = 0; i < kRingSize; ++i) {
-        if (m_amfCtx->pVtbl->AllocSurface(m_amfCtx, AMF_MEMORY_DX11, AMF_SURFACE_NV12,
+        if (m_amfCtx->pVtbl->AllocSurface(m_amfCtx, AMF_MEMORY_DX11, amfSurfFmt,
                                           w, h, &m_amfSurfaces[i]) != AMF_OK || !m_amfSurfaces[i]) {
             Shutdown();
             return false;
@@ -320,35 +358,87 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
             return false;
         }
         m_amfTextures[i] = tex;
-
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc{};
-        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        if (FAILED(m_videoDev->CreateVideoProcessorOutputView(
-                tex, m_vpEnum.Get(), &outDesc, m_amfVpOutViews[i].GetAddressOf()))) {
-            m_directVpWrite = false;
-        }
     }
 
-    if (!m_directVpWrite) {
-        D3D11_TEXTURE2D_DESC nv12Desc{};
-        nv12Desc.Width = width;
-        nv12Desc.Height = height;
-        nv12Desc.MipLevels = 1;
-        nv12Desc.ArraySize = 1;
-        nv12Desc.Format = DXGI_FORMAT_NV12;
-        nv12Desc.SampleDesc.Count = 1;
-        nv12Desc.Usage = D3D11_USAGE_DEFAULT;
-        nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(m_device->CreateTexture2D(&nv12Desc, nullptr, m_vpNv12Tex.GetAddressOf()))) {
+    // Prefer our cs_5_0 Compute Shader BGRA -> NV12/P010 converter so the Radeon multimedia engine
+    // does NOT stall competing between VideoProcessorBlt and VCN encode!
+    m_useCsColor = InitComputeColorConverter();
+
+    if (!m_useCsColor) {
+        // Fallback: D3D11 VideoProcessor for exact BGRA Full (0..255) -> NV12/P010 BT.709 Studio
+        if (FAILED(device->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(m_videoDev.GetAddressOf()))) ||
+            FAILED(context->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(m_videoCtx.GetAddressOf())))) {
             Shutdown();
             return false;
         }
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc{};
-        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        if (FAILED(m_videoDev->CreateVideoProcessorOutputView(
-                m_vpNv12Tex.Get(), m_vpEnum.Get(), &outDesc, m_vpOutView.GetAddressOf()))) {
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
+        contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        contentDesc.InputFrameRate = { m_fps, 1 };
+        contentDesc.InputWidth = width;
+        contentDesc.InputHeight = height;
+        contentDesc.OutputFrameRate = { m_fps, 1 };
+        contentDesc.OutputWidth = width;
+        contentDesc.OutputHeight = height;
+        contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&contentDesc, m_vpEnum.GetAddressOf())) ||
+            FAILED(m_videoDev->CreateVideoProcessor(m_vpEnum.Get(), 0, m_vp.GetAddressOf()))) {
             Shutdown();
             return false;
+        }
+
+        m_videoCtx->VideoProcessorSetStreamAutoProcessingMode(m_vp.Get(), 0, FALSE);
+        Microsoft::WRL::ComPtr<ID3D11VideoContext1> vc1;
+        if (SUCCEEDED(m_videoCtx.As(&vc1)) && vc1) {
+            vc1->VideoProcessorSetStreamColorSpace1(m_vp.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            vc1->VideoProcessorSetOutputColorSpace1(m_vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        } else {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
+            inCs.Usage = 0;
+            inCs.RGB_Range = 0;
+            inCs.YCbCr_Matrix = 1;
+            inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            m_videoCtx->VideoProcessorSetStreamColorSpace(m_vp.Get(), 0, &inCs);
+
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+            outCs.Usage = 0;
+            outCs.RGB_Range = 1;
+            outCs.YCbCr_Matrix = 1;
+            outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            m_videoCtx->VideoProcessorSetOutputColorSpace(m_vp.Get(), &outCs);
+        }
+
+        m_directVpWrite = true;
+        for (size_t i = 0; i < kRingSize; ++i) {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc{};
+            outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            if (FAILED(m_videoDev->CreateVideoProcessorOutputView(
+                    m_amfTextures[i], m_vpEnum.Get(), &outDesc, m_amfVpOutViews[i].GetAddressOf()))) {
+                m_directVpWrite = false;
+            }
+        }
+
+        if (!m_directVpWrite) {
+            D3D11_TEXTURE2D_DESC yuvDesc{};
+            yuvDesc.Width = width;
+            yuvDesc.Height = height;
+            yuvDesc.MipLevels = 1;
+            yuvDesc.ArraySize = 1;
+            yuvDesc.Format = dxgiYuvFmt;
+            yuvDesc.SampleDesc.Count = 1;
+            yuvDesc.Usage = D3D11_USAGE_DEFAULT;
+            yuvDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(m_device->CreateTexture2D(&yuvDesc, nullptr, m_vpNv12Tex.GetAddressOf()))) {
+                Shutdown();
+                return false;
+            }
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc{};
+            outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            if (FAILED(m_videoDev->CreateVideoProcessorOutputView(
+                    m_vpNv12Tex.Get(), m_vpEnum.Get(), &outDesc, m_vpOutView.GetAddressOf()))) {
+                Shutdown();
+                return false;
+            }
         }
     }
 
@@ -356,7 +446,143 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     Logger::Instance().Info("AMF-INIT",
         BackendName() + L" initialized " + std::to_wstring(width) + L"x" + std::to_wstring(height) +
         L"@" + std::to_wstring(m_fps) + L"Hz (" + std::to_wstring(m_bitrateBps / 1000000ULL) +
-        L" Mbps, directVP=" + (m_directVpWrite ? L"1" : L"0") + L")");
+        L" Mbps, csColor=" + (m_useCsColor ? (m_directCsWrite ? L"direct" : L"copy") : L"vp") + L")");
+    return true;
+}
+
+bool AmfEncoder::InitComputeColorConverter() {
+    if (!m_device || !m_context || m_width < 2 || m_height < 2) return false;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> csBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+    HRESULT hr = D3DCompile(kBgraToYuvCsHlsl,
+                            std::strlen(kBgraToYuvCsHlsl),
+                            "AmfBgraToYuv.hlsl",
+                            nullptr, nullptr,
+                            "CSMain", "cs_5_0",
+                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                            &csBlob, &errBlob);
+    if (FAILED(hr) || !csBlob) return false;
+
+    if (FAILED(m_device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, &m_csColor))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(CsColorParams);
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    CsColorParams params{ m_width, m_height, m_is10Bit ? 1u : 0u, 0u };
+    D3D11_SUBRESOURCE_DATA cbData{ &params, 0, 0 };
+    if (FAILED(m_device->CreateBuffer(&cbDesc, &cbData, &m_csCb))) {
+        m_csColor.Reset();
+        return false;
+    }
+
+    const DXGI_FORMAT yuvFmt = m_is10Bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    const DXGI_FORMAT yUavFmt = m_is10Bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT uvUavFmt = m_is10Bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC yDesc{};
+    yDesc.Format = yUavFmt;
+    yDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    yDesc.Texture2D.MipSlice = 0;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uvDesc{};
+    uvDesc.Format = uvUavFmt;
+    uvDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    uvDesc.Texture2D.MipSlice = 0;
+
+    // First try direct UAVs on the AMF DX11 textures (zero copy!)
+    m_directCsWrite = true;
+    for (size_t i = 0; i < kRingSize; ++i) {
+        if (FAILED(m_device->CreateUnorderedAccessView(m_amfTextures[i], &yDesc, &m_amfCsYUavs[i])) ||
+            FAILED(m_device->CreateUnorderedAccessView(m_amfTextures[i], &uvDesc, &m_amfCsUvUavs[i]))) {
+            m_directCsWrite = false;
+            for (size_t j = 0; j < kRingSize; ++j) {
+                m_amfCsYUavs[j].Reset();
+                m_amfCsUvUavs[j].Reset();
+            }
+            break;
+        }
+    }
+
+    if (m_directCsWrite) {
+        return true;
+    }
+
+    // Otherwise create a single UAV-capable NV12/P010 intermediate texture + GPU CopyResource into AMF slot
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = m_width;
+    td.Height = m_height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = yuvFmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_csYuvTex)) ||
+        FAILED(m_device->CreateUnorderedAccessView(m_csYuvTex.Get(), &yDesc, &m_csYUav)) ||
+        FAILED(m_device->CreateUnorderedAccessView(m_csYuvTex.Get(), &uvDesc, &m_csUvUav))) {
+        m_csUvUav.Reset();
+        m_csYUav.Reset();
+        m_csYuvTex.Reset();
+        m_csCb.Reset();
+        m_csColor.Reset();
+        return false;
+    }
+
+    return true;
+}
+
+bool AmfEncoder::ConvertBgraToYuvCompute(ID3D11Texture2D* bgraTex, size_t slot) {
+    if (!m_useCsColor || !m_csColor || !bgraTex) return false;
+
+    if (m_cachedCsInTex != bgraTex || !m_cachedCsInSrv) {
+        m_cachedCsInSrv.Reset();
+        m_cachedCsInTex = nullptr;
+        D3D11_TEXTURE2D_DESC td{};
+        bgraTex->GetDesc(&td);
+        if ((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
+            return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || td.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+                             ? DXGI_FORMAT_B8G8R8A8_UNORM
+                             : td.Format;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MipLevels = 1;
+        if (FAILED(m_device->CreateShaderResourceView(bgraTex, &srvDesc, &m_cachedCsInSrv))) {
+            return false;
+        }
+        m_cachedCsInTex = bgraTex;
+    }
+
+    ID3D11ShaderResourceView* srv = m_cachedCsInSrv.Get();
+    ID3D11UnorderedAccessView* uavs[2] = {
+        m_directCsWrite ? m_amfCsYUavs[slot].Get() : m_csYUav.Get(),
+        m_directCsWrite ? m_amfCsUvUavs[slot].Get() : m_csUvUav.Get()
+    };
+    ID3D11Buffer* cb = m_csCb.Get();
+
+    const UINT groupsX = ((m_width + 1u) / 2u + 7u) / 8u;
+    const UINT groupsY = ((m_height + 1u) / 2u + 7u) / 8u;
+
+    m_context->CSSetShader(m_csColor.Get(), nullptr, 0);
+    m_context->CSSetConstantBuffers(0, 1, &cb);
+    m_context->CSSetShaderResources(0, 1, &srv);
+    m_context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    m_context->Dispatch(groupsX, groupsY, 1);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
+    m_context->CSSetShaderResources(0, 1, &nullSrv);
+    m_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+    m_context->CSSetShader(nullptr, nullptr, 0);
+
+    if (!m_directCsWrite) {
+        m_context->CopyResource(m_amfTextures[slot], m_csYuvTex.Get());
+    }
     return true;
 }
 
@@ -368,40 +594,47 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
     outIsKeyframe = false;
     if (!m_initialized || !bgraTex || !m_encoder) return false;
 
-    if (m_cachedInputTex != bgraTex) {
-        m_cachedInputView.Reset();
-        m_cachedInputTex = bgraTex;
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc{};
-        inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        if (FAILED(m_videoDev->CreateVideoProcessorInputView(
-                bgraTex, m_vpEnum.Get(), &inDesc, m_cachedInputView.GetAddressOf()))) {
-            m_cachedInputTex = nullptr;
-            return false;
-        }
-    }
-
     const size_t slot = m_ringIdx;
     m_ringIdx = (m_ringIdx + 1) % kRingSize;
 
-    ID3D11VideoProcessorOutputView* vpOut = m_directVpWrite ? m_amfVpOutViews[slot].Get() : m_vpOutView.Get();
-    D3D11_VIDEO_PROCESSOR_STREAM stream{};
-    stream.Enable = TRUE;
-    stream.pInputSurface = m_cachedInputView.Get();
-    if (FAILED(m_videoCtx->VideoProcessorBlt(m_vp.Get(), vpOut, 0, 1, &stream))) {
-        return false;
-    }
+    if (m_useCsColor) {
+        if (!ConvertBgraToYuvCompute(bgraTex, slot)) {
+            return false;
+        }
+    } else {
+        if (m_cachedInputTex != bgraTex) {
+            m_cachedInputView.Reset();
+            m_cachedInputTex = bgraTex;
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc{};
+            inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            if (FAILED(m_videoDev->CreateVideoProcessorInputView(
+                    bgraTex, m_vpEnum.Get(), &inDesc, m_cachedInputView.GetAddressOf()))) {
+                m_cachedInputTex = nullptr;
+                return false;
+            }
+        }
 
-    if (!m_directVpWrite) {
-        m_context->CopyResource(m_amfTextures[slot], m_vpNv12Tex.Get());
+        ID3D11VideoProcessorOutputView* vpOut = m_directVpWrite ? m_amfVpOutViews[slot].Get() : m_vpOutView.Get();
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = m_cachedInputView.Get();
+        if (FAILED(m_videoCtx->VideoProcessorBlt(m_vp.Get(), vpOut, 0, 1, &stream))) {
+            return false;
+        }
+
+        if (!m_directVpWrite) {
+            m_context->CopyResource(m_amfTextures[slot], m_vpNv12Tex.Get());
+        }
     }
-    // Kick off BGRA->NV12 conversion on the Radeon iGPU immediately before SubmitInput
+    // Kick off BGRA->NV12/P010 conversion on the Radeon iGPU immediately before SubmitInput
     m_context->Flush();
 
+    const bool isHevc = IsHevcCodec(m_codec);
     AMFSurface* surf = m_amfSurfaces[slot];
     const amf_pts pts = static_cast<amf_pts>((m_frameCounter++ * 10000000ULL) / m_fps);
     surf->pVtbl->SetPts(surf, pts);
 
-    if (m_codec == CodecType::HEVC) {
+    if (isHevc) {
         surf->pVtbl->SetProperty(surf, L"HevcForcePictureType",
                                  MakeInt64(forceKeyframe ? kHevcPicIdr : kHevcPicNone));
         surf->pVtbl->SetProperty(surf, L"HevcInsertHeader", MakeBool(forceKeyframe));
@@ -443,11 +676,11 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
             std::memcpy(outAnnexB.data(), ptr, sz);
 
             AMFVariantStruct dtVar{};
-            const wchar_t* dtKey = (m_codec == CodecType::HEVC) ? L"HevcOutputDataType" : L"OutputDataType";
+            const wchar_t* dtKey = isHevc ? L"HevcOutputDataType" : L"OutputDataType";
             if (buf->pVtbl->GetProperty(buf, dtKey, &dtVar) == AMF_OK) {
                 if (dtVar.type == AMF_VARIANT_INT64) {
-                    const amf_int64 idrVal = (m_codec == CodecType::HEVC) ? kHevcOutIdr : kAvcOutIdr;
-                    const amf_int64 iVal   = (m_codec == CodecType::HEVC) ? kHevcOutI   : kAvcOutI;
+                    const amf_int64 idrVal = isHevc ? kHevcOutIdr : kAvcOutIdr;
+                    const amf_int64 iVal   = isHevc ? kHevcOutI   : kAvcOutI;
                     if (dtVar.int64Value == idrVal || dtVar.int64Value == iVal) {
                         outIsKeyframe = true;
                     }
@@ -484,7 +717,7 @@ void AmfEncoder::SetBitrate(uint64_t bitrateBps) {
     const amf_int64 targetBr = static_cast<amf_int64>(m_bitrateBps);
     const amf_int64 peakBr = static_cast<amf_int64>(m_bitrateBps + (m_bitrateBps / 2));
     const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(m_fps / 6, 6), 1000000);
-    if (m_codec == CodecType::HEVC) {
+    if (IsHevcCodec(m_codec)) {
         m_encoder->pVtbl->SetProperty(m_encoder, L"HevcTargetBitrate", MakeInt64(targetBr));
         m_encoder->pVtbl->SetProperty(m_encoder, L"HevcPeakBitrate", MakeInt64(peakBr));
         m_encoder->pVtbl->SetProperty(m_encoder, L"HevcVBVBufferSize", MakeInt64(vbvBits));
@@ -497,11 +730,18 @@ void AmfEncoder::SetBitrate(uint64_t bitrateBps) {
 
 void AmfEncoder::Shutdown() {
     m_initialized = false;
+    m_is10Bit = false;
+    m_useCsColor = false;
+    m_directCsWrite = false;
     m_cachedInputView.Reset();
     m_cachedInputTex = nullptr;
+    m_cachedCsInSrv.Reset();
+    m_cachedCsInTex = nullptr;
     m_extradata.clear();
 
     for (size_t i = 0; i < kRingSize; ++i) {
+        m_amfCsYUavs[i].Reset();
+        m_amfCsUvUavs[i].Reset();
         m_amfVpOutViews[i].Reset();
         m_amfTextures[i] = nullptr;
         if (m_amfSurfaces[i]) {
@@ -509,6 +749,12 @@ void AmfEncoder::Shutdown() {
             m_amfSurfaces[i] = nullptr;
         }
     }
+
+    m_csUvUav.Reset();
+    m_csYUav.Reset();
+    m_csYuvTex.Reset();
+    m_csCb.Reset();
+    m_csColor.Reset();
 
     m_vpOutView.Reset();
     m_vpNv12Tex.Reset();

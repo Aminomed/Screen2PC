@@ -23,6 +23,7 @@
 #include "../common/BitratePresets.h"
 #include "../common/ColorProfile.h"
 #include "../common/NvdecDecoder.h"
+#include "../common/AudioStream.h"
 #include "../common/Pairing.h"
 #include "../common/Updater.h"
 #include "../common/Protocol.h"
@@ -2019,6 +2020,70 @@ void TestPhase123NvdecPacingAndNonBlockingUdp() {
     std::cout << "[PASS] TestPhase123NvdecPacingAndNonBlockingUdp\n";
 }
 
+void TestPhase4AudioHudHevc10AndEdgeKvm() {
+    // 1. Audio silence detector
+    std::vector<int16_t> silent(s2p::kAudioPacketFrames * s2p::kAudioChannels, 0);
+    CHECK(s2p::AudioCodec::IsSilencePcm16(silent.data(), silent.size()),
+          "All-zero PCM buffer must be detected as silence");
+    silent[42] = 4;
+    CHECK(s2p::AudioCodec::IsSilencePcm16(silent.data(), silent.size(), 8),
+          "Sub-threshold PCM noise must be detected as silence");
+    silent[42] = 512;
+    CHECK(!s2p::AudioCodec::IsSilencePcm16(silent.data(), silent.size(), 8),
+          "Audible PCM sample must not be classified as silence");
+
+    // 2. Audio UDP packet serialization & parsing round-trip
+    std::vector<int16_t> tone(s2p::kAudioPacketFrames * s2p::kAudioChannels);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = static_cast<int16_t>((static_cast<int>(i) * 97) % 16000 - 8000);
+    }
+    std::vector<uint8_t> pkt;
+    CHECK(s2p::AudioCodec::SerializePacket(12345u, s2p::kAudioSampleRate, s2p::kAudioChannels,
+                                           tone.data(), s2p::kAudioPacketFrames, pkt),
+          "AudioCodec::SerializePacket failed");
+    CHECK(pkt.size() == sizeof(s2p::AudioPacketHeader) + s2p::kAudioPacketPcmBytes,
+          "Audio packet size mismatch");
+    CHECK(pkt.size() < 1200, "5ms audio packet must fit cleanly inside single Ethernet MTU");
+
+    s2p::AudioPacketHeader parsedHdr{};
+    const int16_t* parsedPcm = nullptr;
+    CHECK(s2p::AudioCodec::ParsePacket(pkt.data(), pkt.size(), parsedHdr, parsedPcm),
+          "AudioCodec::ParsePacket failed on valid packet");
+    CHECK(parsedHdr.magic == s2p::kAudioUdpMagic &&
+          parsedHdr.sequence == 12345u &&
+          parsedHdr.sampleRate == s2p::kAudioSampleRate &&
+          parsedHdr.channels == s2p::kAudioChannels &&
+          parsedHdr.frameCount == s2p::kAudioPacketFrames &&
+          parsedPcm != nullptr &&
+          std::memcmp(parsedPcm, tone.data(), s2p::kAudioPacketPcmBytes) == 0,
+          "AudioCodec::ParsePacket round-trip payload mismatch");
+
+    // Corrupt magic must be rejected
+    pkt[0] ^= 0xFFu;
+    CHECK(!s2p::AudioCodec::ParsePacket(pkt.data(), pkt.size(), parsedHdr, parsedPcm),
+          "AudioCodec::ParsePacket must reject bad magic");
+
+    // 3. Protocol additions: HEVC10, kFrameFlag10Bit, HudStreamControl, EdgeKvmMode, kPortAudioUdp
+    CHECK(static_cast<uint8_t>(s2p::CodecType::HEVC10) == 4, "CodecType::HEVC10 value mismatch");
+    CHECK(s2p::kFrameFlag10Bit == (1u << 2), "kFrameFlag10Bit flag bit mismatch");
+    CHECK(static_cast<uint16_t>(s2p::MsgType::HudStreamControl) == 25, "MsgType::HudStreamControl value mismatch");
+    CHECK(s2p::kPortAudioUdp == 48219, "kPortAudioUdp must be 48219");
+    CHECK(sizeof(s2p::HudStreamControlPayload) == 8, "HudStreamControlPayload size mismatch");
+    CHECK(static_cast<uint8_t>(s2p::EdgeKvmMode::Off) == 0 &&
+          static_cast<uint8_t>(s2p::EdgeKvmMode::Left) == 1 &&
+          static_cast<uint8_t>(s2p::EdgeKvmMode::Right) == 2 &&
+          static_cast<uint8_t>(s2p::EdgeKvmMode::Top) == 3 &&
+          static_cast<uint8_t>(s2p::EdgeKvmMode::Bottom) == 4,
+          "EdgeKvmMode enum values mismatch");
+
+    // 4. H264Encoder gracefully fails HEVC10 without D3D11/AMF so SenderEngine falls back to 8-bit HEVC
+    s2p::H264Encoder enc10;
+    CHECK(!enc10.Init(nullptr, nullptr, 320, 180, 60, 20, false, s2p::CodecType::HEVC10),
+          "HEVC10 must return false without AMF hardware so fallback to 8-bit HEVC triggers cleanly");
+
+    std::cout << "[PASS] TestPhase4AudioHudHevc10AndEdgeKvm\n";
+}
+
 } // namespace
 
 int main() {
@@ -2050,6 +2115,7 @@ int main() {
     TestVddDeterministicGuid();
     TestRemoteConnectProtocolAndIdentity();
     TestPhase123NvdecPacingAndNonBlockingUdp();
+    TestPhase4AudioHudHevc10AndEdgeKvm();
 
     CoUninitialize();
 

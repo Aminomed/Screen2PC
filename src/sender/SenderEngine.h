@@ -20,6 +20,7 @@
 #include "../common/CodecDelta.h"
 #include "../common/ClipboardSync.h"
 #include "../common/FileTransfer.h"
+#include "../common/AudioStream.h"
 #include "DxgiCapture.h"
 
 namespace s2p {
@@ -39,6 +40,7 @@ using PinPromptCallback = std::function<bool(const std::wstring& pcName,
                                            std::string& outPin)>;
 
 using RemoteConnectCallback = std::function<void(const std::string& pcIp, const std::wstring& pcName)>;
+using HudStreamControlCallback = std::function<void(CodecType codec, uint32_t targetFps)>;
 
 struct SenderConfig {
     std::string targetIp;
@@ -99,6 +101,7 @@ public:
     void SetConfigIniPath(const std::wstring& iniPath);
     void SetPinPromptCallback(PinPromptCallback cb);
     void SetRemoteConnectCallback(RemoteConnectCallback cb);
+    void SetHudStreamControlCallback(HudStreamControlCallback cb);
 
     void SetAllowRemoteConnect(bool enabled);
     bool IsAllowRemoteConnect() const { return m_allowRemoteConnect.load(); }
@@ -122,6 +125,8 @@ public:
 
     void SetClipboardEnabled(bool enabled) { m_clipboardEnabled = enabled; m_clipboard.SetEnabled(enabled); }
     void SetKvmEnabled(bool enabled) { m_kvmEnabled = enabled; }
+    void SetAudioEnabled(bool enabled) { m_audioEnabled.store(enabled); m_audioSender.SetEnabled(enabled); }
+    bool IsAudioEnabled() const { return m_audioEnabled.load(); }
     size_t SendFiles(const std::vector<std::wstring>& paths) { return m_fileTransfer.QueuePaths(paths); }
     void CancelFileTransfer() { m_fileTransfer.CancelCurrent(); }
 
@@ -179,6 +184,7 @@ private:
     std::wstring m_configIniPath;
     PinPromptCallback m_pinPromptCb;
     RemoteConnectCallback m_remoteConnectCb;
+    HudStreamControlCallback m_hudControlCb;
 
     mutable std::mutex m_virtualRectsMutex;
     std::vector<RECT> m_virtualOutputRects;
@@ -191,6 +197,7 @@ private:
     std::atomic<bool> m_remoteStopped{false};
     std::atomic<bool> m_clipboardEnabled{true};
     std::atomic<bool> m_kvmEnabled{true};
+    std::atomic<bool> m_audioEnabled{true};
     std::atomic<bool> m_allowRemoteConnect{true};
     std::atomic<bool> m_remoteListenerStop{false};
     std::atomic<bool> m_createdVirtualDisplays{false};
@@ -210,6 +217,7 @@ private:
     std::atomic<uint32_t> m_lastMouseBtnSeq{0};
     ClipboardSync m_clipboard;
     FileTransfer m_fileTransfer;
+    AudioSender m_audioSender;
 
     mutable std::mutex m_workersMutex;
     std::vector<std::unique_ptr<StreamWorker>> m_workers;

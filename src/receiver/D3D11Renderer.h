@@ -19,10 +19,18 @@ namespace s2p {
 
 class D3D11Renderer {
 public:
+    enum class HudAction : uint8_t {
+        CycleCodec = 0,
+        CycleFps = 1,
+        ToggleSmooth = 2,
+        ToggleAudioMute = 3
+    };
+
     using FileDropCallback  = std::function<void(const std::vector<std::wstring>&)>;
     using KvmMouseCallback  = std::function<void(const KvmMouseEvent&)>;
     using KvmKeyCallback    = std::function<void(const KvmKeyEvent&)>;
     using KvmToggleCallback = std::function<void(bool)>;
+    using HudActionCallback = std::function<void(HudAction)>;
 
     D3D11Renderer();
     ~D3D11Renderer();
@@ -31,6 +39,7 @@ public:
     D3D11Renderer& operator=(const D3D11Renderer&) = delete;
 
     void SetFileDropCallback(FileDropCallback cb) { m_fileDropCb = std::move(cb); }
+    void SetHudActionCallback(HudActionCallback cb) { m_hudActionCb = std::move(cb); }
     void SetKvmCallbacks(KvmMouseCallback mouseCb, KvmKeyCallback keyCb, KvmToggleCallback toggleCb = nullptr) {
         m_kvmMouseCb = std::move(mouseCb);
         m_kvmKeyCb = std::move(keyCb);
@@ -42,6 +51,8 @@ public:
     uint32_t GetKvmMouseSpeedPct() const { return m_kvmMouseSpeedPct.load(std::memory_order_relaxed); }
     void SetKvmScrollSpeedPct(uint32_t pct);
     uint32_t GetKvmScrollSpeedPct() const { return m_kvmScrollSpeedPct.load(std::memory_order_relaxed); }
+    void SetEdgeKvmMode(EdgeKvmMode mode) { m_edgeKvmMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed); }
+    EdgeKvmMode GetEdgeKvmMode() const { return static_cast<EdgeKvmMode>(m_edgeKvmMode.load(std::memory_order_relaxed)); }
 
     // Must be called from the thread that will pump messages & Present() for this window.
     bool Create(uint32_t monitorIndex,
@@ -74,7 +85,8 @@ public:
                m_nv12YSrv[0] != nullptr && m_nv12YSrv[1] != nullptr &&
                m_nv12UvSrv[0] != nullptr && m_nv12UvSrv[1] != nullptr;
     }
-    bool EnsureFrameTexture(uint32_t width, uint32_t height);
+    bool IsNv1210Bit() const { return m_nv12Is10Bit; }
+    bool EnsureFrameTexture(uint32_t width, uint32_t height, bool is10Bit = false);
 
     void QueueCpuFrame(const uint8_t* bgra,
                        uint32_t strideBytes,
@@ -135,6 +147,7 @@ public:
     void SetHudStats(double fps, double mbps, double latencyMs, const std::wstring& codecLabel);
     void SetHudVisible(bool visible);
     bool IsHudVisible() const { return m_hudVisible.load(std::memory_order_relaxed); }
+    void SetHudAudioMuted(bool muted) { m_hudAudioMuted.store(muted, std::memory_order_relaxed); m_needRepaint.store(true); SignalWake(); }
 
     void ToggleFullscreen();
     void SetFullscreen(bool fullscreen);
@@ -226,6 +239,10 @@ private:
     uint8_t m_suppressKeyUpMask = 0;
     std::atomic<uint32_t> m_kvmMouseSpeedPct{150};
     std::atomic<uint32_t> m_kvmScrollSpeedPct{200};
+    std::atomic<uint8_t> m_edgeKvmMode{0};
+    int32_t m_edgeOvershootPx = 0;
+    uint64_t m_edgePushStartTick = 0;
+    uint64_t m_edgeReleaseTick = 0;
     int32_t m_pendingRelDx = 0;
     int32_t m_pendingRelDy = 0;
     double m_relAccumX = 0.0;
@@ -283,6 +300,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nv12YSrv[2];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nv12UvSrv[2];
     std::atomic<uint32_t> m_nv12ReadIdx{0};
+    bool m_nv12Is10Bit = false;
 
     // Cursor overlay
     bool m_cursorVisible = false;
@@ -296,6 +314,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_cursorSrv;
 
     // In-Stream Quick-HUD overlay (always-visible FPS/Latency/Bitrate + hover actions)
+    static constexpr int kHudBtnCount = 7;
     struct HudStats {
         double fps = 0.0;
         double mbps = 0.0;
@@ -305,10 +324,11 @@ private:
     std::mutex m_hudMutex;
     HudStats m_hudStats;
     std::atomic<bool> m_hudVisible{true};
+    std::atomic<bool> m_hudAudioMuted{false};
     bool m_hudHovered = false;
     int m_hudHoverBtn = -1;
     RECT m_hudRect{};
-    RECT m_hudBtnRects[3]{};
+    RECT m_hudBtnRects[kHudBtnCount]{};
     std::wstring m_hudLastKey;
     uint32_t m_hudTexW = 0;
     uint32_t m_hudTexH = 0;
@@ -319,6 +339,7 @@ private:
     KvmMouseCallback m_kvmMouseCb;
     KvmKeyCallback m_kvmKeyCb;
     KvmToggleCallback m_kvmToggleCb;
+    HudActionCallback m_hudActionCb;
 };
 
 } // namespace s2p

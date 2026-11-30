@@ -279,6 +279,7 @@ struct NvdecDecoder::Impl {
     uint32_t decW = 0;
     uint32_t decH = 0;
     uint32_t decSurfCount = 0;
+    bool dec10Bit = false;
     cudaVideoCodec decCodec = cudaVideoCodec_H264;
 
     void* pinnedNv12 = nullptr;
@@ -290,6 +291,7 @@ NvdecDecoder::~NvdecDecoder() {
 }
 
 std::wstring NvdecDecoder::BackendName() const {
+    if (m_codec == CodecType::HEVC10 || m_is10Bit) return L"HEVC 10-Bit (NVDEC Direct)";
     return (m_codec == CodecType::HEVC) ? L"HEVC (NVDEC Direct)" : L"H.264 (NVDEC Direct)";
 }
 
@@ -317,7 +319,7 @@ bool NvdecDecoder::Initialize(ID3D11Device* device,
                               CodecType codec) {
     Shutdown();
     if (!device || !context || width < 16 || height < 16) return false;
-    if (codec != CodecType::H264 && codec != CodecType::HEVC) return false;
+    if (codec != CodecType::H264 && codec != CodecType::HEVC && codec != CodecType::HEVC10) return false;
 
     m_impl = new Impl();
     m_impl->hCuda = LoadLibraryW(L"nvcuda.dll");
@@ -396,11 +398,12 @@ bool NvdecDecoder::Initialize(ID3D11Device* device,
     m_device = device;
     m_context = context;
     m_codec = codec;
+    m_is10Bit = (codec == CodecType::HEVC10);
     m_width = width;
     m_height = height;
 
     CUVIDPARSERPARAMS pp{};
-    pp.CodecType = (codec == CodecType::HEVC) ? cudaVideoCodec_HEVC : cudaVideoCodec_H264;
+    pp.CodecType = (codec == CodecType::HEVC || codec == CodecType::HEVC10) ? cudaVideoCodec_HEVC : cudaVideoCodec_H264;
     pp.ulMaxNumDecodeSurfaces = 6;
     pp.ulClockRate = 1000000;
     pp.ulErrorThreshold = 100;
@@ -434,9 +437,10 @@ int NvdecDecoder::HandleVideoSequence(void* videoFormatPtr) {
         : fmt->coded_height;
     if (dispW < 16 || dispH < 16) return 0;
 
+    const bool is10Bit = (fmt->bit_depth_luma_minus8 > 0);
     uint32_t numSurfaces = std::max<uint32_t>(4u, static_cast<uint32_t>(fmt->min_num_decode_surfaces) + 2u);
     if (m_impl->decoder && m_impl->decW == dispW && m_impl->decH == dispH &&
-        m_impl->decCodec == fmt->codec && m_impl->decSurfCount >= numSurfaces) {
+        m_impl->decCodec == fmt->codec && m_impl->dec10Bit == is10Bit && m_impl->decSurfCount >= numSurfaces) {
         return static_cast<int>(m_impl->decSurfCount);
     }
 
@@ -459,7 +463,7 @@ int NvdecDecoder::HandleVideoSequence(void* videoFormatPtr) {
     info.display_area.top = static_cast<short>(fmt->display_area.top);
     info.display_area.right = static_cast<short>(fmt->display_area.right);
     info.display_area.bottom = static_cast<short>(fmt->display_area.bottom);
-    info.OutputFormat = cudaVideoSurfaceFormat_NV12;
+    info.OutputFormat = is10Bit ? cudaVideoSurfaceFormat_P016 : cudaVideoSurfaceFormat_NV12;
     info.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
     info.ulTargetWidth = dispW;
     info.ulTargetHeight = dispH;
@@ -474,7 +478,9 @@ int NvdecDecoder::HandleVideoSequence(void* videoFormatPtr) {
     m_impl->decW = dispW;
     m_impl->decH = dispH;
     m_impl->decCodec = fmt->codec;
+    m_impl->dec10Bit = is10Bit;
     m_impl->decSurfCount = numSurfaces;
+    m_is10Bit = is10Bit;
     m_width = dispW;
     m_height = dispH;
     return static_cast<int>(numSurfaces);
@@ -500,17 +506,19 @@ int NvdecDecoder::HandlePictureDisplay(void* dispInfoPtr) {
 
     CUdeviceptr devPtr = 0;
     unsigned int pitch = 0;
+    const bool is10Bit = m_impl->dec10Bit;
+    const uint32_t rowBytes = is10Bit ? (w * 2u) : w;
     if (m_impl->cuvidMapVideoFrame64(m_impl->decoder, disp->picture_index, &devPtr, &pitch, &proc) != CUDA_SUCCESS ||
-        devPtr == 0 || pitch < w) {
+        devPtr == 0 || pitch < rowBytes) {
         return 0;
     }
 
     const uint32_t uvH = h / 2;
-    const size_t tightYBytes = static_cast<size_t>(w) * h;
-    const size_t tightNv12Bytes = tightYBytes + static_cast<size_t>(w) * uvH;
+    const size_t tightYBytes = static_cast<size_t>(rowBytes) * h;
+    const size_t tightTotalBytes = tightYBytes + static_cast<size_t>(rowBytes) * uvH;
     bool ok = false;
 
-    if (EnsurePinnedBuffer(tightNv12Bytes)) {
+    if (EnsurePinnedBuffer(tightTotalBytes)) {
         auto* dstBase = static_cast<uint8_t*>(m_impl->pinnedNv12);
 
         CUDA_MEMCPY2D_v2 cpY{};
@@ -519,8 +527,8 @@ int NvdecDecoder::HandlePictureDisplay(void* dispInfoPtr) {
         cpY.srcPitch = pitch;
         cpY.dstMemoryType = CU_MEMORYTYPE_HOST;
         cpY.dstHost = dstBase;
-        cpY.dstPitch = w;
-        cpY.WidthInBytes = w;
+        cpY.dstPitch = rowBytes;
+        cpY.WidthInBytes = rowBytes;
         cpY.Height = h;
 
         CUDA_MEMCPY2D_v2 cpUv{};
@@ -529,22 +537,33 @@ int NvdecDecoder::HandlePictureDisplay(void* dispInfoPtr) {
         cpUv.srcPitch = pitch;
         cpUv.dstMemoryType = CU_MEMORYTYPE_HOST;
         cpUv.dstHost = dstBase + tightYBytes;
-        cpUv.dstPitch = w;
-        cpUv.WidthInBytes = w;
+        cpUv.dstPitch = rowBytes;
+        cpUv.WidthInBytes = rowBytes;
         cpUv.Height = uvH;
 
         if (m_impl->cuMemcpy2D(&cpY) == CUDA_SUCCESS &&
             m_impl->cuMemcpy2D(&cpUv) == CUDA_SUCCESS) {
             if (m_curOutBgraCpu) {
                 m_curOutBgraCpu->resize(static_cast<size_t>(w) * h * 4);
-                CpuNv12ToBgra(dstBase, w, dstBase + tightYBytes, w, w, h, m_curOutBgraCpu->data());
+                if (!is10Bit) {
+                    CpuNv12ToBgra(dstBase, w, dstBase + tightYBytes, w, w, h, m_curOutBgraCpu->data());
+                } else {
+                    // Downsample 16-bit P016 MSB -> 8-bit NV12 scratch for CPU BGRA fallback
+                    std::vector<uint8_t> tmp8(static_cast<size_t>(w) * h + static_cast<size_t>(w) * uvH);
+                    const auto* src16 = reinterpret_cast<const uint16_t*>(dstBase);
+                    for (size_t i = 0; i < tmp8.size(); ++i) {
+                        tmp8[i] = static_cast<uint8_t>(src16[i] >> 8);
+                    }
+                    CpuNv12ToBgra(tmp8.data(), w, tmp8.data() + static_cast<size_t>(w) * h, w, w, h, m_curOutBgraCpu->data());
+                }
                 ok = true;
             }
             if (m_curOutNv12Tex && m_context) {
                 D3D11_TEXTURE2D_DESC td{};
                 m_curOutNv12Tex->GetDesc(&td);
-                if (td.Format == DXGI_FORMAT_NV12 && td.Width == w && td.Height == h) {
-                    m_context->UpdateSubresource(m_curOutNv12Tex, 0, nullptr, dstBase, w, 0);
+                const bool fmtOk = is10Bit ? (td.Format == DXGI_FORMAT_P010) : (td.Format == DXGI_FORMAT_NV12);
+                if (fmtOk && td.Width == w && td.Height == h) {
+                    m_context->UpdateSubresource(m_curOutNv12Tex, 0, nullptr, dstBase, rowBytes, 0);
                     m_curDecodedToNv12 = true;
                     ok = true;
                 }
@@ -609,6 +628,7 @@ bool NvdecDecoder::Decode(const uint8_t* annexBData,
 
 void NvdecDecoder::Shutdown() {
     m_initialized = false;
+    m_is10Bit = false;
     m_device = nullptr;
     m_context = nullptr;
     m_curOutNv12Tex = nullptr;

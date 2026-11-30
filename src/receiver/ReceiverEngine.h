@@ -18,6 +18,7 @@
 #include "../common/ClipboardSync.h"
 #include "../common/FileTransfer.h"
 #include "../common/ColorProfile.h"
+#include "../common/AudioStream.h"
 
 #include <functional>
 
@@ -127,6 +128,12 @@ public:
     bool IsStreamHudEnabled() const { return m_streamHudEnabled.load(); }
     void SetSmoothVSync(bool enabled);
     bool IsSmoothVSync() const { return m_smoothVSync.load(); }
+    void SetAudioEnabled(bool enabled);
+    bool IsAudioEnabled() const { return m_audioEnabled.load(); }
+    void SetAudioMuted(bool muted);
+    bool IsAudioMuted() const { return m_audioMuted.load(); }
+    void SetEdgeKvmMode(EdgeKvmMode mode);
+    EdgeKvmMode GetEdgeKvmMode() const { return static_cast<EdgeKvmMode>(m_edgeKvmMode.load()); }
     void SetKvmMouseSpeedPct(uint32_t pct);
     uint32_t GetKvmMouseSpeedPct() const { return m_kvmMouseSpeedPct.load(); }
     void SetKvmScrollSpeedPct(uint32_t pct);
@@ -145,6 +152,7 @@ private:
     void SendClipboardData(uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data);
     void SendKvmMouse(const KvmMouseEvent& ev);
     void SendKvmKey(const KvmKeyEvent& ev);
+    void SendHudStreamControl(CodecType codec, uint32_t targetFps);
     struct StreamReceiverWorker {
         uint32_t monitorIndex = 0;
         uint32_t targetMonitorIndex = 0;
@@ -186,6 +194,11 @@ private:
     std::atomic<bool> m_kvmEnabled{true};
     std::atomic<bool> m_streamHudEnabled{true};
     std::atomic<bool> m_smoothVSync{false};
+    std::atomic<bool> m_audioEnabled{true};
+    std::atomic<bool> m_audioMuted{false};
+    std::atomic<uint8_t> m_edgeKvmMode{0};
+    std::atomic<uint8_t> m_activeCodec{static_cast<uint8_t>(CodecType::H264)};
+    std::atomic<uint32_t> m_activeTargetFps{0};
     std::atomic<uint32_t> m_kvmMouseSpeedPct{150};
     std::atomic<uint32_t> m_kvmScrollSpeedPct{200};
 
@@ -216,6 +229,7 @@ private:
     TcpSocket m_activeCtrlSock;
 
     ClipboardSync m_clipboard;
+    AudioReceiver m_audioReceiver;
     TcpSocket m_fileListenSock;
     std::thread m_fileAcceptThread;
     FileTransfer m_fileTransfer;

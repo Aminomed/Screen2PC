@@ -237,7 +237,99 @@ IndirectMonitorContext::IndirectMonitorContext(IDDCX_MONITOR monitor, const VddM
     : m_monitor(monitor), m_preferredMode(preferredMode) {}
 
 IndirectMonitorContext::~IndirectMonitorContext() {
+    StopHardwareCursor();
     m_processingThread.reset();
+}
+
+void IndirectMonitorContext::SetupHardwareCursor() {
+    if (!m_monitor || m_hCursorThread) return;
+
+    m_hCursorEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    m_hCursorStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!m_hCursorEvent || !m_hCursorStopEvent) {
+        StopHardwareCursor();
+        return;
+    }
+
+    IDARG_IN_SETUP_HWCURSOR hwCursor{};
+    hwCursor.CursorInfo.Size = sizeof(IDDCX_CURSOR_CAPS);
+    hwCursor.CursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
+    hwCursor.CursorInfo.AlphaCursorSupport = TRUE;
+    hwCursor.CursorInfo.MaxX = 128;
+    hwCursor.CursorInfo.MaxY = 128;
+    hwCursor.hNewCursorDataAvailable = m_hCursorEvent;
+
+    NTSTATUS st = IddCxMonitorSetupHardwareCursor(m_monitor, &hwCursor);
+    if (!NT_SUCCESS(st)) {
+        OutputDebugStringW(L"Screen2PCDriver: IddCxMonitorSetupHardwareCursor failed\n");
+        StopHardwareCursor();
+        return;
+    }
+
+    m_hCursorThread = CreateThread(nullptr, 0, CursorThreadProc, this, 0, nullptr);
+    if (!m_hCursorThread) {
+        StopHardwareCursor();
+    }
+}
+
+void IndirectMonitorContext::StopHardwareCursor() {
+    if (m_hCursorStopEvent) {
+        SetEvent(m_hCursorStopEvent);
+    }
+    if (m_hCursorThread) {
+        WaitForSingleObject(m_hCursorThread, 2000);
+        CloseHandle(m_hCursorThread);
+        m_hCursorThread = nullptr;
+    }
+    if (m_hCursorEvent) {
+        CloseHandle(m_hCursorEvent);
+        m_hCursorEvent = nullptr;
+    }
+    if (m_hCursorStopEvent) {
+        CloseHandle(m_hCursorStopEvent);
+        m_hCursorStopEvent = nullptr;
+    }
+}
+
+DWORD CALLBACK IndirectMonitorContext::CursorThreadProc(LPVOID arg) {
+    reinterpret_cast<IndirectMonitorContext*>(arg)->RunCursorLoop();
+    return 0;
+}
+
+void IndirectMonitorContext::RunCursorLoop() {
+    constexpr UINT kMaxCursorBytes = 128u * 128u * 4u;
+    std::vector<BYTE> shapeBuf(kMaxCursorBytes, 0);
+    DWORD lastShapeId = 0;
+
+    HANDLE waits[2] = { m_hCursorEvent, m_hCursorStopEvent };
+    for (;;) {
+        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 250);
+        if (wr == WAIT_OBJECT_0 + 1) {
+            break;
+        }
+        if (wr != WAIT_OBJECT_0) {
+            continue;
+        }
+        if (!m_monitor) break;
+
+        IDARG_IN_QUERY_HWCURSOR inArgs{};
+        inArgs.LastShapeId = lastShapeId;
+        inArgs.ShapeBufferSizeInBytes = static_cast<UINT>(shapeBuf.size());
+        inArgs.pShapeBuffer = shapeBuf.data();
+
+        IDARG_OUT_QUERY_HWCURSOR outArgs{};
+        HRESULT hr = IddCxMonitorQueryHardwareCursor(m_monitor, &inArgs, &outArgs);
+        if (SUCCEEDED(hr)) {
+            if (outArgs.IsCursorShapeUpdated) {
+                lastShapeId = outArgs.CursorShapeInfo.ShapeId;
+            }
+        } else if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
+            // Re-query next time with a larger shape buffer if needed (up to 256x256x4)
+            if (shapeBuf.size() < 256u * 256u * 4u) {
+                shapeBuf.resize(256u * 256u * 4u, 0);
+            }
+        }
+    }
 }
 
 void IndirectMonitorContext::AssignSwapChain(IDDCX_SWAPCHAIN swapChain, LUID renderAdapter, HANDLE newFrameEvent) {
@@ -337,6 +429,10 @@ void IndirectDeviceContext::LoadPersistedConfig() {
 void IndirectDeviceContext::DepartAllMonitorsLocked() {
     for (IDDCX_MONITOR mon : m_monitors) {
         if (mon) {
+            auto* mw = WdfObjectGet_IndirectMonitorContextWrapper(mon);
+            if (mw && mw->pContext) {
+                mw->pContext->StopHardwareCursor();
+            }
             IddCxMonitorDeparture(mon);
         }
     }
@@ -393,6 +489,7 @@ DWORD IndirectDeviceContext::ApplyMonitorConfig(uint32_t count, const VddMonitor
             DepartAllMonitorsLocked();
             return static_cast<DWORD>(st);
         }
+        mw->pContext->SetupHardwareCursor();
         m_monitors.push_back(mcOut.MonitorObject);
     }
 

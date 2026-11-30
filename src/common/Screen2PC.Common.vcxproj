@@ -81,6 +81,7 @@
     <ClInclude Include="AmfEncoder.h" />
     <ClInclude Include="NvdecDecoder.h" />
     <ClInclude Include="UdpVideoFec.h" />
+    <ClInclude Include="AudioStream.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Logger.cpp" />
@@ -98,6 +99,7 @@
     <ClCompile Include="AmfEncoder.cpp" />
     <ClCompile Include="NvdecDecoder.cpp" />
     <ClCompile Include="UdpVideoFec.cpp" />
+    <ClCompile Include="AudioStream.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

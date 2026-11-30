@@ -1,0 +1,117 @@
+#pragma once
+#ifndef SCREEN2PC_AUDIO_STREAM_H
+#define SCREEN2PC_AUDIO_STREAM_H
+
+#include "NetSocket.h"
+#include "Protocol.h"
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace s2p {
+
+constexpr uint32_t kAudioSampleRate = 48000;
+constexpr uint16_t kAudioChannels = 2;
+constexpr uint16_t kAudioPacketFrames = 240; // 5 ms @ 48 kHz -> 960 bytes PCM16 + header (fits 1500B MTU)
+constexpr size_t   kAudioPacketPcmBytes = static_cast<size_t>(kAudioPacketFrames) * kAudioChannels * sizeof(int16_t);
+
+namespace AudioCodec {
+    // Returns true if all int16 samples are within silenceThreshold of zero.
+    bool IsSilencePcm16(const int16_t* samples, size_t sampleCount, int16_t silenceThreshold = 8);
+
+    // Serializes an AudioPacketHeader + PCM16 payload into outPacket.
+    bool SerializePacket(uint32_t sequence,
+                         uint32_t sampleRate,
+                         uint16_t channels,
+                         const int16_t* pcmSamples,
+                         uint16_t frameCount,
+                         std::vector<uint8_t>& outPacket);
+
+    // Parses an AudioPacketHeader + PCM16 payload from raw UDP bytes.
+    bool ParsePacket(const uint8_t* data,
+                     size_t len,
+                     AudioPacketHeader& outHeader,
+                     const int16_t*& outPcmSamples);
+}
+
+// Captures default Windows audio output via WASAPI Loopback on the Laptop (Sender)
+// and streams 48 kHz Stereo 16-bit PCM in 5 ms UDP packets to the PC (Receiver).
+class AudioSender {
+public:
+    AudioSender() = default;
+    ~AudioSender();
+
+    AudioSender(const AudioSender&) = delete;
+    AudioSender& operator=(const AudioSender&) = delete;
+
+    bool Start(const std::string& targetIp, uint16_t port = kPortAudioUdp);
+    void Stop();
+
+    void SetEnabled(bool enabled) { m_enabled.store(enabled); }
+    bool IsEnabled() const { return m_enabled.load(); }
+    bool IsRunning() const { return m_running.load(); }
+
+private:
+    void WorkerLoop();
+
+    std::atomic<bool> m_running{ false };
+    std::atomic<bool> m_enabled{ true };
+    std::string m_targetIp;
+    uint16_t m_port = kPortAudioUdp;
+    std::thread m_thread;
+};
+
+// Receives 48 kHz Stereo 16-bit PCM UDP packets on the PC (Receiver) and plays them
+// through the default Windows audio output via low-latency WASAPI Shared Render.
+class AudioReceiver {
+public:
+    AudioReceiver() = default;
+    ~AudioReceiver();
+
+    AudioReceiver(const AudioReceiver&) = delete;
+    AudioReceiver& operator=(const AudioReceiver&) = delete;
+
+    bool Start(uint16_t listenPort = kPortAudioUdp);
+    void Stop();
+
+    void SetEnabled(bool enabled) { m_enabled.store(enabled); }
+    bool IsEnabled() const { return m_enabled.load(); }
+
+    void SetMuted(bool muted) { m_muted.store(muted); }
+    bool IsMuted() const { return m_muted.load(); }
+
+    void SetVolumePct(uint32_t pct);
+    uint32_t GetVolumePct() const { return m_volumePct.load(); }
+
+    bool IsRunning() const { return m_running.load(); }
+
+private:
+    void RecvLoop();
+    void RenderLoop();
+
+    std::atomic<bool> m_running{ false };
+    std::atomic<bool> m_enabled{ true };
+    std::atomic<bool> m_muted{ false };
+    std::atomic<uint32_t> m_volumePct{ 100 };
+    uint16_t m_listenPort = kPortAudioUdp;
+
+    UdpSocket m_udp;
+    std::thread m_recvThread;
+    std::thread m_renderThread;
+
+    // Simple lock-protected stereo int16 ring buffer (capacity ~100 ms @ 48 kHz)
+    static constexpr size_t kRingCapacitySamples = 4800 * 2 * 2; // 200 ms stereo samples
+    std::mutex m_ringMutex;
+    std::vector<int16_t> m_ring;
+    size_t m_ringRead = 0;
+    size_t m_ringWrite = 0;
+    size_t m_ringCount = 0;
+    uint64_t m_lastPacketTick = 0;
+};
+
+} // namespace s2p
+
+#endif // SCREEN2PC_AUDIO_STREAM_H
