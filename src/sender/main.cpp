@@ -430,11 +430,7 @@ void ApplySenderTabVisibility(HWND hwnd) {
     vis(IDC_BTN_TRUSTED_PCS, t2);
     vis(IDC_BTN_UPDATE, t2);
 
-    InvalidateRect(GetDlgItem(hwnd, IDC_TAB_CONNECT), nullptr, FALSE);
-    InvalidateRect(GetDlgItem(hwnd, IDC_TAB_TRANSFER), nullptr, FALSE);
-    InvalidateRect(GetDlgItem(hwnd, IDC_TAB_SETTINGS), nullptr, FALSE);
-    InvalidateRect(GetDlgItem(hwnd, IDC_SW_STREAM_MODE), nullptr, FALSE);
-    InvalidateRect(hwnd, nullptr, FALSE);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void EnsureSenderRemoteFirewallRuleAsync() {
@@ -1132,12 +1128,23 @@ void OnToggleConnect() {
 }
 
 void UpdateStreamSectionLayout(HWND hwnd, UINT dpi, bool updateFonts) {
+    HDWP hdwp = BeginDeferWindowPos(11);
     auto mv = [&](int id, int x, int y, int w, int h, HFONT font = nullptr) {
         HWND c = GetDlgItem(hwnd, id);
         if (!c) return;
-        MoveWindow(c, DpiScale(x, dpi), DpiScale(y, dpi), DpiScale(w, dpi), DpiScale(h, dpi), TRUE);
+        const int sx = DpiScale(x, dpi);
+        const int sy = DpiScale(y, dpi);
+        const int sw = DpiScale(w, dpi);
+        const int sh = DpiScale(h, dpi);
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, c, nullptr, sx, sy, sw, sh,
+                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+        if (!hdwp) {
+            MoveWindow(c, sx, sy, sw, sh, FALSE);
+        }
         if (updateFonts) {
-            SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : g_font), TRUE);
+            SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : g_font), FALSE);
         }
     };
 
@@ -1160,6 +1167,13 @@ void UpdateStreamSectionLayout(HWND hwnd, UINT dpi, bool updateFonts) {
     } else {
         mv(IDC_LBL_TELEMETRY, 30, 402, 480, 20, g_boldFont);
         mv(IDC_STATS_TEXT,    28, 426, 484, 206, g_monoFont);
+    }
+
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
+    }
+    if (!updateFonts) {
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
@@ -1310,7 +1324,7 @@ void CreateUiControls(HWND hwnd) {
     EnsureTextPanelClassRegistered();
     const UINT dpi = GetWindowDpiSafe(hwnd);
     auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
-        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
                                0, 0, 10, 10, hwnd,
                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                GetModuleHandleW(nullptr), nullptr);
@@ -1381,7 +1395,7 @@ void CreateUiControls(HWND hwnd) {
                           : std::clamp(LoadSetting(L"FpsIdx", 0), 0, static_cast<int>(s2p::kFpsPresetCount) - 1);
     SendMessageW(fpsCb, CB_SETCURSEL, savedFpsIdx, 0);
 
-    addCtrl(L"STATIC", L"Live-Telemetrie & Protokoll", SS_NOPREFIX, IDC_LBL_TELEMETRY);
+    addCtrl(L"Screen2PCTextPanel", L"Live-Telemetrie & Protokoll", 0, IDC_LBL_TELEMETRY);
     addCtrl(L"Screen2PCTextPanel", L"", 0, IDC_STATS_TEXT);
 
     // Tab 1: Dateitransfer
