@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <mmreg.h>
+#include <ks.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
