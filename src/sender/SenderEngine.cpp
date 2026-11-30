@@ -54,7 +54,7 @@ AutoBitratePlan ResolveStreamBitratePlan(uint32_t rawBitrateMbps,
     }
     uint32_t fixedBr = ComputeStreamBitrateMbps(rawBitrateMbps, streamIdx, streamCount);
     AutoBitratePlan plan{};
-    plan.minMbps = 8u;
+    plan.minMbps = std::max<uint32_t>(16u, fixedBr / 2u);
     plan.startMbps = fixedBr;
     plan.maxMbps = fixedBr;
     return plan;
@@ -1458,7 +1458,10 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     const int64_t qpcFreq = std::max<int64_t>(1, qpcFreqLi.QuadPart);
 
     const uint32_t sessionStreams = std::max<uint32_t>(1u, w->sessionStreamCount);
-    uint32_t effFps = ResolveWorkerEffectiveFps(w->desiredTargetFps.load(), w->refreshHz, sessionStreams);
+    const uint32_t initRawFps = w->desiredTargetFps.load();
+    bool autoFps = (initRawFps == 0);
+    uint32_t effFps = ResolveWorkerEffectiveFps(initRawFps, w->refreshHz, sessionStreams);
+    uint32_t liveTargetFps = effFps;
     uint32_t rawBitrateSetting = w->desiredBitrateMbps.load();
     bool autoBitrate = (rawBitrateSetting == kBitrateAutoMbps);
     AutoBitratePlan brPlan = ResolveStreamBitratePlan(
@@ -1466,7 +1469,6 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     uint32_t minBitrateMbps = brPlan.minMbps;
     uint32_t configBitrateMbps = brPlan.maxMbps;
     uint32_t liveBitrateMbps = brPlan.startMbps;
-    uint32_t encOverloadCount = 0;
     LARGE_INTEGER initQpcLi{};
     QueryPerformanceCounter(&initQpcLi);
     int64_t autoBitrateGraceUntilQpc = initQpcLi.QuadPart + qpcFreq * 2;
@@ -1522,7 +1524,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->stats.configuredBitrateMbps = configBitrateMbps;
         w->stats.liveBitrateMbps = liveBitrateMbps;
         w->stats.autoBitrate = autoBitrate;
-        w->stats.targetFps = effFps;
+        w->stats.autoFps = autoFps;
+        w->stats.targetFps = liveTargetFps;
         if (isVideoCodec(activeCodec)) {
             w->stats.codecName = h264Label();
             w->stats.hardwareAccelerated = h264.IsHardware();
@@ -1792,7 +1795,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         LARGE_INTEGER resQpcLi{};
         QueryPerformanceCounter(&resQpcLi);
         autoBitrateGraceUntilQpc = resQpcLi.QuadPart + qpcFreq * 2;
-        encOverloadCount = 0;
+        liveTargetFps = effFps;
         w->remoteKeyframeReqCount.store(0, std::memory_order_relaxed);
         delta.Reset();
         gpuDelta.Shutdown();
@@ -1810,7 +1813,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             w->stats.configuredBitrateMbps = configBitrateMbps;
             w->stats.liveBitrateMbps = liveBitrateMbps;
             w->stats.autoBitrate = autoBitrate;
-            w->stats.targetFps = effFps;
+            w->stats.autoFps = autoFps;
+            w->stats.targetFps = liveTargetFps;
             if (isVideoCodec(activeCodec)) {
                 w->stats.codecName = h264Label();
                 w->stats.hardwareAccelerated = h264.IsHardware();
@@ -1840,7 +1844,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         CodecType newCodec = static_cast<CodecType>(w->desiredCodec.load());
         if (newCodec == CodecType::Auto) newCodec = CodecType::H264;
         uint32_t newRawBitrate = w->desiredBitrateMbps.load();
-        uint32_t newEffFps = ResolveWorkerEffectiveFps(w->desiredTargetFps.load(), w->refreshHz, sessionStreams);
+        const uint32_t newRawFps = w->desiredTargetFps.load();
+        bool newAutoFps = (newRawFps == 0);
+        uint32_t newEffFps = ResolveWorkerEffectiveFps(newRawFps, w->refreshHz, sessionStreams);
         bool newAutoBitrate = (newRawBitrate == kBitrateAutoMbps);
         AutoBitratePlan newPlan = ResolveStreamBitratePlan(
             newRawBitrate, w->width, w->height, newEffFps, newCodec == CodecType::HEVC, w->streamIndex, sessionStreams);
@@ -1853,14 +1859,15 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
 
         rawBitrateSetting = newRawBitrate;
         autoBitrate = newAutoBitrate;
+        autoFps = newAutoFps;
         brPlan = newPlan;
         minBitrateMbps = brPlan.minMbps;
         configBitrateMbps = brPlan.maxMbps;
         liveBitrateMbps = brPlan.startMbps;
         effFps = newEffFps;
+        liveTargetFps = newEffFps;
         stallCount = 0;
         cleanSendStreak = 0;
-        encOverloadCount = 0;
         w->remoteKeyframeReqCount.store(0, std::memory_order_relaxed);
         LARGE_INTEGER rcQpcLi{};
         QueryPerformanceCounter(&rcQpcLi);
@@ -1916,7 +1923,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->stats.configuredBitrateMbps = configBitrateMbps;
         w->stats.liveBitrateMbps = liveBitrateMbps;
         w->stats.autoBitrate = autoBitrate;
-        w->stats.targetFps = effFps;
+        w->stats.autoFps = autoFps;
+        w->stats.targetFps = liveTargetFps;
         if (isVideoCodec(activeCodec)) {
             w->stats.codecName = h264Label();
             w->stats.hardwareAccelerated = h264.IsHardware();
@@ -1927,9 +1935,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         Logger::Instance().Info("SND-CFG",
             L"Live reconfigure monitor #" + std::to_wstring(w->targetPcMonitor + 1) +
             L": " + w->stats.codecName + L", " +
-            (autoBitrate ? (L"Auto(" + std::to_wstring(liveBitrateMbps) + L".." + std::to_wstring(configBitrateMbps) + L")")
+            (autoBitrate ? (L"Auto(" + std::to_wstring(minBitrateMbps) + L".." + std::to_wstring(configBitrateMbps) + L")")
                          : std::to_wstring(liveBitrateMbps)) +
-            L" Mbit/s, " + std::to_wstring(effFps) + L" FPS");
+            L" Mbit/s, " + (autoFps ? (L"Auto(20.." + std::to_wstring(effFps) + L")") : std::to_wstring(effFps)) + L" FPS");
     };
 
     while (!m_stop && !w->stop) {
@@ -2083,21 +2091,20 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             smoothedSendMs = (smoothedSendMs <= 0.0) ? sendMs : (smoothedSendMs * 0.75 + sendMs * 0.25);
 
             if (isVideoCodec(activeCodec)) {
-                const double frameBudgetMs = 1000.0 / static_cast<double>(std::max<uint32_t>(1u, effFps));
-                const double stallThreshMs = std::max<double>(10.0, frameBudgetMs * 0.85);
+                // Quality-first ABR: never slash bitrate because of GPU encode time (20-25 ms on dual monitors)!
+                // Variable FPS (20..effFps) absorbs GPU load while bitrate stays high for razor-sharp text & edges.
+                const double dynBudgetMs = 1000.0 / static_cast<double>(std::max<uint32_t>(kMinDynamicFps, liveTargetFps));
+                const double stallThreshMs = std::max<double>(18.0, dynBudgetMs * 0.90);
                 const double upSendThreshMs = autoBitrate
-                    ? std::max<double>(4.5, frameBudgetMs * 0.38)
-                    : 6.0;
-                const double encOverloadMs = frameBudgetMs * 0.85;
-                const double encHeadroomMs = frameBudgetMs * 0.65;
+                    ? std::max<double>(6.0, dynBudgetMs * 0.45)
+                    : 8.0;
                 const uint32_t remoteKeyReqs = w->remoteKeyframeReqCount.exchange(0, std::memory_order_relaxed);
                 const bool pastGrace = (nowQpc >= autoBitrateGraceUntilQpc);
 
                 if (autoBitrate && pastGrace && remoteKeyReqs > 0 && liveBitrateMbps > minBitrateMbps) {
                     cleanSendStreak = 0;
                     stallCount = 0;
-                    encOverloadCount = 0;
-                    uint32_t newBr = std::max<uint32_t>(minBitrateMbps, (liveBitrateMbps * 85u) / 100u);
+                    uint32_t newBr = std::max<uint32_t>(minBitrateMbps, (liveBitrateMbps * 90u) / 100u);
                     if (newBr == liveBitrateMbps && liveBitrateMbps > minBitrateMbps) newBr = liveBitrateMbps - 1u;
                     if (newBr < liveBitrateMbps && h264.SetBitrate(newBr)) {
                         liveBitrateMbps = newBr;
@@ -2108,10 +2115,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                     }
                 } else if (sendMs > stallThreshMs) {
                     cleanSendStreak = 0;
-                    encOverloadCount = 0;
-                    if (++stallCount >= 2 && liveBitrateMbps > minBitrateMbps) {
+                    if (++stallCount >= 3 && liveBitrateMbps > minBitrateMbps) {
                         stallCount = 0;
-                        uint32_t newBr = std::max<uint32_t>(minBitrateMbps, (liveBitrateMbps * 3u) / 4u);
+                        uint32_t newBr = std::max<uint32_t>(minBitrateMbps, (liveBitrateMbps * 85u) / 100u);
                         if (newBr < liveBitrateMbps && h264.SetBitrate(newBr)) {
                             liveBitrateMbps = newBr;
                             std::lock_guard<std::mutex> sl(w->statsMutex);
@@ -2121,32 +2127,15 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                                 L" ms) -> reduced bitrate to " + std::to_wstring(liveBitrateMbps) + L" Mbit/s");
                         }
                     }
-                } else if (autoBitrate && smoothedEncMs > encOverloadMs && liveBitrateMbps > minBitrateMbps) {
-                    cleanSendStreak = 0;
-                    stallCount = 0;
-                    if (++encOverloadCount >= 3) {
-                        encOverloadCount = 0;
-                        uint32_t newBr = std::max<uint32_t>(minBitrateMbps, (liveBitrateMbps * 85u) / 100u);
-                        if (newBr < liveBitrateMbps && h264.SetBitrate(newBr)) {
-                            liveBitrateMbps = newBr;
-                            std::lock_guard<std::mutex> sl(w->statsMutex);
-                            w->stats.liveBitrateMbps = liveBitrateMbps;
-                            Logger::Instance().Info("SND-ABR",
-                                L"Auto-Bitrate: encoder load (" + std::to_wstring(static_cast<int>(smoothedEncMs)) +
-                                L" ms) -> " + std::to_wstring(liveBitrateMbps) + L" Mbit/s");
-                        }
-                    }
                 } else {
                     stallCount = 0;
-                    encOverloadCount = 0;
-                    const bool encHasHeadroom = (!autoBitrate || smoothedEncMs <= 0.0 || smoothedEncMs < encHeadroomMs);
-                    if (sendMs < upSendThreshMs && encHasHeadroom && liveBitrateMbps < configBitrateMbps) {
-                        const uint32_t neededCleanFrames = autoBitrate ? (effFps * 2u) : (effFps * 3u);
+                    if (sendMs < upSendThreshMs && liveBitrateMbps < configBitrateMbps) {
+                        const uint32_t neededCleanFrames = autoBitrate ? std::max<uint32_t>(30u, liveTargetFps) : (effFps * 2u);
                         if (++cleanSendStreak >= neededCleanFrames) {
                             cleanSendStreak = 0;
                             uint32_t step = autoBitrate
-                                ? std::clamp<uint32_t>((configBitrateMbps - liveBitrateMbps) / 5u, 4u, 12u)
-                                : std::max<uint32_t>(4u, configBitrateMbps / 8u);
+                                ? std::clamp<uint32_t>((configBitrateMbps - liveBitrateMbps) / 4u, 5u, 15u)
+                                : std::max<uint32_t>(5u, configBitrateMbps / 8u);
                             uint32_t newBr = std::min<uint32_t>(configBitrateMbps, liveBitrateMbps + step);
                             if (newBr > liveBitrateMbps && h264.SetBitrate(newBr)) {
                                 liveBitrateMbps = newBr;
@@ -2158,7 +2147,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                                     std::to_wstring(liveBitrateMbps) + L" Mbit/s");
                             }
                         }
-                    } else if (sendMs >= upSendThreshMs || !encHasHeadroom) {
+                    } else if (sendMs >= upSendThreshMs) {
                         cleanSendStreak = 0;
                     }
                 }
@@ -2287,9 +2276,16 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 ++windowEncodeCount;
                 smoothedEncMs = (smoothedEncMs <= 0.0) ? encMs : (smoothedEncMs * 0.75 + encMs * 0.25);
 
-                // Phase-locked adaptive pacing: steady inter-frame cadence without queuing ahead of GPU/Wi-Fi
-                const int64_t intervalQpc = std::max<int64_t>(1, (qpcFreq * 97) / (static_cast<int64_t>(effFps) * 100));
-                const double pacingMs = std::max(smoothedEncMs, smoothedSendMs) * 1.05;
+                if (autoFps) {
+                    liveTargetFps = ResolveDynamicTargetFps(effFps, smoothedEncMs, smoothedSendMs);
+                } else {
+                    liveTargetFps = effFps;
+                }
+
+                // Phase-locked adaptive pacing with a hard >= 20 FPS floor so frame cadence stays smooth
+                const int64_t intervalQpc = std::max<int64_t>(1, (qpcFreq * 97) / (static_cast<int64_t>(liveTargetFps) * 100));
+                const double maxStepMs = 1000.0 / static_cast<double>(kMinDynamicFps);
+                const double pacingMs = std::min(maxStepMs, std::max(smoothedEncMs, smoothedSendMs) * 1.03);
                 const int64_t workPaceQpc = static_cast<int64_t>((pacingMs * static_cast<double>(qpcFreq)) / 1000.0);
                 nextEncodeQpc = AdvancePhaseLockedPacingQpc(nextEncodeQpc, nowQpc, intervalQpc, workPaceQpc);
             }
@@ -2355,7 +2351,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             w->stats.configuredBitrateMbps = configBitrateMbps;
             w->stats.liveBitrateMbps = liveBitrateMbps;
             w->stats.autoBitrate = autoBitrate;
-            w->stats.targetFps = effFps;
+            w->stats.autoFps = autoFps;
+            w->stats.targetFps = liveTargetFps;
             w->stats.avgEncodeMs = windowEncodeCount > 0 ? (windowEncodeMsSum / static_cast<double>(windowEncodeCount)) : 0.0;
             w->stats.avgSendMs = windowSendCount > 0 ? (windowSendMsSum / static_cast<double>(windowSendCount)) : 0.0;
             w->stats.losslessSettleActive = losslessSettleActive;

@@ -1249,19 +1249,37 @@ void TestBitratePresets() {
     CHECK(s2p::BitrateFromPresetIndex(s2p::ResolveSavedBitratePresetIndex(100, 0)) == 100, "Explicit 100 Mbit/s ignored");
     CHECK(s2p::BitrateFromPresetIndex(s2p::ResolveSavedBitratePresetIndex(95, 0)) == 100, "Nearest snap 95 -> 100 failed");
 
-    // AutoBitratePlan scaling sanity (resolution, FPS, HEVC efficiency, multi-monitor share)
+    // AutoBitratePlan scaling sanity (quality-first peak start, high min floor >= 16 Mbit/s, HEVC & dual-monitor split)
     auto p1080_30 = s2p::ComputeAutoBitratePlan(1920, 1080, 30, false, 0, 1);
     auto p1440_60 = s2p::ComputeAutoBitratePlan(2560, 1440, 60, false, 0, 1);
     auto p1440_hevc = s2p::ComputeAutoBitratePlan(2560, 1440, 60, true, 0, 1);
     auto pDual0 = s2p::ComputeAutoBitratePlan(2560, 1440, 60, false, 0, 2);
     auto pDual1 = s2p::ComputeAutoBitratePlan(1920, 1080, 60, false, 1, 2);
-    CHECK(p1080_30.minMbps >= 8 && p1080_30.startMbps >= p1080_30.minMbps && p1080_30.startMbps <= p1080_30.maxMbps,
-          "1080p30 AutoBitratePlan bounds invalid");
-    CHECK(p1440_60.maxMbps > p1080_30.maxMbps && p1440_60.startMbps > p1080_30.startMbps,
-          "1440p60 AutoBitratePlan must exceed 1080p30");
-    CHECK(p1440_hevc.maxMbps < p1440_60.maxMbps, "HEVC AutoBitratePlan should target lower bitrate than H.264");
+    auto pDualHevc0 = s2p::ComputeAutoBitratePlan(2560, 1440, 60, true, 0, 2);
+    auto pDualHevc1 = s2p::ComputeAutoBitratePlan(1920, 1080, 60, true, 1, 2);
+    CHECK(p1080_30.minMbps >= 16 && p1080_30.startMbps == p1080_30.maxMbps,
+          "1080p30 AutoBitratePlan must start at peak maxMbps with >=16 Mbit/s floor");
+    CHECK(p1440_60.maxMbps > p1080_30.maxMbps && p1440_60.startMbps == p1440_60.maxMbps,
+          "1440p60 AutoBitratePlan must exceed 1080p30 and start at maxMbps");
+    CHECK(p1440_hevc.maxMbps < p1440_60.maxMbps && p1440_hevc.minMbps >= 24,
+          "HEVC 1440p60 AutoBitratePlan must stay well above 8 Mbit/s");
     CHECK(pDual0.maxMbps < p1440_60.maxMbps && pDual1.maxMbps < pDual0.maxMbps,
           "Dual-monitor AutoBitratePlan must split budget across monitors");
+    CHECK(pDualHevc0.startMbps >= 45 && pDualHevc0.minMbps >= 20 &&
+          pDualHevc1.startMbps >= 18 && pDualHevc1.minMbps >= 16,
+          "Dual-monitor HEVC AutoBitratePlan must keep crisp bitrate on both monitors");
+
+    // Dynamic target FPS (>= 20 FPS hard floor under heavy GPU/Wi-Fi load)
+    CHECK(s2p::kMinDynamicFps == 20, "kMinDynamicFps must be 20 FPS");
+    CHECK(s2p::ResolveDynamicTargetFps(60, 6.0, 2.0) == 60,
+          "Fast encode/send must run at full 60 FPS");
+    uint32_t dualLoadFps = s2p::ResolveDynamicTargetFps(60, 22.0, 4.0);
+    CHECK(dualLoadFps >= 38 && dualLoadFps <= 46,
+          "22 ms dual-monitor encode should pace smoothly around ~42 FPS");
+    CHECK(s2p::ResolveDynamicTargetFps(60, 95.0, 12.0) == 20 &&
+          s2p::ResolveDynamicTargetFps(120, 15.0, 140.0) == 20 &&
+          s2p::ResolveEffectiveFps(5, 60) == 20,
+          "Dynamic FPS must never drop below 20 FPS floor");
 
     std::cout << "[PASS] TestBitratePresets\n";
 }

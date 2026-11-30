@@ -78,6 +78,7 @@ public:
 
 private:
     bool RecreateDuplication();
+    void PollWin32CursorFallback(CapturedCursor& outCursor);
 
     uint32_t m_adapterIndex = 0;
     uint32_t m_outputIndex = 0;
@@ -85,6 +86,10 @@ private:
     uint32_t m_height = 0;
     RECT m_desktopRect{};
     bool m_initialized = false;
+    HCURSOR m_lastWin32Cursor = nullptr;
+    POINT m_lastWin32CursorPt{ -99999, -99999 };
+    bool m_lastWin32Visible = false;
+    bool m_usedWin32ShapeOverride = false;
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;

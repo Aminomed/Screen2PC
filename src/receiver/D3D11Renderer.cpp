@@ -71,8 +71,23 @@ float4 PSMain(VSOut i) : SV_Target {
 }
 
 float4 PSMainNv12(VSOut i) : SV_Target {
-    float yVal = tex0.Sample(samp0, i.uv).r;
-    float2 uvVal = texUV.Sample(samp0, i.uv).rg;
+    uint yW = 1, yH = 1;
+    tex0.GetDimensions(yW, yH);
+    float2 texel = 1.0 / float2(max(float(yW), 1.0), max(float(yH), 1.0));
+
+    // Exact center luma + 4-neighbor micro-contrast (CAS-style unsharp mask for crisp text over 4:2:0)
+    float yC = tex0.Sample(samp0, i.uv).r;
+    float yN = tex0.Sample(samp0, i.uv + float2(0.0, -texel.y)).r;
+    float yS = tex0.Sample(samp0, i.uv + float2(0.0,  texel.y)).r;
+    float yW0 = tex0.Sample(samp0, i.uv + float2(-texel.x, 0.0)).r;
+    float yE = tex0.Sample(samp0, i.uv + float2( texel.x, 0.0)).r;
+    float yAvg = 0.25 * (yN + yS + yW0 + yE);
+    // Clamp sharpening near extremes so there is zero ringing/haloing on white pages
+    float edgeDetail = clamp(yC - yAvg, -0.06, 0.06);
+    float yVal = saturate(yC + edgeDetail * 0.35);
+
+    // Offset UV sample by +0.25 luma texel horizontally to align MPEG-2/H.264/HEVC left-sited 4:2:0 chroma
+    float2 uvVal = texUV.Sample(samp0, i.uv + float2(0.25 * texel.x, 0.0)).rg;
     float y = (yVal - (16.0 / 255.0)) * (255.0 / 219.0);
     float u = (uvVal.x - (128.0 / 255.0)) * (255.0 / 224.0);
     float v = (uvVal.y - (128.0 / 255.0)) * (255.0 / 224.0);
@@ -1233,17 +1248,33 @@ void D3D11Renderer::UpdateCursorTexture(uint8_t shapeType,
     }
 
     std::vector<uint8_t> bgra(static_cast<size_t>(width) * actualH * 4, 0);
+    std::vector<uint8_t> xorMask(static_cast<size_t>(width) * actualH, 0);
+
     if (shapeType == 2 || shapeType == 4) {
         for (uint32_t y = 0; y < actualH; ++y) {
             const uint8_t* srcRow = data + static_cast<size_t>(y) * pitch;
             uint8_t* dstRow = bgra.data() + static_cast<size_t>(y) * width * 4;
             for (uint32_t x = 0; x < width; ++x) {
-                dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
-                dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
-                dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
                 if (shapeType == 4) {
-                    dstRow[x * 4 + 3] = (srcRow[x * 4 + 3] == 0) ? 255 : 0;
+                    // DXGI MaskedColor: alpha == 0 -> opaque RGB; alpha != 0 -> XOR with screen!
+                    if (srcRow[x * 4 + 3] == 0) {
+                        dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
+                        dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+                        dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
+                        dstRow[x * 4 + 3] = 255;
+                    } else if (srcRow[x * 4 + 0] != 0 || srcRow[x * 4 + 1] != 0 || srcRow[x * 4 + 2] != 0) {
+                        xorMask[static_cast<size_t>(y) * width + x] = 1;
+                        dstRow[x * 4 + 0] = 20;
+                        dstRow[x * 4 + 1] = 20;
+                        dstRow[x * 4 + 2] = 20;
+                        dstRow[x * 4 + 3] = 255;
+                    } else {
+                        dstRow[x * 4 + 3] = 0;
+                    }
                 } else {
+                    dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
+                    dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+                    dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
                     dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
                 }
             }
@@ -1270,12 +1301,40 @@ void D3D11Renderer::UpdateCursorTexture(uint8_t shapeType,
                     dstRow[x * 4 + 3] = 255;
                 } else if (andBit && !xorBit) { // Transparent
                     dstRow[x * 4 + 3] = 0;
-                } else { // Inverted -> semi-opaque highlight
-                    dstRow[x * 4 + 0] = 180;
-                    dstRow[x * 4 + 1] = 180;
-                    dstRow[x * 4 + 2] = 180;
-                    dstRow[x * 4 + 3] = 160;
+                } else { // Inverted (I-Beam text cursor!) -> crisp dark core + white halo added below
+                    xorMask[static_cast<size_t>(y) * width + x] = 1;
+                    dstRow[x * 4 + 0] = 20;
+                    dstRow[x * 4 + 1] = 20;
+                    dstRow[x * 4 + 2] = 20;
+                    dstRow[x * 4 + 3] = 255;
                 }
+            }
+        }
+    }
+
+    // Add 1px high-contrast white halo around any XOR pixels so text cursors stay visible on both white & dark pages!
+    for (uint32_t y = 0; y < actualH; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            if (bgra[idx * 4 + 3] != 0) continue;
+            bool touchesXor = false;
+            for (int dy = -1; dy <= 1 && !touchesXor; ++dy) {
+                int ny = static_cast<int>(y) + dy;
+                if (ny < 0 || ny >= static_cast<int>(actualH)) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int nx = static_cast<int>(x) + dx;
+                    if (nx >= 0 && nx < static_cast<int>(width) &&
+                        xorMask[static_cast<size_t>(ny) * width + nx]) {
+                        touchesXor = true;
+                        break;
+                    }
+                }
+            }
+            if (touchesXor) {
+                bgra[idx * 4 + 0] = 255;
+                bgra[idx * 4 + 1] = 255;
+                bgra[idx * 4 + 2] = 255;
+                bgra[idx * 4 + 3] = 215;
             }
         }
     }

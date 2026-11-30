@@ -211,10 +211,57 @@ void DrawStatusDot(HDC hdc, int cx, int cy, int radiusPx, COLORREF color, COLORR
     DeleteObject(dBrush);
 }
 
+struct ScopedOffscreenDc {
+    HDC targetDc = nullptr;
+    RECT rc{};
+    HDC memDc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    HGDIOBJ oldFont = nullptr;
+
+    ScopedOffscreenDc(HDC dst, const RECT& r) : targetDc(dst), rc(r) {
+        int w = r.right - r.left;
+        int h = r.bottom - r.top;
+        if (dst && w > 0 && h > 0) {
+            memDc = CreateCompatibleDC(dst);
+            if (memDc) {
+                bmp = CreateCompatibleBitmap(dst, w, h);
+                if (bmp) {
+                    oldBmp = SelectObject(memDc, bmp);
+                    SetViewportOrgEx(memDc, -r.left, -r.top, nullptr);
+                    HGDIOBJ curFont = GetCurrentObject(dst, OBJ_FONT);
+                    if (curFont) {
+                        oldFont = SelectObject(memDc, curFont);
+                    }
+                } else {
+                    DeleteDC(memDc);
+                    memDc = nullptr;
+                }
+            }
+        }
+    }
+
+    HDC Get() const { return memDc ? memDc : targetDc; }
+
+    ~ScopedOffscreenDc() {
+        if (memDc && bmp) {
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
+            SetViewportOrgEx(memDc, 0, 0, nullptr);
+            BitBlt(targetDc, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
+            if (oldFont) SelectObject(memDc, oldFont);
+            SelectObject(memDc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(memDc);
+        }
+    }
+};
+
 void DrawModernButton(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, ButtonStyle style, UINT dpi) {
     if (!dis || !dis->hDC) return;
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
+    ScopedOffscreenDc buf(dis->hDC, rc);
+    HDC hdc = buf.Get();
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
     const bool focused  = (dis->itemState & ODS_FOCUS) != 0;
@@ -304,8 +351,9 @@ void DrawModernButton(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, Button
 
 void DrawToggleSwitch(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, bool checked, UINT dpi) {
     if (!dis || !dis->hDC) return;
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
+    ScopedOffscreenDc buf(dis->hDC, rc);
+    HDC hdc = buf.Get();
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
     const bool focused  = (dis->itemState & ODS_FOCUS) != 0;
@@ -363,6 +411,72 @@ void DrawToggleSwitch(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, bool c
         RECT focRc = rc;
         InflateRect(&focRc, -1, -1);
         DrawFocusRect(hdc, &focRc);
+    }
+}
+
+void DrawSegmentedSwitch(const DRAWITEMSTRUCT* dis,
+                         const ThemePalette& pal,
+                         const wchar_t* leftLabel,
+                         const wchar_t* rightLabel,
+                         bool rightSelected,
+                         UINT dpi) {
+    if (!dis || !dis->hDC) return;
+    RECT rc = dis->rcItem;
+    ScopedOffscreenDc buf(dis->hDC, rc);
+    HDC hdc = buf.Get();
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+    const bool focused  = (dis->itemState & ODS_FOCUS) != 0;
+
+    HBRUSH bgBr = CreateSolidBrush(pal.bgCard);
+    FillRect(hdc, &rc, bgBr);
+    DeleteObject(bgBr);
+
+    RECT outerRc = rc;
+    InflateRect(&outerRc, -1, -1);
+    const int outerR = DpiScale(8, dpi);
+
+    HBRUSH trackBr = CreateSolidBrush(pal.bgInput);
+    HPEN trackPen = CreatePen(PS_SOLID, 1, focused ? pal.accent : pal.borderStrong);
+    HGDIOBJ ob = SelectObject(hdc, trackBr);
+    HGDIOBJ op = SelectObject(hdc, trackPen);
+    RoundRect(hdc, outerRc.left, outerRc.top, outerRc.right, outerRc.bottom, outerR, outerR);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+    DeleteObject(trackPen);
+    DeleteObject(trackBr);
+
+    const int midX = outerRc.left + (outerRc.right - outerRc.left) / 2;
+    const int pad = std::max(2, DpiScale(2, dpi));
+    RECT thumbRc = rightSelected
+        ? RECT{ midX, outerRc.top + pad, outerRc.right - pad, outerRc.bottom - pad }
+        : RECT{ outerRc.left + pad, outerRc.top + pad, midX, outerRc.bottom - pad };
+
+    const COLORREF thumbCol = disabled
+        ? pal.border
+        : (pressed ? BlendColor(pal.accent, RGB(0, 0, 0), 1, 6) : pal.accent);
+    const int thumbR = DpiScale(6, dpi);
+    HBRUSH thBr = CreateSolidBrush(thumbCol);
+    HPEN thPen = CreatePen(PS_SOLID, 1, thumbCol);
+    ob = SelectObject(hdc, thBr);
+    op = SelectObject(hdc, thPen);
+    RoundRect(hdc, thumbRc.left, thumbRc.top, thumbRc.right, thumbRc.bottom, thumbR, thumbR);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+    DeleteObject(thPen);
+    DeleteObject(thBr);
+
+    SetBkMode(hdc, TRANSPARENT);
+    RECT leftRc{ outerRc.left + pad, outerRc.top, midX, outerRc.bottom };
+    RECT rightRc{ midX, outerRc.top, outerRc.right - pad, outerRc.bottom };
+
+    if (leftLabel && leftLabel[0] != L'\0') {
+        SetTextColor(hdc, !rightSelected ? pal.textOnAccent : pal.textSecondary);
+        DrawTextW(hdc, leftLabel, -1, &leftRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    if (rightLabel && rightLabel[0] != L'\0') {
+        SetTextColor(hdc, rightSelected ? pal.textOnAccent : pal.textSecondary);
+        DrawTextW(hdc, rightLabel, -1, &rightRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 }
 

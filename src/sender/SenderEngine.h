@@ -59,6 +59,7 @@ struct StreamStats {
     uint32_t configuredBitrateMbps = 0;
     uint32_t liveBitrateMbps = 0;
     bool autoBitrate = false;
+    bool autoFps = false;
     uint32_t targetFps = 0;
     std::wstring codecName;
     bool hardwareAccelerated = false;

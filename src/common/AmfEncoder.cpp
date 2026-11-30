@@ -2,6 +2,7 @@
 #include "AmfMinimal.h"
 #include "CodecH264.h"
 #include "Logger.h"
+#include <d3d11_1.h>
 #include <algorithm>
 #include <cstring>
 
@@ -153,8 +154,9 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     const amf_int32 h = static_cast<amf_int32>(height);
     const amf_uint32 fr = m_fps;
     const amf_int64 targetBr = static_cast<amf_int64>(m_bitrateBps);
-    const amf_int64 peakBr = static_cast<amf_int64>(m_bitrateBps + (m_bitrateBps / 4));
-    const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(fr / 2, 15), 256000);
+    const amf_int64 peakBr = static_cast<amf_int64>(m_bitrateBps + (m_bitrateBps / 2));
+    // Give AMF enough VBV burst room (~6 frames) so crisp text/UI keyframes & scroll jumps never crush QP to 45+
+    const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(fr / 6, 6), 1000000);
 
     if (codec == CodecType::HEVC) {
         setProp(L"HevcUsage", MakeInt64(kHevcUsageUltraLowLatency));
@@ -169,6 +171,11 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"HevcPeakBitrate", MakeInt64(peakBr));
         setProp(L"HevcVBVBufferSize", MakeInt64(vbvBits));
         setProp(L"HevcInitialVBVBufferFullness", MakeInt64(64));
+        setProp(L"HevcMinQP_I", MakeInt64(12));
+        setProp(L"HevcMaxQP_I", MakeInt64(28));
+        setProp(L"HevcMinQP_P", MakeInt64(12));
+        setProp(L"HevcMaxQP_P", MakeInt64(30));
+        setProp(L"HevcDeBlockingFilter", MakeBool(true));
         setProp(L"HevcFillerDataEnable", MakeBool(false));
         setProp(L"HevcRateControlSkipFrameEnable", MakeBool(false));
         setProp(L"HevcHeaderInsertionMode", MakeInt64(kHevcHdrInsertIdrAligned));
@@ -176,6 +183,12 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"HevcGOPSPerIDR", MakeInt64(1));
         setProp(L"HevcSlicesPerFrame", MakeInt64(1));
         setProp(L"HevcEnableVBAQ", MakeBool(true));
+        // Embed BT.709 Studio colorimetry in HEVC VUI
+        setProp(L"HevcInColorProfile", MakeInt64(1));  // AMF_VIDEO_CONVERTER_COLOR_PROFILE_709
+        setProp(L"HevcOutColorProfile", MakeInt64(1)); // BT.709
+        setProp(L"HevcNominalRange", MakeBool(false)); // Studio 16..235 (matches PSMainNv12)
+        setProp(L"HevcColorPrimaries", MakeInt64(1));  // BT.709
+        setProp(L"HevcTransferCharacteristic", MakeInt64(1)); // BT.709
         setProp(L"HevcQueryTimeout", MakeInt64(8));
     } else {
         setProp(L"Usage", MakeInt64(kAvcUsageUltraLowLatency));
@@ -192,18 +205,25 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"PeakBitrate", MakeInt64(peakBr));
         setProp(L"VBVBufferSize", MakeInt64(vbvBits));
         setProp(L"InitialVBVBufferFullness", MakeInt64(64));
+        setProp(L"MinQP", MakeInt64(12));
+        setProp(L"MaxQP", MakeInt64(30));
         setProp(L"FillerDataEnable", MakeBool(false));
         setProp(L"RateControlSkipFrameEnable", MakeBool(false));
         setProp(L"HeaderInsertionSpacing", MakeInt64(300));
         setProp(L"IDRPeriod", MakeInt64(300));
         setProp(L"SlicesPerFrame", MakeInt64(1));
         setProp(L"EnableVBAQ", MakeBool(true));
+        setProp(L"InColorProfile", MakeInt64(1));      // BT.709
+        setProp(L"OutColorProfile", MakeInt64(1));     // BT.709
+        setProp(L"FullRangeColor", MakeBool(false));   // Studio 16..235 (matches PSMainNv12)
+        setProp(L"ColorPrimaries", MakeInt64(1));      // BT.709
+        setProp(L"TransferCharacteristic", MakeInt64(1)); // BT.709
         setProp(L"QueryTimeout", MakeInt64(8));
     }
 
     res = enc->pVtbl->Init(enc, AMF_SURFACE_NV12, w, h);
     if (res != AMF_OK && codec == CodecType::H264) {
-        // Fallback to Main/Baseline profile if ConstrainedBaseline was rejected by older VCE
+        // Fallback to Baseline profile if ConstrainedBaseline was rejected by older VCE
         setProp(L"Profile", MakeInt64(kAvcProfileBaseline));
         res = enc->pVtbl->Init(enc, AMF_SURFACE_NV12, w, h);
     }
@@ -235,7 +255,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         ClearVariant(extraVar);
     }
 
-    // Setup D3D11 VideoProcessor for BGRA -> NV12 BT.709 Studio color conversion
+    // Setup D3D11 VideoProcessor for exact BGRA Full (0..255) -> NV12 BT.709 Studio (16..235) color conversion
     if (FAILED(device->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(m_videoDev.GetAddressOf()))) ||
         FAILED(context->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(m_videoCtx.GetAddressOf())))) {
         Shutdown();
@@ -250,29 +270,36 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     contentDesc.OutputFrameRate = { m_fps, 1 };
     contentDesc.OutputWidth = width;
     contentDesc.OutputHeight = height;
-    contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+    contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL; // Full-precision chroma downsampling & color matrix!
     if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&contentDesc, m_vpEnum.GetAddressOf())) ||
         FAILED(m_videoDev->CreateVideoProcessor(m_vpEnum.Get(), 0, m_vp.GetAddressOf()))) {
         Shutdown();
         return false;
     }
 
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
-    inCs.Usage = 0;
-    inCs.RGB_Range = 0; // Full 0..255 sRGB
-    inCs.YCbCr_Matrix = 1; // BT.709
-    inCs.YCbCr_xvYCC = 0;
-    inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-    m_videoCtx->VideoProcessorSetStreamColorSpace(m_vp.Get(), 0, &inCs);
-
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
-    outCs.Usage = 0;
-    outCs.RGB_Range = 0;
-    outCs.YCbCr_Matrix = 1; // BT.709
-    outCs.YCbCr_xvYCC = 0;
-    outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-    m_videoCtx->VideoProcessorSetOutputColorSpace(m_vp.Get(), &outCs);
     m_videoCtx->VideoProcessorSetStreamAutoProcessingMode(m_vp.Get(), 0, FALSE);
+    Microsoft::WRL::ComPtr<ID3D11VideoContext1> vc1;
+    if (SUCCEEDED(m_videoCtx.As(&vc1)) && vc1) {
+        // Explicit DXGI_COLOR_SPACE guarantees Radeon iGPU writes true BT.709 Studio 16..235 (never double-compressed!)
+        vc1->VideoProcessorSetStreamColorSpace1(m_vp.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        vc1->VideoProcessorSetOutputColorSpace1(m_vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+    } else {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
+        inCs.Usage = 0;
+        inCs.RGB_Range = 0; // Full 0..255 sRGB
+        inCs.YCbCr_Matrix = 1; // BT.709
+        inCs.YCbCr_xvYCC = 0;
+        inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        m_videoCtx->VideoProcessorSetStreamColorSpace(m_vp.Get(), 0, &inCs);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+        outCs.Usage = 0;
+        outCs.RGB_Range = 1; // Studio 16..235
+        outCs.YCbCr_Matrix = 1; // BT.709
+        outCs.YCbCr_xvYCC = 0;
+        outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        m_videoCtx->VideoProcessorSetOutputColorSpace(m_vp.Get(), &outCs);
+    }
 
     // Allocate 3 AMF DX11 NV12 surfaces in a ring
     m_directVpWrite = true;
@@ -455,8 +482,8 @@ void AmfEncoder::SetBitrate(uint64_t bitrateBps) {
     if (!m_initialized || !m_encoder) return;
     m_bitrateBps = std::clamp<uint64_t>(bitrateBps, 2000000ULL, 250000000ULL);
     const amf_int64 targetBr = static_cast<amf_int64>(m_bitrateBps);
-    const amf_int64 peakBr = static_cast<amf_int64>(m_bitrateBps + (m_bitrateBps / 4));
-    const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(m_fps / 2, 15), 256000);
+    const amf_int64 peakBr = static_cast<amf_int64>(m_bitrateBps + (m_bitrateBps / 2));
+    const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(m_fps / 6, 6), 1000000);
     if (m_codec == CodecType::HEVC) {
         m_encoder->pVtbl->SetProperty(m_encoder, L"HevcTargetBitrate", MakeInt64(targetBr));
         m_encoder->pVtbl->SetProperty(m_encoder, L"HevcPeakBitrate", MakeInt64(peakBr));

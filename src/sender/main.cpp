@@ -87,6 +87,7 @@ constexpr int IDC_BTN_CANCELFILE    = 125;
 constexpr int IDC_FILE_STATUS       = 126;
 constexpr int IDC_CHK_ALLOW_REMOTE  = 127;
 constexpr int IDC_BTN_TRUSTED_PCS   = 128;
+constexpr int IDC_SW_STREAM_MODE    = 129;
 
 constexpr int IDC_LBL_PEERS         = 150;
 constexpr int IDC_LBL_IP            = 151;
@@ -98,6 +99,8 @@ constexpr int IDC_DROP_TITLE        = 156;
 constexpr int IDC_DROP_SUB          = 157;
 constexpr int IDC_LBL_LANG          = 158;
 constexpr int IDC_LANG_COMBO        = 159;
+constexpr int IDC_LBL_ADV_BITRATE   = 160;
+constexpr int IDC_LBL_ADV_FPS       = 161;
 
 constexpr int IDC_TAB_CONNECT       = 170;
 constexpr int IDC_TAB_TRANSFER      = 171;
@@ -178,6 +181,8 @@ std::vector<s2p::TrustedDeviceEntry> g_trustedPcsCache;
 s2p::ui::ThemePalette g_theme;
 s2p::ui::StatusTone g_heroTone = s2p::ui::StatusTone::Neutral;
 int g_activeTab = 0; // 0 = Verbindung, 1 = Dateitransfer, 2 = Einstellungen
+bool g_streamAdvanced = false; // false = Auto (max sharpness + variable FPS >= 20), true = Erweitert (manual Bitrate & FPS)
+bool g_lastBtnConnectDanger = false;
 
 NOTIFYICONDATAW g_nid{};
 bool g_trayIconAdded = false;
@@ -217,6 +222,114 @@ bool g_dimSuppressAuto = false;
 bool g_dimAttempted = false;
 uint32_t g_lastNotifiedBatchId = 0;
 
+// Flicker-free offscreen double-buffered text panel (replaces Win32 STATIC/EDIT direct-DC flash on telemetry updates)
+LRESULT CALLBACK TextPanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SETFONT:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, static_cast<LONG_PTR>(wp));
+        if (LOWORD(lp)) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_GETFONT:
+        return GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    case WM_SETTEXT: {
+        LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (hdc && w > 0 && h > 0) {
+            HDC memDc = CreateCompatibleDC(hdc);
+            HBITMAP memBmp = memDc ? CreateCompatibleBitmap(hdc, w, h) : nullptr;
+            HDC drawDc = (memDc && memBmp) ? memDc : hdc;
+            HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+
+            const int ctrlId = GetDlgCtrlID(hwnd);
+            const bool isStatsBox = (ctrlId == IDC_STATS_TEXT);
+
+            HBRUSH outerBr = g_theme.brushCard ? g_theme.brushCard : CreateSolidBrush(g_theme.bgCard);
+            FillRect(drawDc, &rc, outerBr);
+            if (!g_theme.brushCard) DeleteObject(outerBr);
+
+            RECT textRc = rc;
+            UINT dtFlags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+            COLORREF txtColor = (ctrlId == IDC_DRIVER_LABEL) ? g_theme.textSecondary : g_theme.textPrimary;
+
+            if (isStatsBox) {
+                const int radius = s2p::ui::DpiScale(6, g_currentDpi);
+                HBRUSH boxBr = g_theme.brushInput ? g_theme.brushInput : CreateSolidBrush(g_theme.bgInput);
+                HPEN boxPen = CreatePen(PS_SOLID, 1, g_theme.border);
+                HGDIOBJ ob = SelectObject(drawDc, boxBr);
+                HGDIOBJ op = SelectObject(drawDc, boxPen);
+                RoundRect(drawDc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+                SelectObject(drawDc, op);
+                SelectObject(drawDc, ob);
+                DeleteObject(boxPen);
+                if (!g_theme.brushInput) DeleteObject(boxBr);
+
+                const int padX = s2p::ui::DpiScale(9, g_currentDpi);
+                const int padY = s2p::ui::DpiScale(7, g_currentDpi);
+                textRc = RECT{ rc.left + padX, rc.top + padY,
+                               std::max(rc.left + padX, rc.right - padX),
+                               std::max(rc.top + padY, rc.bottom - padY) };
+                dtFlags = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
+            }
+
+            HFONT fnt = reinterpret_cast<HFONT>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (!fnt) fnt = g_font;
+            HGDIOBJ oldFont = fnt ? SelectObject(drawDc, fnt) : nullptr;
+            SetBkMode(drawDc, TRANSPARENT);
+            SetTextColor(drawDc, txtColor);
+
+            const int len = GetWindowTextLengthW(hwnd);
+            if (len > 0) {
+                std::wstring txt(static_cast<size_t>(len) + 1, L'\0');
+                int copied = GetWindowTextW(hwnd, txt.data(), len + 1);
+                if (copied > 0) {
+                    DrawTextW(drawDc, txt.c_str(), copied, &textRc, dtFlags);
+                }
+            }
+
+            if (oldFont) SelectObject(drawDc, oldFont);
+            if (memDc && memBmp) {
+                BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
+                DeleteObject(memBmp);
+                DeleteDC(memDc);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void EnsureTextPanelClassRegistered() {
+    static bool s_registered = false;
+    if (s_registered) return;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = TextPanelWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"Screen2PCTextPanel";
+    RegisterClassExW(&wc);
+    s_registered = true;
+}
+
 bool IsToggleChecked(HWND hwnd, int id) {
     HWND c = GetDlgItem(hwnd, id);
     return c && (GetWindowLongPtrW(c, GWLP_USERDATA) != 0);
@@ -244,6 +357,8 @@ bool IsSenderCardControlId(int id) {
     case IDC_LBL_IP:
     case IDC_LBL_MODE:
     case IDC_LBL_STREAM:
+    case IDC_LBL_ADV_BITRATE:
+    case IDC_LBL_ADV_FPS:
     case IDC_LBL_TELEMETRY:
     case IDC_DROP_TITLE:
     case IDC_DROP_SUB:
@@ -258,11 +373,16 @@ bool IsSenderCardControlId(int id) {
 void ApplySenderTabVisibility(HWND hwnd) {
     auto vis = [&](int id, bool show) {
         HWND c = GetDlgItem(hwnd, id);
-        if (c) ShowWindow(c, show ? SW_SHOW : SW_HIDE);
+        if (!c) return;
+        const bool curVis = (IsWindowVisible(c) != FALSE);
+        if (curVis != show) {
+            ShowWindow(c, show ? SW_SHOW : SW_HIDE);
+        }
     };
     const bool t0 = (g_activeTab == 0);
     const bool t1 = (g_activeTab == 1);
     const bool t2 = (g_activeTab == 2);
+    const bool showAdvStream = t0 && g_streamAdvanced;
 
     vis(IDC_LBL_PEERS, t0);
     vis(IDC_PEER_COMBO, t0);
@@ -273,8 +393,11 @@ void ApplySenderTabVisibility(HWND hwnd) {
     vis(IDC_MODE_COMBO, t0);
     vis(IDC_LBL_STREAM, t0);
     vis(IDC_CODEC_COMBO, t0);
-    vis(IDC_BITRATE_COMBO, t0);
-    vis(IDC_FPS_COMBO, t0);
+    vis(IDC_SW_STREAM_MODE, t0);
+    vis(IDC_LBL_ADV_BITRATE, showAdvStream);
+    vis(IDC_BITRATE_COMBO, showAdvStream);
+    vis(IDC_LBL_ADV_FPS, showAdvStream);
+    vis(IDC_FPS_COMBO, showAdvStream);
     vis(IDC_LBL_TELEMETRY, t0);
     vis(IDC_STATS_TEXT, t0);
 
@@ -304,7 +427,8 @@ void ApplySenderTabVisibility(HWND hwnd) {
     InvalidateRect(GetDlgItem(hwnd, IDC_TAB_CONNECT), nullptr, FALSE);
     InvalidateRect(GetDlgItem(hwnd, IDC_TAB_TRANSFER), nullptr, FALSE);
     InvalidateRect(GetDlgItem(hwnd, IDC_TAB_SETTINGS), nullptr, FALSE);
-    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidateRect(GetDlgItem(hwnd, IDC_SW_STREAM_MODE), nullptr, FALSE);
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void EnsureSenderRemoteFirewallRuleAsync() {
@@ -349,8 +473,7 @@ void ApplySenderTheme(HWND hwnd, bool dark) {
     s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_FPS_COMBO), dark, L"DarkMode_CFD");
     s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_LANG_COMBO), dark, L"DarkMode_CFD");
     s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_IP_EDIT), dark);
-    s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_STATS_TEXT), dark);
-    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 int DpiScale(int px96, UINT dpi) {
@@ -419,10 +542,16 @@ void ReadStreamSettingsFromUi(HWND hwnd,
     else outCodec = s2p::CodecType::H264;
 
     outBrIdx = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_BITRATE_COMBO, CB_GETCURSEL, 0, 0));
-    outBitrateMbps = s2p::BitrateFromPresetIndex(outBrIdx);
-
     outFpsIdx = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_FPS_COMBO, CB_GETCURSEL, 0, 0));
-    outTargetFps = s2p::FpsFromPresetIndex(outFpsIdx);
+
+    if (!g_streamAdvanced) {
+        // Auto mode: peak sharpness bitrate + dynamic variable FPS (>= 20 FPS)
+        outBitrateMbps = s2p::kBitrateAutoMbps;
+        outTargetFps = 0;
+    } else {
+        outBitrateMbps = s2p::BitrateFromPresetIndex(outBrIdx);
+        outTargetFps = s2p::FpsFromPresetIndex(outFpsIdx);
+    }
 }
 
 void ApplyLiveStreamReconfigureIfConnected(HWND hwnd) {
@@ -432,11 +561,14 @@ void ApplyLiveStreamReconfigureIfConnected(HWND hwnd) {
     int codecIdx = 0, brIdx = s2p::kDefaultBitratePresetIdx, fpsIdx = 0;
     ReadStreamSettingsFromUi(hwnd, codec, bitrateMbps, targetFps, codecIdx, brIdx, fpsIdx);
 
+    SaveSetting(L"StreamAdvanced", g_streamAdvanced ? 1 : 0);
     SaveSetting(L"CodecIdx", codecIdx);
-    SaveSetting(L"BitrateMbps", static_cast<int>(bitrateMbps));
-    SaveSetting(L"BitrateIdx", brIdx);
-    SaveSetting(L"FpsSetting", static_cast<int>(targetFps));
-    SaveSetting(L"FpsIdx", fpsIdx);
+    if (g_streamAdvanced) {
+        SaveSetting(L"BitrateMbps", static_cast<int>(bitrateMbps));
+        SaveSetting(L"BitrateIdx", brIdx);
+        SaveSetting(L"FpsSetting", static_cast<int>(targetFps));
+        SaveSetting(L"FpsIdx", fpsIdx);
+    }
 
     if (g_engine && g_engine->IsConnected()) {
         g_engine->ReconfigureStream(codec, bitrateMbps, targetFps);
@@ -650,12 +782,13 @@ void UpdateUiFromState() {
     }
     if (newTone != g_heroTone) {
         g_heroTone = newTone;
-        RECT dotRc{ 0, 0, DpiScale(60, g_currentDpi), DpiScale(128, g_currentDpi) };
+        RECT dotRc{ DpiScale(18, g_currentDpi), DpiScale(18, g_currentDpi),
+                    DpiScale(45, g_currentDpi), DpiScale(48, g_currentDpi) };
         InvalidateRect(g_hwnd, &dotRc, FALSE);
     }
-    SetDlgItemTextW(g_hwnd, IDC_HERO_TITLE, heroTitle.c_str());
+    s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_HERO_TITLE, heroTitle);
 
-    SetDlgItemTextW(g_hwnd, IDC_DRIVER_LABEL,
+    s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_DRIVER_LABEL,
         st.driverActive
             ? L"VDD-Treiber: Aktiv (0..2 virtuelle Monitore bereit)"
             : L"VDD-Treiber: Nicht installiert (nur Mirror-Modus)");
@@ -669,16 +802,20 @@ void UpdateUiFromState() {
     if (!st.lastError.empty()) {
         statusLine += L"  |  " + st.lastError;
     }
-    SetDlgItemTextW(g_hwnd, IDC_STATUS_LABEL, statusLine.c_str());
+    s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_STATUS_LABEL, statusLine);
 
+    std::wstring btnLabel = L"Verbinden (Ctrl+Shift+K)";
     if (st.connected) {
-        SetDlgItemTextW(g_hwnd, IDC_BTN_CONNECT, L"Trennen (Ctrl+Shift+K)");
+        btnLabel = L"Trennen (Ctrl+Shift+K)";
     } else if (g_reconnectArmed) {
-        SetDlgItemTextW(g_hwnd, IDC_BTN_CONNECT, L"Wiederverbindung abbrechen (Ctrl+Shift+K)");
-    } else {
-        SetDlgItemTextW(g_hwnd, IDC_BTN_CONNECT, L"Verbinden (Ctrl+Shift+K)");
+        btnLabel = L"Wiederverbindung abbrechen (Ctrl+Shift+K)";
     }
-    InvalidateRect(GetDlgItem(g_hwnd, IDC_BTN_CONNECT), nullptr, FALSE);
+    const bool wantDanger = st.connected || g_reconnectArmed;
+    const bool btnTextChanged = s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_BTN_CONNECT, btnLabel);
+    if (btnTextChanged || wantDanger != g_lastBtnConnectDanger) {
+        g_lastBtnConnectDanger = wantDanger;
+        InvalidateRect(GetDlgItem(g_hwnd, IDC_BTN_CONNECT), nullptr, FALSE);
+    }
 
     std::wostringstream ss;
     if (st.streams.empty()) {
@@ -689,7 +826,8 @@ void UpdateUiFromState() {
         for (const auto& s : st.streams) {
             ss << L"Monitor " << (s.monitorIndex + 1) << L" [" << s.width << L"x" << s.height << L"]  "
                << s.codecName << L"  |  "
-               << std::fixed << std::setprecision(1) << s.fps << L"/" << s.targetFps << L" FPS  |  "
+               << std::fixed << std::setprecision(1) << s.fps << L"/" << s.targetFps
+               << (s.autoFps ? L" FPS (Auto)" : L" FPS") << L"  |  "
                << std::setprecision(1) << s.mbps << L" Mbit/s";
             if (s.autoBitrate && s.liveBitrateMbps > 0) {
                 ss << L" (Auto " << s.liveBitrateMbps << L" Mbit/s)";
@@ -710,12 +848,11 @@ void UpdateUiFromState() {
         }
         ss << L"\r\n";
     }
-    SetDlgItemTextW(g_hwnd, IDC_STATS_TEXT, ss.str().c_str());
+    s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_STATS_TEXT, ss.str());
 
-    BOOL fileReady = st.fileStats.active ? TRUE : FALSE;
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_SENDFILE), fileReady);
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_SENDFOLDER), fileReady);
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_CANCELFILE), st.fileStats.transferring ? TRUE : FALSE);
+    s2p::ui::EnableDlgItemIfChanged(g_hwnd, IDC_BTN_SENDFILE, st.fileStats.active);
+    s2p::ui::EnableDlgItemIfChanged(g_hwnd, IDC_BTN_SENDFOLDER, st.fileStats.active);
+    s2p::ui::EnableDlgItemIfChanged(g_hwnd, IDC_BTN_CANCELFILE, st.fileStats.transferring);
 
     int progVal = 0;
     if (st.fileStats.transferring) {
@@ -733,8 +870,8 @@ void UpdateUiFromState() {
     } else if (st.fileStats.batchCompleted) {
         progVal = 1000;
     }
-    SendDlgItemMessageW(g_hwnd, IDC_FILE_PROGRESS, PBM_SETPOS, progVal, 0);
-    SetDlgItemTextW(g_hwnd, IDC_FILE_STATUS, FormatFileProgressText(st.fileStats).c_str());
+    s2p::ui::SetProgressIfChanged(g_hwnd, IDC_FILE_PROGRESS, progVal);
+    s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_FILE_STATUS, FormatFileProgressText(st.fileStats));
 
     if (!st.fileStats.active) {
         g_lastNotifiedBatchId = 0;
@@ -851,11 +988,14 @@ void StartConnectAttempt(const std::wstring& targetIpW, bool manualAction) {
     ReadStreamSettingsFromUi(g_hwnd, cfg.codec, cfg.bitrateMbps, cfg.targetFps, codecIdx, brIdx, fpsIdx);
 
     SaveSetting(L"ModeIdx", static_cast<int>(modeIdx));
+    SaveSetting(L"StreamAdvanced", g_streamAdvanced ? 1 : 0);
     SaveSetting(L"CodecIdx", codecIdx);
-    SaveSetting(L"BitrateMbps", static_cast<int>(cfg.bitrateMbps));
-    SaveSetting(L"BitrateIdx", brIdx);
-    SaveSetting(L"FpsSetting", static_cast<int>(cfg.targetFps));
-    SaveSetting(L"FpsIdx", fpsIdx);
+    if (g_streamAdvanced) {
+        SaveSetting(L"BitrateMbps", static_cast<int>(cfg.bitrateMbps));
+        SaveSetting(L"BitrateIdx", brIdx);
+        SaveSetting(L"FpsSetting", static_cast<int>(cfg.targetFps));
+        SaveSetting(L"FpsIdx", fpsIdx);
+    }
 
     g_versionMismatchPrompted = false;
     EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_CONNECT), FALSE);
@@ -984,6 +1124,38 @@ void OnToggleConnect() {
     StartConnectAttempt(ipBuf, true);
 }
 
+void UpdateStreamSectionLayout(HWND hwnd, UINT dpi, bool updateFonts) {
+    auto mv = [&](int id, int x, int y, int w, int h, HFONT font = nullptr) {
+        HWND c = GetDlgItem(hwnd, id);
+        if (!c) return;
+        MoveWindow(c, DpiScale(x, dpi), DpiScale(y, dpi), DpiScale(w, dpi), DpiScale(h, dpi), TRUE);
+        if (updateFonts) {
+            SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : g_font), TRUE);
+        }
+    };
+
+    // Card 2: Display & Stream (compact h=88 in Auto mode; expanded h=124 in Erweitert mode)
+    mv(IDC_LBL_MODE,         30, 304, 124, 20, g_boldFont);
+    mv(IDC_MODE_COMBO,      160, 301, 350, 170);
+    mv(IDC_LBL_STREAM,       30, 342, 124, 20, g_boldFont);
+    mv(IDC_CODEC_COMBO,     160, 339, 170, 140);
+    mv(IDC_SW_STREAM_MODE,  338, 338, 172, 26, g_boldFont);
+
+    mv(IDC_LBL_ADV_BITRATE, 160, 379,  50, 20, g_boldFont);
+    mv(IDC_BITRATE_COMBO,   212, 376, 122, 260);
+    mv(IDC_LBL_ADV_FPS,     344, 379,  34, 20, g_boldFont);
+    mv(IDC_FPS_COMBO,       380, 376, 130, 160);
+
+    // Card 3: Live-Telemetrie shifts cleanly beneath Card 2 without overlap
+    if (g_streamAdvanced) {
+        mv(IDC_LBL_TELEMETRY, 30, 438, 480, 20, g_boldFont);
+        mv(IDC_STATS_TEXT,    28, 462, 484, 170, g_monoFont);
+    } else {
+        mv(IDC_LBL_TELEMETRY, 30, 402, 480, 20, g_boldFont);
+        mv(IDC_STATS_TEXT,    28, 426, 484, 206, g_monoFont);
+    }
+}
+
 void LayoutMainControls(HWND hwnd, UINT dpi) {
     g_currentDpi = dpi;
     if (g_font) DeleteObject(g_font);
@@ -1022,24 +1194,15 @@ void LayoutMainControls(HWND hwnd, UINT dpi) {
     mv(IDC_TAB_SETTINGS,    358, 136, 166, 32, g_boldFont);
 
     // Tab 0: Verbindung
-    // Card 1: Ziel-PC (16, 178, 508, 102)
+    // Card 1: Ziel-PC (16, 178, 508, 84)
     mv(IDC_LBL_PEERS,        30, 190, 124, 20, g_boldFont);
     mv(IDC_PEER_COMBO,      160, 188, 250, 200);
     mv(IDC_BTN_SCAN,        418, 187,  92, 26);
     mv(IDC_LBL_IP,           30, 228, 124, 20, g_boldFont);
     mv(IDC_IP_EDIT,         160, 225, 350, 24);
 
-    // Card 2: Display & Stream (16, 290, 508, 98)
-    mv(IDC_LBL_MODE,         30, 304, 124, 20, g_boldFont);
-    mv(IDC_MODE_COMBO,      160, 301, 350, 170);
-    mv(IDC_LBL_STREAM,       30, 342, 124, 20, g_boldFont);
-    mv(IDC_CODEC_COMBO,     160, 339, 152, 140);
-    mv(IDC_BITRATE_COMBO,   318, 339,  98, 260);
-    mv(IDC_FPS_COMBO,       422, 339,  88, 160);
-
-    // Card 3: Live-Telemetrie (16, 398, 508, 246)
-    mv(IDC_LBL_TELEMETRY,    30, 410, 480, 20, g_boldFont);
-    mv(IDC_STATS_TEXT,       28, 434, 484, 198, g_monoFont);
+    // Card 2 (Display & Stream) + Card 3 (Live-Telemetrie)
+    UpdateStreamSectionLayout(hwnd, dpi, true);
 
     // Tab 1: Dateitransfer
     // Drop Zone Card (16, 178, 508, 146)
@@ -1081,12 +1244,14 @@ void ApplySenderLanguage(HWND hwnd) {
     SetDlgItemTextW(hwnd, IDC_TAB_TRANSFER, Tr(L"Dateitransfer", L"File Transfer"));
     SetDlgItemTextW(hwnd, IDC_TAB_SETTINGS, Tr(L"Einstellungen", L"Settings"));
 
-    SetDlgItemTextW(hwnd, IDC_LBL_PEERS,     Tr(L"PC im LAN:", L"PC on LAN:"));
-    SetDlgItemTextW(hwnd, IDC_BTN_SCAN,      g_scanning ? Tr(L"Suche...", L"Scanning...") : Tr(L"Suchen", L"Scan"));
-    SetDlgItemTextW(hwnd, IDC_LBL_IP,        Tr(L"Ziel-IP (manuell):", L"Target IP (manual):"));
-    SetDlgItemTextW(hwnd, IDC_LBL_MODE,      Tr(L"Anzeigemodus:", L"Display Mode:"));
-    SetDlgItemTextW(hwnd, IDC_LBL_STREAM,    Tr(L"Stream (Live):", L"Stream (Live):"));
-    SetDlgItemTextW(hwnd, IDC_LBL_TELEMETRY, Tr(L"Live-Telemetrie & Protokoll", L"Live Telemetry & Log"));
+    SetDlgItemTextW(hwnd, IDC_LBL_PEERS,       Tr(L"PC im LAN:", L"PC on LAN:"));
+    SetDlgItemTextW(hwnd, IDC_BTN_SCAN,        g_scanning ? Tr(L"Suche...", L"Scanning...") : Tr(L"Suchen", L"Scan"));
+    SetDlgItemTextW(hwnd, IDC_LBL_IP,          Tr(L"Ziel-IP (manuell):", L"Target IP (manual):"));
+    SetDlgItemTextW(hwnd, IDC_LBL_MODE,        Tr(L"Anzeigemodus:", L"Display Mode:"));
+    SetDlgItemTextW(hwnd, IDC_LBL_STREAM,      Tr(L"Stream (Live):", L"Stream (Live):"));
+    SetDlgItemTextW(hwnd, IDC_LBL_ADV_BITRATE, Tr(L"Bitrate:", L"Bitrate:"));
+    SetDlgItemTextW(hwnd, IDC_LBL_ADV_FPS,     Tr(L"FPS:", L"FPS:"));
+    SetDlgItemTextW(hwnd, IDC_LBL_TELEMETRY,   Tr(L"Live-Telemetrie & Protokoll", L"Live Telemetry & Log"));
 
     SetDlgItemTextW(hwnd, IDC_DROP_TITLE,    Tr(L"Dateien oder Ordner hierher ziehen", L"Drop files or folders here"));
     SetDlgItemTextW(hwnd, IDC_DROP_SUB,      Tr(L"Werden in Downloads\\Screen2PC auf dem Ziel-PC gespeichert", L"Saved to Downloads\\Screen2PC on the target PC"));
@@ -1109,6 +1274,9 @@ void ApplySenderLanguage(HWND hwnd) {
     SetDlgItemTextW(hwnd, IDC_BTN_UPDATE,        DefaultUpdateButtonText().c_str());
 
     if (g_tooltip) {
+        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_SW_STREAM_MODE),
+            Tr(L"Auto: Maximale Schaerfe/Bitrate bei dynamischer Framerate (mind. 20 FPS). Erweitert: Bitrate und FPS manuell festlegen.",
+               L"Auto: Peak sharpness/bitrate with dynamic frame rate (>= 20 FPS floor). Advanced: Manually choose Bitrate and FPS."));
         s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_CHK_AUTOSTART),
             Tr(L"Startet Screen2PC Sender automatisch beim Anmelden minimiert im System-Tray (Aufgabenplanung mit Admin-Rechten, auch im Akkubetrieb).",
                L"Starts Screen2PC Sender automatically at logon minimized in the system tray (Task Scheduler with admin rights, even on battery)."));
@@ -1125,10 +1293,12 @@ void ApplySenderLanguage(HWND hwnd) {
             Tr(L"Erlaubt bereits gekoppelten PCs, eine Verbindung zum Laptop per Klick am PC anzufordern (UDP 48218).",
                L"Allows previously paired PCs to initiate a connection to this laptop directly from the PC (UDP 48218)."));
     }
-    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidateRect(GetDlgItem(hwnd, IDC_SW_STREAM_MODE), nullptr, FALSE);
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void CreateUiControls(HWND hwnd) {
+    EnsureTextPanelClassRegistered();
     const UINT dpi = GetWindowDpiSafe(hwnd);
     auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
         return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
@@ -1138,11 +1308,12 @@ void CreateUiControls(HWND hwnd) {
     };
 
     s2p::lang::SetLangMode(LoadSetting(L"LangMode", 0));
+    g_streamAdvanced = (LoadSetting(L"StreamAdvanced", 0) != 0);
 
-    // Hero
-    addCtrl(L"STATIC", L"Bereit zum Verbinden", SS_ENDELLIPSIS, IDC_HERO_TITLE);
-    addCtrl(L"STATIC", L"Bereit", SS_ENDELLIPSIS, IDC_STATUS_LABEL);
-    addCtrl(L"STATIC", L"", SS_ENDELLIPSIS, IDC_DRIVER_LABEL);
+    // Hero (double-buffered Screen2PCTextPanel prevents any flicker on live FPS/Mbps updates)
+    addCtrl(L"Screen2PCTextPanel", L"Bereit zum Verbinden", 0, IDC_HERO_TITLE);
+    addCtrl(L"Screen2PCTextPanel", L"Bereit", 0, IDC_STATUS_LABEL);
+    addCtrl(L"Screen2PCTextPanel", L"", 0, IDC_DRIVER_LABEL);
     addCtrl(L"BUTTON", L"Verbinden (Ctrl+Shift+K)", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_CONNECT);
 
     // Tabs
@@ -1175,6 +1346,9 @@ void CreateUiControls(HWND hwnd) {
     int savedCodec = std::clamp(LoadSetting(L"CodecIdx", 0), 0, 2);
     SendMessageW(codecCb, CB_SETCURSEL, savedCodec, 0);
 
+    addCtrl(L"BUTTON", L"Auto | Erweitert", BS_OWNERDRAW | WS_TABSTOP, IDC_SW_STREAM_MODE);
+    addCtrl(L"STATIC", L"Bitrate:", SS_CENTERIMAGE, IDC_LBL_ADV_BITRATE);
+
     HWND brCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_BITRATE_COMBO);
     for (uint32_t mbps : s2p::kBitratePresetsMbps) {
         std::wstring label = s2p::FormatBitrateLabel(mbps);
@@ -1185,6 +1359,7 @@ void CreateUiControls(HWND hwnd) {
         LoadSetting(L"BitrateIdx", -1));
     SendMessageW(brCb, CB_SETCURSEL, savedBr, 0);
 
+    addCtrl(L"STATIC", L"FPS:", SS_CENTERIMAGE, IDC_LBL_ADV_FPS);
     HWND fpsCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_FPS_COMBO);
     for (uint32_t f : s2p::kFpsPresets) {
         std::wstring label = s2p::FormatFpsLabel(f);
@@ -1197,7 +1372,7 @@ void CreateUiControls(HWND hwnd) {
     SendMessageW(fpsCb, CB_SETCURSEL, savedFpsIdx, 0);
 
     addCtrl(L"STATIC", L"Live-Telemetrie & Protokoll", SS_NOPREFIX, IDC_LBL_TELEMETRY);
-    addCtrl(L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, IDC_STATS_TEXT);
+    addCtrl(L"Screen2PCTextPanel", L"", 0, IDC_STATS_TEXT);
 
     // Tab 1: Dateitransfer
     addCtrl(L"STATIC", L"Dateien oder Ordner hierher ziehen", SS_CENTER, IDC_DROP_TITLE);
@@ -1208,38 +1383,38 @@ void CreateUiControls(HWND hwnd) {
     HWND prog = addCtrl(PROGRESS_CLASSW, L"", PBS_SMOOTH, IDC_FILE_PROGRESS);
     SendMessageW(prog, PBM_SETRANGE32, 0, 1000);
     addCtrl(L"BUTTON", L"Abbrechen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_CANCELFILE);
-    addCtrl(L"STATIC", L"Dateitransfer: Bereit", SS_ENDELLIPSIS, IDC_FILE_STATUS);
+    addCtrl(L"Screen2PCTextPanel", L"Dateitransfer: Bereit", 0, IDC_FILE_STATUS);
 
     // Tab 2: Einstellungen (Modern Toggle Switches)
-    HWND chkClip = addCtrl(L"BUTTON", L"Geteilte Zwischenablage (Text & Bilder)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_CLIPBOARD);
+    addCtrl(L"BUTTON", L"Geteilte Zwischenablage (Text & Bilder)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_CLIPBOARD);
     bool clipEnabled = LoadSetting(L"ClipboardSync", 1) != 0;
     SetToggleChecked(hwnd, IDC_CHK_CLIPBOARD, clipEnabled);
     if (g_engine) g_engine->SetClipboardEnabled(clipEnabled);
 
-    HWND chkKvm = addCtrl(L"BUTTON", L"KVM-Steuerung (Maus & Tastatur vom PC)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_KVM);
+    addCtrl(L"BUTTON", L"KVM-Steuerung (Maus & Tastatur vom PC)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_KVM);
     bool kvmEnabled = LoadSetting(L"KvmEnabled", 1) != 0;
     SetToggleChecked(hwnd, IDC_CHK_KVM, kvmEnabled);
     if (g_engine) g_engine->SetKvmEnabled(kvmEnabled);
 
-    HWND chkAuto = addCtrl(L"BUTTON", L"Mit Windows starten (System-Tray)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOSTART);
+    addCtrl(L"BUTTON", L"Mit Windows starten (System-Tray)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOSTART);
     SetToggleChecked(hwnd, IDC_CHK_AUTOSTART, s2p::IsAutostartEnabled(s2p::kAutostartSenderValueName));
 
-    HWND chkAutoConn = addCtrl(L"BUTTON", L"Beim Start automatisch verbinden", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOCONNECT);
+    addCtrl(L"BUTTON", L"Beim Start automatisch verbinden", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOCONNECT);
     SetToggleChecked(hwnd, IDC_CHK_AUTOCONNECT, LoadSetting(L"AutoConnect", 0) != 0);
 
-    HWND chkAutoReconn = addCtrl(L"BUTTON", L"Bei Abbruch automatisch wiederverbinden", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTORECONNECT);
+    addCtrl(L"BUTTON", L"Bei Abbruch automatisch wiederverbinden", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTORECONNECT);
     SetToggleChecked(hwnd, IDC_CHK_AUTORECONNECT, LoadSetting(L"AutoReconnect", 1) != 0);
 
-    HWND chkLid = addCtrl(L"BUTTON", L"Standby beim Zuklappen pausieren", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_LID_BYPASS);
+    addCtrl(L"BUTTON", L"Standby beim Zuklappen pausieren", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_LID_BYPASS);
     SetToggleChecked(hwnd, IDC_CHK_LID_BYPASS, LoadSetting(L"LidCloseBypass", 1) != 0);
 
-    HWND chkDim = addCtrl(L"BUTTON", L"Laptop-Bildschirm abdunkeln (ESC/Doppelklick)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_DIM_SURFACE);
+    addCtrl(L"BUTTON", L"Laptop-Bildschirm abdunkeln (ESC/Doppelklick)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_DIM_SURFACE);
     SetToggleChecked(hwnd, IDC_CHK_DIM_SURFACE, LoadSetting(L"DimSurfaceOnExternal", 0) != 0);
 
-    HWND chkUpd = addCtrl(L"BUTTON", L"Beim Start auf GitHub-Updates pruefen", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOUPDATE);
+    addCtrl(L"BUTTON", L"Beim Start auf GitHub-Updates pruefen", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOUPDATE);
     SetToggleChecked(hwnd, IDC_CHK_AUTOUPDATE, LoadSetting(L"AutoUpdateCheck", 1) != 0);
 
-    HWND chkRem = addCtrl(L"BUTTON", L"Verbindungen von vertrauten PCs erlauben", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_ALLOW_REMOTE);
+    addCtrl(L"BUTTON", L"Verbindungen von vertrauten PCs erlauben", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_ALLOW_REMOTE);
     bool allowRem = LoadSetting(L"AllowRemoteConnect", 1) != 0;
     SetToggleChecked(hwnd, IDC_CHK_ALLOW_REMOTE, allowRem);
     if (g_engine) g_engine->SetAllowRemoteConnect(allowRem);
@@ -1825,9 +2000,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_PAINT: {
         PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
+        HDC screenDc = BeginPaint(hwnd, &ps);
         RECT clientRc{};
         GetClientRect(hwnd, &clientRc);
+        const int cw = clientRc.right - clientRc.left;
+        const int ch = clientRc.bottom - clientRc.top;
+
+        HDC memDc = (screenDc && cw > 0 && ch > 0) ? CreateCompatibleDC(screenDc) : nullptr;
+        HBITMAP memBmp = memDc ? CreateCompatibleBitmap(screenDc, cw, ch) : nullptr;
+        HDC hdc = (memDc && memBmp) ? memDc : screenDc;
+        HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+
         if (g_theme.brushWindow) {
             FillRect(hdc, &clientRc, g_theme.brushWindow);
         }
@@ -1844,14 +2027,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         if (g_activeTab == 0) {
             s2p::ui::DrawCard(hdc, scRect(16, 178, 508, 84), g_theme, g_currentDpi);
-            s2p::ui::DrawCard(hdc, scRect(16, 290, 508, 92), g_theme, g_currentDpi);
-            s2p::ui::DrawCard(hdc, scRect(16, 398, 508, 246), g_theme, g_currentDpi);
+            if (g_streamAdvanced) {
+                s2p::ui::DrawCard(hdc, scRect(16, 290, 508, 124), g_theme, g_currentDpi);
+                s2p::ui::DrawCard(hdc, scRect(16, 426, 508, 218), g_theme, g_currentDpi);
+            } else {
+                s2p::ui::DrawCard(hdc, scRect(16, 290, 508, 88), g_theme, g_currentDpi);
+                s2p::ui::DrawCard(hdc, scRect(16, 390, 508, 254), g_theme, g_currentDpi);
+            }
         } else if (g_activeTab == 1) {
             s2p::ui::DrawCard(hdc, scRect(16, 178, 508, 146), g_theme, g_currentDpi, true);
             s2p::ui::DrawCard(hdc, scRect(16, 336, 508, 134), g_theme, g_currentDpi);
         } else if (g_activeTab == 2) {
             s2p::ui::DrawCard(hdc, scRect(16, 178, 508, 286), g_theme, g_currentDpi);
             s2p::ui::DrawCard(hdc, scRect(16, 476, 508, 148), g_theme, g_currentDpi);
+        }
+
+        if (memDc && memBmp) {
+            BitBlt(screenDc, 0, 0, cw, ch, memDc, 0, 0, SRCCOPY);
+            SelectObject(memDc, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDc);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -1893,6 +2088,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             s2p::ui::DrawModernButton(dis, g_theme,
                                       isConn ? s2p::ui::ButtonStyle::Danger : s2p::ui::ButtonStyle::Primary,
                                       g_currentDpi);
+            return TRUE;
+        }
+        if (id == IDC_SW_STREAM_MODE) {
+            s2p::ui::DrawSegmentedSwitch(dis, g_theme,
+                                         L"Auto",
+                                         s2p::lang::Tr(L"Erweitert", L"Advanced"),
+                                         g_streamAdvanced,
+                                         g_currentDpi);
             return TRUE;
         }
         if (id == IDC_CHK_CLIPBOARD || id == IDC_CHK_KVM || id == IDC_CHK_AUTOSTART ||
@@ -1943,6 +2146,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ApplySenderLanguage(hwnd);
             }
             return 0;
+        case IDC_SW_STREAM_MODE: {
+            HWND sw = GetDlgItem(hwnd, IDC_SW_STREAM_MODE);
+            bool nextAdv = !g_streamAdvanced;
+            if (sw) {
+                DWORD pos = GetMessagePos();
+                POINT pt{ static_cast<short>(LOWORD(pos)), static_cast<short>(HIWORD(pos)) };
+                ScreenToClient(sw, &pt);
+                RECT swRc{};
+                GetClientRect(sw, &swRc);
+                if (PtInRect(&swRc, pt)) {
+                    const int mid = (swRc.right - swRc.left) / 2;
+                    const bool clickedRight = (pt.x >= mid);
+                    if (clickedRight != g_streamAdvanced) {
+                        nextAdv = clickedRight;
+                    }
+                }
+            }
+            g_streamAdvanced = nextAdv;
+            UpdateStreamSectionLayout(hwnd, g_currentDpi, false);
+            ApplySenderTabVisibility(hwnd);
+            ApplyLiveStreamReconfigureIfConnected(hwnd);
+            return 0;
+        }
         case IDC_CODEC_COMBO:
         case IDC_BITRATE_COMBO:
         case IDC_FPS_COMBO:
@@ -2513,14 +2739,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     RegisterClassExW(&wc);
 
     std::wstring title = L"Screen2PC Sender v" + s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L" (Laptop)";
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
     UINT sysDpi = GetDpiForSystem();
     if (sysDpi < 72) sysDpi = 96;
     RECT wr{ 0, 0, DpiScale(kBaseClientW, sysDpi), DpiScale(kBaseClientH, sysDpi) };
     AdjustWindowRectExForDpi(&wr, style, FALSE, 0, sysDpi);
 
     g_hwnd = CreateWindowExW(
-        WS_EX_COMPOSITED, wc.lpszClassName, title.c_str(),
+        0, wc.lpszClassName, title.c_str(),
         style,
         CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);

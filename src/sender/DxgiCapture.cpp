@@ -64,6 +64,10 @@ void DxgiCapture::Shutdown() {
     m_height = 0;
     m_desktopRect = RECT{};
     m_initialized = false;
+    m_lastWin32Cursor = nullptr;
+    m_lastWin32CursorPt = POINT{ -99999, -99999 };
+    m_lastWin32Visible = false;
+    m_usedWin32ShapeOverride = false;
 }
 
 bool DxgiCapture::Init(uint32_t adapterIndex, uint32_t outputIndex) {
@@ -158,6 +162,180 @@ bool DxgiCapture::RecreateDuplication() {
     return true;
 }
 
+void DxgiCapture::PollWin32CursorFallback(CapturedCursor& outCursor) {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) {
+        return;
+    }
+
+    const bool insideOutput =
+        (ci.ptScreenPos.x >= m_desktopRect.left && ci.ptScreenPos.x < m_desktopRect.right &&
+         ci.ptScreenPos.y >= m_desktopRect.top  && ci.ptScreenPos.y < m_desktopRect.bottom);
+    const bool winVisible = ((ci.flags & CURSOR_SHOWING) != 0) && (ci.hCursor != nullptr) && insideOutput;
+
+    if (!winVisible) {
+        if (m_lastWin32Visible) {
+            m_lastWin32Visible = false;
+            m_lastWin32Cursor = nullptr;
+            outCursor.updated = true;
+            outCursor.visible = false;
+            outCursor.shapeChanged = false;
+        }
+        return;
+    }
+
+    const int32_t localX = ci.ptScreenPos.x - m_desktopRect.left;
+    const int32_t localY = ci.ptScreenPos.y - m_desktopRect.top;
+    const bool shapeNeedsExtract = (ci.hCursor != m_lastWin32Cursor) || !m_lastWin32Visible;
+    const bool posChanged = (localX != m_lastWin32CursorPt.x || localY != m_lastWin32CursorPt.y);
+
+    if (!shapeNeedsExtract && !posChanged) {
+        return;
+    }
+
+    outCursor.updated = true;
+    outCursor.visible = true;
+    outCursor.x = localX;
+    outCursor.y = localY;
+    m_lastWin32CursorPt = POINT{ localX, localY };
+    m_lastWin32Visible = true;
+
+    if (!shapeNeedsExtract) {
+        return;
+    }
+
+    ICONINFO ii{};
+    uint32_t hotX = 0, hotY = 0;
+    uint32_t curW = static_cast<uint32_t>(std::clamp(GetSystemMetrics(SM_CXCURSOR), 16, 128));
+    uint32_t curH = static_cast<uint32_t>(std::clamp(GetSystemMetrics(SM_CYCURSOR), 16, 128));
+    if (GetIconInfo(ci.hCursor, &ii)) {
+        hotX = ii.xHotspot;
+        hotY = ii.yHotspot;
+        BITMAP bm{};
+        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+            curW = static_cast<uint32_t>(std::clamp<LONG>(bm.bmWidth, 8, 256));
+            curH = static_cast<uint32_t>(std::clamp<LONG>(bm.bmHeight, 8, 256));
+        } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight >= 2) {
+            curW = static_cast<uint32_t>(std::clamp<LONG>(bm.bmWidth, 8, 256));
+            curH = static_cast<uint32_t>(std::clamp<LONG>(bm.bmHeight / 2, 8, 256));
+        }
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    }
+
+    // Dual-pass DrawIconEx on Black (0,0,0) and White (255,255,255) DIBs:
+    // extracts exact alpha AND converts XOR/inverted pixels (like Word/Editor I-Beam text cursors!)
+    // into crisp dark strokes with a subtle white halo so they stay visible on dark AND light backgrounds!
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(curW);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(curH); // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screenDc = GetDC(nullptr);
+    HDC dcB = CreateCompatibleDC(screenDc);
+    HDC dcW = CreateCompatibleDC(screenDc);
+    void* bitsB = nullptr;
+    void* bitsW = nullptr;
+    HBITMAP dibB = CreateDIBSection(dcB, &bmi, DIB_RGB_COLORS, &bitsB, nullptr, 0);
+    HBITMAP dibW = CreateDIBSection(dcW, &bmi, DIB_RGB_COLORS, &bitsW, nullptr, 0);
+
+    if (dibB && dibW && bitsB && bitsW) {
+        const size_t pxCount = static_cast<size_t>(curW) * curH;
+        std::memset(bitsB, 0x00, pxCount * 4);
+        std::memset(bitsW, 0xFF, pxCount * 4);
+
+        HGDIOBJ obB = SelectObject(dcB, dibB);
+        HGDIOBJ obW = SelectObject(dcW, dibW);
+        DrawIconEx(dcB, 0, 0, ci.hCursor, static_cast<int>(curW), static_cast<int>(curH), 0, nullptr, DI_NORMAL);
+        DrawIconEx(dcW, 0, 0, ci.hCursor, static_cast<int>(curW), static_cast<int>(curH), 0, nullptr, DI_NORMAL);
+        GdiFlush();
+
+        const auto* pB = static_cast<const uint8_t*>(bitsB);
+        const auto* pW = static_cast<const uint8_t*>(bitsW);
+        outCursor.shapeData.assign(pxCount * 4, 0);
+        std::vector<uint8_t> xorMask(pxCount, 0);
+
+        for (size_t i = 0; i < pxCount; ++i) {
+            const int bB = pB[i * 4 + 0], gB = pB[i * 4 + 1], rB = pB[i * 4 + 2];
+            const int bW = pW[i * 4 + 0], gW = pW[i * 4 + 1], rW = pW[i * 4 + 2];
+
+            // Transparent pixel: black stays black AND white stays white
+            if (rB == 0 && gB == 0 && bB == 0 && rW == 255 && gW == 255 && bW == 255) {
+                continue;
+            }
+            // XOR / screen-inverted pixel (e.g. I-Beam text cursor!): black became white AND white became black
+            if (rB >= 240 && gB >= 240 && bB >= 240 && rW <= 15 && gW <= 15 && bW <= 15) {
+                xorMask[i] = 1;
+                outCursor.shapeData[i * 4 + 0] = 20;
+                outCursor.shapeData[i * 4 + 1] = 20;
+                outCursor.shapeData[i * 4 + 2] = 20;
+                outCursor.shapeData[i * 4 + 3] = 255;
+                continue;
+            }
+            // Standard alpha-blended or opaque color pixel: alpha = 255 - (white - black)
+            int diff = std::max({ rW - rB, gW - gB, bW - bB });
+            int alpha = std::clamp(255 - diff, 1, 255);
+            int r = std::clamp((rB * 255) / alpha, 0, 255);
+            int g = std::clamp((gB * 255) / alpha, 0, 255);
+            int b = std::clamp((bB * 255) / alpha, 0, 255);
+            outCursor.shapeData[i * 4 + 0] = static_cast<uint8_t>(b);
+            outCursor.shapeData[i * 4 + 1] = static_cast<uint8_t>(g);
+            outCursor.shapeData[i * 4 + 2] = static_cast<uint8_t>(r);
+            outCursor.shapeData[i * 4 + 3] = static_cast<uint8_t>(alpha);
+        }
+
+        // Add 1px high-contrast white halo around pure XOR pixels so I-beam is readable on dark editors too!
+        for (uint32_t y = 0; y < curH; ++y) {
+            for (uint32_t x = 0; x < curW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * curW + x;
+                if (outCursor.shapeData[idx * 4 + 3] != 0) continue;
+                bool touchesXor = false;
+                for (int dy = -1; dy <= 1 && !touchesXor; ++dy) {
+                    int ny = static_cast<int>(y) + dy;
+                    if (ny < 0 || ny >= static_cast<int>(curH)) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int nx = static_cast<int>(x) + dx;
+                        if (nx >= 0 && nx < static_cast<int>(curW) &&
+                            xorMask[static_cast<size_t>(ny) * curW + nx]) {
+                            touchesXor = true;
+                            break;
+                        }
+                    }
+                }
+                if (touchesXor) {
+                    outCursor.shapeData[idx * 4 + 0] = 255;
+                    outCursor.shapeData[idx * 4 + 1] = 255;
+                    outCursor.shapeData[idx * 4 + 2] = 255;
+                    outCursor.shapeData[idx * 4 + 3] = 215;
+                }
+            }
+        }
+
+        outCursor.shapeChanged = true;
+        outCursor.shapeType = 2; // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR (straight BGRA32)
+        outCursor.width = curW;
+        outCursor.height = curH;
+        outCursor.pitch = curW * 4;
+        outCursor.hotX = std::min(hotX, curW - 1);
+        outCursor.hotY = std::min(hotY, curH - 1);
+        m_lastWin32Cursor = ci.hCursor;
+        m_usedWin32ShapeOverride = true;
+
+        SelectObject(dcB, obB);
+        SelectObject(dcW, obW);
+    }
+
+    if (dibB) DeleteObject(dibB);
+    if (dibW) DeleteObject(dibW);
+    DeleteDC(dcB);
+    DeleteDC(dcW);
+    ReleaseDC(nullptr, screenDc);
+}
+
 bool DxgiCapture::AcquireFrame(uint32_t timeoutMs,
                                bool& outHasNewImage,
                                std::vector<DeltaRect>& outDirtyRects,
@@ -186,6 +364,7 @@ bool DxgiCapture::AcquireFrame(uint32_t timeoutMs,
     ComPtr<IDXGIResource> res;
     HRESULT hr = m_dupl->AcquireNextFrame(timeoutMs, &fi, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        PollWin32CursorFallback(outCursor);
         return true;
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -207,11 +386,15 @@ bool DxgiCapture::AcquireFrame(uint32_t timeoutMs,
         return true;
     }
 
-    if (fi.LastMouseUpdateTime.QuadPart != 0) {
+    bool dxgiProvidedVisibleCursor = false;
+    if (fi.LastMouseUpdateTime.QuadPart != 0 && fi.PointerPosition.Visible != FALSE) {
+        dxgiProvidedVisibleCursor = true;
         outCursor.updated = true;
-        outCursor.visible = (fi.PointerPosition.Visible != FALSE);
+        outCursor.visible = true;
         outCursor.x = fi.PointerPosition.Position.x;
         outCursor.y = fi.PointerPosition.Position.y;
+        m_lastWin32Visible = true;
+        m_lastWin32CursorPt = POINT{ outCursor.x, outCursor.y };
         if (fi.PointerShapeBufferSize > 0 && fi.PointerShapeBufferSize <= 4 * 1024 * 1024) {
             outCursor.shapeData.resize(fi.PointerShapeBufferSize);
             UINT req = 0;
@@ -226,10 +409,25 @@ bool DxgiCapture::AcquireFrame(uint32_t timeoutMs,
                 outCursor.hotX = psi.HotSpot.x;
                 outCursor.hotY = psi.HotSpot.y;
                 outCursor.shapeData.resize(req);
+                m_usedWin32ShapeOverride = false;
+                // Sync Win32 cursor handle so fallback doesn't redundantly re-send an identical shape
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                if (GetCursorInfo(&ci)) m_lastWin32Cursor = ci.hCursor;
             } else {
                 outCursor.shapeData.clear();
             }
+        } else if (m_usedWin32ShapeOverride) {
+            // DXGI restored visibility without resending its cached arrow shape after a Win32 I-beam override:
+            // let PollWin32CursorFallback extract the restored cursor shape cleanly!
+            PollWin32CursorFallback(outCursor);
         }
+    }
+
+    if (!dxgiProvidedVisibleCursor) {
+        // When hovering text (Word / Browser I-beam) or on IddCx virtual displays, DXGI often reports
+        // PointerPosition.Visible = FALSE even though Win32 CURSOR_SHOWING is active — rescue via Win32!
+        PollWin32CursorFallback(outCursor);
     }
 
     if (fi.LastPresentTime.QuadPart != 0 && res) {

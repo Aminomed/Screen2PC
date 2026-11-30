@@ -20,13 +20,15 @@ inline constexpr int kDefaultBitratePresetIdx = 0; // Auto (Dynamic)
 inline constexpr uint32_t kDefaultBitrateMbps = kBitratePresetsMbps[kDefaultBitratePresetIdx];
 
 struct AutoBitratePlan {
-    uint32_t minMbps = 8;
-    uint32_t startMbps = 40;
-    uint32_t maxMbps = 80;
+    uint32_t minMbps = 24;
+    uint32_t startMbps = 65;
+    uint32_t maxMbps = 90;
 };
 
-// Computes initial and dynamic bitrate bounds (Mbit/s) for a single stream based on
-// resolution, target FPS, codec efficiency (HEVC vs H.264), and multi-monitor share.
+// Computes high-sharpness bitrate bounds (Mbit/s) for a single stream based on resolution,
+// target FPS, codec efficiency (HEVC vs H.264), and multi-monitor share.
+// Prioritizes crisp text & UI edges by starting at peak quality and enforcing a high floor
+// (never dropping down to 8 Mbit/s), while variable FPS absorbs heavy GPU/Wi-Fi load.
 inline AutoBitratePlan ComputeAutoBitratePlan(uint32_t width,
                                               uint32_t height,
                                               uint32_t fps,
@@ -35,31 +37,46 @@ inline AutoBitratePlan ComputeAutoBitratePlan(uint32_t width,
                                               uint32_t streamCount) {
     const uint32_t safeW = std::clamp<uint32_t>(width > 0 ? width : 1920u, 320u, 7680u);
     const uint32_t safeH = std::clamp<uint32_t>(height > 0 ? height : 1080u, 240u, 4320u);
-    const uint32_t safeFps = std::clamp<uint32_t>(fps > 0 ? fps : 60u, 30u, 120u);
+    const uint32_t safeFps = std::clamp<uint32_t>(fps > 0 ? fps : 60u, 20u, 120u);
 
     const double mpPerSec = (static_cast<double>(safeW) * static_cast<double>(safeH) *
                              static_cast<double>(safeFps)) / 1000000.0;
-    double startD = mpPerSec * 0.25 + 8.0;
-    double maxD   = mpPerSec * 0.45 + 12.0;
+    double maxD = mpPerSec * 0.42 + 22.0;
+    double minD = mpPerSec * 0.16 + 14.0;
 
     if (isHevc) {
-        startD *= 0.75;
-        maxD   *= 0.75;
+        maxD *= 0.85;
+        minD *= 0.85;
     }
 
     if (streamCount > 1) {
         const double share = (streamIdx == 0)
             ? 0.65
             : (0.45 / static_cast<double>(streamCount - 1u));
-        startD *= share;
-        maxD   *= share;
+        maxD *= share;
+        minD *= share;
     }
 
     AutoBitratePlan plan{};
-    plan.minMbps = 8;
-    plan.maxMbps = std::clamp<uint32_t>(static_cast<uint32_t>(maxD + 0.5), 15u, 200u);
-    plan.startMbps = std::clamp<uint32_t>(static_cast<uint32_t>(startD + 0.5), plan.minMbps, plan.maxMbps);
+    plan.maxMbps = std::clamp<uint32_t>(static_cast<uint32_t>(maxD + 0.5), 24u, 200u);
+    plan.minMbps = std::clamp<uint32_t>(static_cast<uint32_t>(minD + 0.5), 16u, plan.maxMbps);
+    plan.startMbps = plan.maxMbps; // Start at highest crispness; variable FPS absorbs load first
     return plan;
+}
+
+inline constexpr uint32_t kMinDynamicFps = 20;
+
+// Computes dynamic effective FPS (clamped >= 20 FPS .. maxFps) from smoothed GPU encode / Wi-Fi send ms
+// so bitrate stays high and text remains razor-sharp instead of turning blurry under load.
+inline uint32_t ResolveDynamicTargetFps(uint32_t maxFps, double smoothedEncMs, double smoothedSendMs) {
+    const uint32_t hi = std::max<uint32_t>(kMinDynamicFps, maxFps);
+    const double bottleneckMs = std::max(smoothedEncMs, smoothedSendMs);
+    if (bottleneckMs <= 1.0) {
+        return hi;
+    }
+    const double sustainable = 920.0 / bottleneckMs;
+    const uint32_t rawFps = static_cast<uint32_t>(sustainable + 0.5);
+    return std::clamp<uint32_t>(rawFps, kMinDynamicFps, hi);
 }
 
 inline uint32_t BitrateFromPresetIndex(int idx) {
@@ -148,7 +165,7 @@ inline uint32_t ResolveEffectiveFps(uint32_t fpsSetting, uint32_t monitorRefresh
         uint32_t hz = (monitorRefreshHz >= 30 && monitorRefreshHz <= 240) ? monitorRefreshHz : 60u;
         return std::clamp<uint32_t>(hz, 60u, 120u);
     }
-    return std::clamp<uint32_t>(fpsSetting, 30u, 120u);
+    return std::clamp<uint32_t>(fpsSetting, kMinDynamicFps, 120u);
 }
 
 inline std::wstring FormatFpsLabel(uint32_t fpsSetting) {

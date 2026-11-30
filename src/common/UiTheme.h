@@ -69,6 +69,12 @@ void DrawCard(HDC hdc, const RECT& rc, const ThemePalette& pal, UINT dpi, bool d
 void DrawStatusDot(HDC hdc, int cx, int cy, int radiusPx, COLORREF color, COLORREF bgFill);
 void DrawModernButton(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, ButtonStyle style, UINT dpi);
 void DrawToggleSwitch(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, bool checked, UINT dpi);
+void DrawSegmentedSwitch(const DRAWITEMSTRUCT* dis,
+                         const ThemePalette& pal,
+                         const wchar_t* leftLabel,
+                         const wchar_t* rightLabel,
+                         bool rightSelected,
+                         UINT dpi);
 
 HWND CreateTooltipWindow(HWND owner);
 void SetControlTooltip(HWND tooltipWnd, HWND owner, HWND ctrl, const wchar_t* text);
