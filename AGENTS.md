@@ -51,21 +51,21 @@ This file is the authoritative instruction & architecture reference for AI codin
 
 ### 3.3 Direct AMD AMF, H.264 & HEVC Hardware Pipeline
 - **Encoder (`src/common/AmfMinimal.h`, `AmfEncoder.*`, `CodecH264.*`, `SenderEngine.cpp`):**
-  - `AmfEncoder` dynamically loads `amfrt64.dll` via pure C-ABI (`pVtbl`), running `AMFVideoEncoderVCE_AVC` (`H.264 (AMF Direct)`) or `AMFVideoEncoderHW_HEVC` (`HEVC (AMF Direct)`) with `ULTRA_LOW_LATENCY`, `0` B-frames, 3-slot `AllocSurface` ring + internal BT.709 DX11 VideoProcessor, and falls back to MF HW/SW MFTs when `amfrt64.dll` is absent.
-  - MF MFT path configures Constrained Baseline (`H.264`) or `eAVEncH265VProfile_Main_420_8` (`HEVC`), `0` B-frames, `LowDelayVBR`, `CODECAPI_AVLowLatencyMode`, 1.5-frame tight VBV, and `EnsureLowLatencyH264Stream()` SPS patching (`H.264` only).
-  - Decoupled 1-slot Latest-Frame-Wins async sender thread in `SenderEngine::RunStreamWorker` (UDP+RS-FEC with TCP fallback).
+  - `AmfEncoder` dynamically loads `amfrt64.dll` via pure C-ABI (`pVtbl`), running `AMFVideoEncoderVCE_AVC` (`H.264 (AMF Direct)`) or `AMFVideoEncoderHW_HEVC` (`HEVC (AMF Direct)`) with `ULTRA_LOW_LATENCY`, `0` B-frames, `MaxQP <= 28..30`, 6-frame VBV, 3-slot `AllocSurface` ring + `ID3D11VideoContext1` exact `RGB_FULL_G22_NONE_P709` → `YCBCR_STUDIO_G22_LEFT_P709` BT.709 VideoProcessor, and falls back to MF HW/SW MFTs when `amfrt64.dll` is absent.
+  - MF MFT path configures Constrained Baseline (`H.264`) or `eAVEncH265VProfile_Main_420_8` (`HEVC`), `0` B-frames, `LowDelayVBR`, `CODECAPI_AVLowLatencyMode`, tight VBV, and `EnsureLowLatencyH264Stream()` SPS patching (`H.264` only).
+  - Decoupled 1-slot Latest-Frame-Wins async sender thread in `SenderEngine::RunStreamWorker` (UDP+RS-FEC with TCP fallback) + Win32 `PollWin32CursorFallback` (`GetCursorInfo` + dual-pass `DrawIconEx`) so XOR/I-Beam text cursors stay visible across all codecs.
 - **Decoder & Direct NVDEC / NV12 (`src/common/NvdecDecoder.*`, `CodecH264.cpp`, `D3D11Renderer.cpp`, `ReceiverEngine.cpp`):**
   - `H264Decoder` tries direct Nvidia **NVDEC (`NvdecDecoder`, dynamic `nvcuda.dll` + `nvcuvid.dll`, 0-frame display delay, no MS Store HEVC extension needed)** first on Nvidia GPUs, falling back seamlessly to zero-alloc Media Foundation DXVA (`CODECAPI_AVLowLatencyMode`, `CODECAPI_AVDecVideoFastDecodeMode = 32`, reusable `IMFSample`/`IMFMediaBuffer`).
-  - **Double-Buffered Direct NV12 Shader Path (`HasNv12Pipeline()`):** Decodes into `D3D11Renderer::BackNv12Texture()` **without holding `m_gpuMutex`** (`SwapNv12BuffersAndMarkUpdated()`), so `Present()` and `1000 Hz WM_INPUT` never stall on video decode; cached color constant buffers, conditional backbuffer clear, non-blocking UDP drain, and live-switchable **Smooth Mode (`SmoothVSync`, `Present(1, 0)` for VSync/G-Sync)**.
+  - **Double-Buffered Direct NV12 Shader Path (`HasNv12Pipeline()`):** Decodes into `D3D11Renderer::BackNv12Texture()` **without holding `m_gpuMutex`** (`SwapNv12BuffersAndMarkUpdated()`), with +0.25-texel chroma alignment & clamped CAS micro-contrast in `PSMainNv12`, cached color constant buffers, conditional backbuffer clear, non-blocking UDP drain, and live-switchable **Smooth Mode (`SmoothVSync`, `Present(1, 0)` for VSync/G-Sync)**.
 
-### 3.4 GPU Compute Delta, `DLT3` QOI Hybrid & Dynamic Auto Bitrate
+### 3.4 GPU Compute Delta, `DLT3` QOI Hybrid & Quality-First Auto Stream Mode
 - **`GpuDeltaAnalyzer` (`src/sender/GpuDeltaAnalyzer.*`):**
   - `cs_5_0` compute shader compares current vs previous BGRA texture in `64×64` tiles on the Radeon iGPU, reading back only ~3.6 KB tile flags (zero pixel readback when idle) and copying only the dirty bounding box via `CopySubresourceRegion`.
 - **`CodecDelta` (`src/common/CodecDelta.h/.cpp`):**
   - Supports `DLT1`, `DLT2` (XOR + fast LZ4 + `MoveRects`), and `DLT3` (hybrid pure-C++20 **QOI** lossless on keyframes & `>= 20%` dirty areas, XOR+LZ4 on small incremental UI diffs).
   - `SenderEngine` keeps `DeltaLossless` strictly 100% lossless (`allowFastMotion = false`) so text remains razor-sharp even while scrolling webpages; `D3D11Renderer::QueueCpuFrame` / `UploadCpuBgra` uploads only `LastBoundingRect()` via `D3D11_BOX`.
-- **Dynamic Auto Bitrate, Phase-Locked Pacing & FPS (`src/common/BitratePresets.h`, `SenderEngine.cpp`):**
-  - Supports `Auto (Dyn.)` (`kBitrateAutoMbps = 0`, `ComputeAutoBitratePlan` scaled by resolution, FPS, HEVC vs H.264, and multi-monitor share) with live bidirectional adaptation to send stalls, encoder load, and UDP packet-loss keyframe requests, `AdvancePhaseLockedPacingQpc` drift-free frame pacing, plus `Auto / 30 / 60 / 90 / 120 FPS` presets.
+- **Quality-First `Auto` ↔ `Erweitert` Mode, Dynamic FPS (`>= 20 FPS`) & Pacing (`src/common/BitratePresets.h`, `SenderEngine.cpp`, `sender/main.cpp`):**
+  - Sender UI features a 2-way `[ Auto | Erweitert ]` switch (`StreamAdvanced` in `sender.ini`): `Auto` hides Bitrate/FPS combos, selects peak crisp bitrate (`ComputeAutoBitratePlan`, `startMbps = maxMbps`, never slashed by iGPU encode time), and dynamically adapts target FPS (`ResolveDynamicTargetFps` with hard floor `kMinDynamicFps = 20`) + `AdvancePhaseLockedPacingQpc` drift-free frame pacing; `Erweitert` expands manual Bitrate & `Auto / 30 / 60 / 90 / 120 FPS` controls underneath.
 
 ---
 
