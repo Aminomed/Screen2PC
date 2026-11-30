@@ -261,6 +261,7 @@ bool IsReceiverCardControlId(int id) {
     case IDC_DROP_TITLE:
     case IDC_DROP_SUB:
     case IDC_FILE_STATUS:
+    case IDC_LBL_EDGE_KVM:
     case IDC_LBL_LANG:
         return true;
     default:

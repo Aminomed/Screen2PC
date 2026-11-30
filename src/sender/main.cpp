@@ -376,7 +376,10 @@ void ApplySenderTabVisibility(HWND hwnd) {
     auto vis = [&](int id, bool show) {
         HWND c = GetDlgItem(hwnd, id);
         if (!c) return;
-        const bool curVis = (IsWindowVisible(c) != FALSE);
+        // Must test the child's own WS_VISIBLE bit rather than IsWindowVisible(c),
+        // because IsWindowVisible returns FALSE for all children during WM_CREATE
+        // before the top-level window is shown, leaving inactive tabs unhidden!
+        const bool curVis = ((GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE) != 0);
         if (curVis != show) {
             ShowWindow(c, show ? SW_SHOW : SW_HIDE);
         }
