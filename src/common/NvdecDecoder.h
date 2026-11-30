@@ -8,6 +8,7 @@
 #include "Protocol.h"
 #include <windows.h>
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -73,6 +74,7 @@ private:
 
     // Per-Decode output targets (valid only during cuvidParseVideoData call)
     ID3D11Texture2D* m_curOutNv12Tex = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_stagingOutTex;
     std::vector<uint8_t>* m_curOutBgraCpu = nullptr;
     bool m_curProduced = false;
     bool m_curDecodedToNv12 = false;

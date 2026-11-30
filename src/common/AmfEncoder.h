@@ -59,6 +59,7 @@ private:
     bool ConvertBgraToYuvCompute(ID3D11Texture2D* bgraTex, size_t slot);
 
     bool m_initialized = false;
+    bool m_encoderInitialized = false;
     bool m_is10Bit = false;
     bool m_useCsColor = false;
     bool m_directCsWrite = false;

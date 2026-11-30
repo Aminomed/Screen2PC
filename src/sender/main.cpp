@@ -199,6 +199,7 @@ std::thread g_connectThread;
 std::thread g_updateThread;
 std::atomic<bool> g_closing{false};
 std::atomic<bool> g_connectBusy{false};
+std::atomic<bool> g_connectThreadRunning{false};
 std::atomic<bool> g_updateBusy{false};
 bool g_promptOpen = false;
 s2p::UpdateReleaseInfo g_pendingUpdate{};
@@ -956,9 +957,23 @@ std::vector<std::wstring> PickFoldersDialog(HWND owner) {
     return out;
 }
 
+bool PrepareConnectThreadNonBlocking() {
+    if (g_connectThreadRunning.load()) {
+        return false;
+    }
+    if (g_connectThread.joinable()) {
+        g_connectThread.join();
+    }
+    return true;
+}
+
 void StartConnectAttempt(const std::wstring& targetIpW, bool manualAction) {
-    if (!g_engine || !g_hwnd || g_closing.load()) return;
+    if (!g_engine || !g_hwnd || g_closing.load() || g_engine->IsDisconnecting()) return;
     if (g_connectBusy.exchange(true)) return;
+    if (!PrepareConnectThreadNonBlocking()) {
+        g_connectBusy = false;
+        return;
+    }
 
     std::wstring ipW = TrimWide(targetIpW);
     if (ipW.empty()) {
@@ -1004,10 +1019,11 @@ void StartConnectAttempt(const std::wstring& targetIpW, bool manualAction) {
     EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_CONNECT), FALSE);
     SetDlgItemTextW(g_hwnd, IDC_STATUS_LABEL, L"Status: Verbinde und richte Monitore ein...");
 
-    if (g_connectThread.joinable()) {
-        g_connectThread.join();
-    }
+    g_connectThreadRunning = true;
     g_connectThread = std::thread([cfg]() {
+        struct ExitGuard {
+            ~ExitGuard() { g_connectThreadRunning = false; }
+        } guard;
         if (g_engine && !g_closing.load()) {
             g_engine->Connect(cfg);
         }
@@ -1019,13 +1035,17 @@ void StartConnectAttempt(const std::wstring& targetIpW, bool manualAction) {
 }
 
 void SwitchDisplayModeWhileConnected(HWND hwnd) {
-    if (!g_engine || !g_engine->IsConnected() || g_closing.load()) return;
+    if (!g_engine || !g_engine->IsConnected() || g_engine->IsDisconnecting() || g_closing.load()) return;
     wchar_t ipBuf[128]{};
     GetDlgItemTextW(hwnd, IDC_IP_EDIT, ipBuf, _countof(ipBuf));
     std::wstring ipW = TrimWide(ipBuf);
     if (ipW.empty()) return;
 
     if (g_connectBusy.exchange(true)) return;
+    if (!PrepareConnectThreadNonBlocking()) {
+        g_connectBusy = false;
+        return;
+    }
 
     g_userManualDisconnect = false;
     g_reconnectArmed = false;
@@ -1046,10 +1066,11 @@ void SwitchDisplayModeWhileConnected(HWND hwnd) {
     EnableWindow(GetDlgItem(hwnd, IDC_BTN_CONNECT), FALSE);
     SetDlgItemTextW(hwnd, IDC_STATUS_LABEL, L"Wechsle Anzeigemodus...");
 
-    if (g_connectThread.joinable()) {
-        g_connectThread.join();
-    }
+    g_connectThreadRunning = true;
     g_connectThread = std::thread([cfg]() {
+        struct ExitGuard {
+            ~ExitGuard() { g_connectThreadRunning = false; }
+        } guard;
         if (g_engine && !g_closing.load()) {
             g_engine->SignalStop();
             g_engine->Disconnect();
@@ -1091,12 +1112,17 @@ void OnToggleConnect() {
         UpdateUiFromState();
         return;
     }
+    if (g_engine->IsDisconnecting()) return;
     if (g_connectBusy.exchange(true)) return;
     if (!IsWindowEnabled(GetDlgItem(g_hwnd, IDC_BTN_CONNECT))) {
         g_connectBusy = false;
         return;
     }
     if (g_engine->IsConnected()) {
+        if (!PrepareConnectThreadNonBlocking()) {
+            g_connectBusy = false;
+            return;
+        }
         g_userManualAction = true;
         g_userManualDisconnect = true;
         g_reconnectArmed = false;
@@ -1105,11 +1131,12 @@ void OnToggleConnect() {
 
         EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_CONNECT), FALSE);
         SetDlgItemTextW(g_hwnd, IDC_STATUS_LABEL, L"Status: Trenne Verbindung...");
-        if (g_connectThread.joinable()) {
-            g_connectThread.join();
-        }
         g_engine->SignalStop();
+        g_connectThreadRunning = true;
         g_connectThread = std::thread([]() {
+            struct ExitGuard {
+                ~ExitGuard() { g_connectThreadRunning = false; }
+            } guard;
             if (g_engine && !g_closing.load()) {
                 g_engine->Disconnect();
             }
@@ -2364,7 +2391,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_reconnectArmed &&
                 g_engine &&
                 !g_engine->IsConnected() &&
+                !g_engine->IsDisconnecting() &&
                 !g_connectBusy.load() &&
+                !g_connectThreadRunning.load() &&
                 !g_closing.load() &&
                 !g_userManualDisconnect &&
                 IsToggleChecked(hwnd, IDC_CHK_AUTORECONNECT) &&
@@ -2701,8 +2730,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
 
     s2p::Logger::Instance().Init(L"Screen2PC_Sender.log");
 
-    // Crash recovery: restore Windows lid-close sleep setting if an earlier session ended abruptly.
+    // Crash recovery: restore Windows lid-close sleep setting and remove any orphaned virtual monitors.
     s2p::LidCloseGuard::RecoverStaleStateOnStartup(GetIniPath());
+    if (s2p::VirtualDisplayCtl::IsDriverActive()) {
+        s2p::VirtualDisplayCtl::ClearMonitors();
+    } else {
+        s2p::VirtualDisplayCtl::DeleteConfigFile();
+    }
 
     s2p::WinsockGuard wsa;
     if (!wsa.Ok()) {

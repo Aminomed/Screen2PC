@@ -10,25 +10,45 @@
 namespace s2p {
 
 bool VirtualDisplayCtl::SendCommand(const vdd::VddCommand& cmd, vdd::VddReply& outReply) {
-    if (!WaitNamedPipeW(vdd::kPipeName, 500)) {
+    const bool isPing = (cmd.op == static_cast<uint32_t>(vdd::VddOp::Ping));
+    const DWORD waitPipeMs = isPing ? 150u : 600u;
+    const DWORD ioTimeoutMs = isPing ? 300u : 3000u;
+
+    if (!WaitNamedPipeW(vdd::kPipeName, waitPipeMs)) {
         return false;
     }
     HANDLE hPipe = CreateFileW(vdd::kPipeName, GENERIC_READ | GENERIC_WRITE, 0,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
+                               nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (hPipe == INVALID_HANDLE_VALUE) {
         return false;
     }
     DWORD mode = PIPE_READMODE_MESSAGE;
     SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
 
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
     DWORD readBytes = 0;
     BOOL ok = TransactNamedPipe(hPipe, const_cast<vdd::VddCommand*>(&cmd), sizeof(cmd),
-                                &outReply, sizeof(outReply), &readBytes, nullptr);
+                                &outReply, sizeof(outReply), &readBytes, &ov);
     if (!ok) {
-        DWORD written = 0;
-        ok = WriteFile(hPipe, &cmd, sizeof(cmd), &written, nullptr) &&
-             ReadFile(hPipe, &outReply, sizeof(outReply), &readBytes, nullptr);
+        const DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ov.hEvent, ioTimeoutMs) == WAIT_OBJECT_0) {
+                ok = GetOverlappedResult(hPipe, &ov, &readBytes, FALSE);
+            } else {
+                CancelIoEx(hPipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                ok = FALSE;
+            }
+        }
     }
+    CloseHandle(ov.hEvent);
     CloseHandle(hPipe);
     return ok && readBytes == sizeof(outReply) && outReply.magic == vdd::kVddMagic;
 }

@@ -207,21 +207,31 @@ void DxgiCapture::PollWin32CursorFallback(CapturedCursor& outCursor) {
 
     ICONINFO ii{};
     uint32_t hotX = 0, hotY = 0;
-    uint32_t curW = static_cast<uint32_t>(std::clamp(GetSystemMetrics(SM_CXCURSOR), 16, 128));
-    uint32_t curH = static_cast<uint32_t>(std::clamp(GetSystemMetrics(SM_CYCURSOR), 16, 128));
+    const uint32_t targetW = std::clamp<uint32_t>(m_lastDxgiCursorW, 16u, 64u);
+    const uint32_t targetH = std::clamp<uint32_t>(m_lastDxgiCursorH, 16u, 64u);
+    uint32_t rawW = targetW;
+    uint32_t rawH = targetH;
     if (GetIconInfo(ci.hCursor, &ii)) {
         hotX = ii.xHotspot;
         hotY = ii.yHotspot;
         BITMAP bm{};
         if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
-            curW = static_cast<uint32_t>(std::clamp<LONG>(bm.bmWidth, 8, 256));
-            curH = static_cast<uint32_t>(std::clamp<LONG>(bm.bmHeight, 8, 256));
+            rawW = static_cast<uint32_t>(std::clamp<LONG>(bm.bmWidth, 8, 256));
+            rawH = static_cast<uint32_t>(std::clamp<LONG>(bm.bmHeight, 8, 256));
         } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight >= 2) {
-            curW = static_cast<uint32_t>(std::clamp<LONG>(bm.bmWidth, 8, 256));
-            curH = static_cast<uint32_t>(std::clamp<LONG>(bm.bmHeight / 2, 8, 256));
+            rawW = static_cast<uint32_t>(std::clamp<LONG>(bm.bmWidth, 8, 256));
+            rawH = static_cast<uint32_t>(std::clamp<LONG>(bm.bmHeight / 2, 8, 256));
         }
         if (ii.hbmColor) DeleteObject(ii.hbmColor);
         if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    }
+    uint32_t curW = rawW;
+    uint32_t curH = rawH;
+    if (rawW > targetW && rawH > targetH) {
+        hotX = (hotX * targetW) / rawW;
+        hotY = (hotY * targetH) / rawH;
+        curW = targetW;
+        curH = targetH;
     }
 
     // Dual-pass DrawIconEx on Black (0,0,0) and White (255,255,255) DIBs:
@@ -364,7 +374,9 @@ bool DxgiCapture::AcquireFrame(uint32_t timeoutMs,
     ComPtr<IDXGIResource> res;
     HRESULT hr = m_dupl->AcquireNextFrame(timeoutMs, &fi, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        PollWin32CursorFallback(outCursor);
+        if (!m_dxgiCursorVisible) {
+            PollWin32CursorFallback(outCursor);
+        }
         return true;
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -386,47 +398,55 @@ bool DxgiCapture::AcquireFrame(uint32_t timeoutMs,
         return true;
     }
 
-    bool dxgiProvidedVisibleCursor = false;
-    if (fi.LastMouseUpdateTime.QuadPart != 0 && fi.PointerPosition.Visible != FALSE) {
-        dxgiProvidedVisibleCursor = true;
-        outCursor.updated = true;
-        outCursor.visible = true;
-        outCursor.x = fi.PointerPosition.Position.x;
-        outCursor.y = fi.PointerPosition.Position.y;
-        m_lastWin32Visible = true;
-        m_lastWin32CursorPt = POINT{ outCursor.x, outCursor.y };
-        if (fi.PointerShapeBufferSize > 0 && fi.PointerShapeBufferSize <= 4 * 1024 * 1024) {
-            outCursor.shapeData.resize(fi.PointerShapeBufferSize);
-            UINT req = 0;
-            DXGI_OUTDUPL_POINTER_SHAPE_INFO psi{};
-            if (SUCCEEDED(m_dupl->GetFramePointerShape(fi.PointerShapeBufferSize, outCursor.shapeData.data(), &req, &psi)) &&
-                req <= outCursor.shapeData.size()) {
-                outCursor.shapeChanged = true;
-                outCursor.shapeType = psi.Type;
-                outCursor.width = psi.Width;
-                outCursor.height = psi.Height;
-                outCursor.pitch = psi.Pitch;
-                outCursor.hotX = psi.HotSpot.x;
-                outCursor.hotY = psi.HotSpot.y;
-                outCursor.shapeData.resize(req);
+    if (fi.LastMouseUpdateTime.QuadPart != 0) {
+        if (fi.PointerPosition.Visible != FALSE) {
+            m_dxgiCursorVisible = true;
+            outCursor.updated = true;
+            outCursor.visible = true;
+            outCursor.x = fi.PointerPosition.Position.x;
+            outCursor.y = fi.PointerPosition.Position.y;
+            m_lastWin32Visible = true;
+            m_lastWin32CursorPt = POINT{ outCursor.x, outCursor.y };
+            if (fi.PointerShapeBufferSize > 0 && fi.PointerShapeBufferSize <= 4 * 1024 * 1024) {
+                outCursor.shapeData.resize(fi.PointerShapeBufferSize);
+                UINT req = 0;
+                DXGI_OUTDUPL_POINTER_SHAPE_INFO psi{};
+                if (SUCCEEDED(m_dupl->GetFramePointerShape(fi.PointerShapeBufferSize, outCursor.shapeData.data(), &req, &psi)) &&
+                    req <= outCursor.shapeData.size()) {
+                    outCursor.shapeChanged = true;
+                    outCursor.shapeType = psi.Type;
+                    outCursor.width = psi.Width;
+                    outCursor.height = psi.Height;
+                    outCursor.pitch = psi.Pitch;
+                    outCursor.hotX = psi.HotSpot.x;
+                    outCursor.hotY = psi.HotSpot.y;
+                    outCursor.shapeData.resize(req);
+                    m_lastDxgiCursorW = std::clamp<uint32_t>(psi.Width, 16u, 128u);
+                    const uint32_t visH = (psi.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) ? (psi.Height / 2u) : psi.Height;
+                    m_lastDxgiCursorH = std::clamp<uint32_t>(visH, 16u, 128u);
+                    m_usedWin32ShapeOverride = false;
+                    // Sync Win32 cursor handle so fallback doesn't redundantly re-send an identical shape
+                    CURSORINFO ci{};
+                    ci.cbSize = sizeof(ci);
+                    if (GetCursorInfo(&ci)) m_lastWin32Cursor = ci.hCursor;
+                } else {
+                    outCursor.shapeData.clear();
+                }
+            } else if (m_usedWin32ShapeOverride) {
+                // DXGI restored visibility without resending its cached arrow shape after a Win32 I-beam override:
+                // extract the restored cursor shape once, then clear override and keep DXGI position authoritative.
+                PollWin32CursorFallback(outCursor);
+                outCursor.x = fi.PointerPosition.Position.x;
+                outCursor.y = fi.PointerPosition.Position.y;
                 m_usedWin32ShapeOverride = false;
-                // Sync Win32 cursor handle so fallback doesn't redundantly re-send an identical shape
-                CURSORINFO ci{};
-                ci.cbSize = sizeof(ci);
-                if (GetCursorInfo(&ci)) m_lastWin32Cursor = ci.hCursor;
-            } else {
-                outCursor.shapeData.clear();
             }
-        } else if (m_usedWin32ShapeOverride) {
-            // DXGI restored visibility without resending its cached arrow shape after a Win32 I-beam override:
-            // let PollWin32CursorFallback extract the restored cursor shape cleanly!
+        } else {
+            // DXGI explicitly says cursor is hidden (e.g. XOR I-beam on virtual display, or moved off monitor).
+            m_dxgiCursorVisible = false;
             PollWin32CursorFallback(outCursor);
         }
-    }
-
-    if (!dxgiProvidedVisibleCursor) {
-        // When hovering text (Word / Browser I-beam) or on IddCx virtual displays, DXGI often reports
-        // PointerPosition.Visible = FALSE even though Win32 CURSOR_SHOWING is active — rescue via Win32!
+    } else if (!m_dxgiCursorVisible) {
+        // Only poll Win32 fallback on non-mouse frames when DXGI already had cursor hidden!
         PollWin32CursorFallback(outCursor);
     }
 

@@ -242,34 +242,10 @@ IndirectMonitorContext::~IndirectMonitorContext() {
 }
 
 void IndirectMonitorContext::SetupHardwareCursor() {
-    if (!m_monitor || m_hCursorThread) return;
-
-    m_hCursorEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    m_hCursorStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!m_hCursorEvent || !m_hCursorStopEvent) {
-        StopHardwareCursor();
-        return;
-    }
-
-    IDARG_IN_SETUP_HWCURSOR hwCursor{};
-    hwCursor.CursorInfo.Size = sizeof(IDDCX_CURSOR_CAPS);
-    hwCursor.CursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
-    hwCursor.CursorInfo.AlphaCursorSupport = TRUE;
-    hwCursor.CursorInfo.MaxX = 128;
-    hwCursor.CursorInfo.MaxY = 128;
-    hwCursor.hNewCursorDataAvailable = m_hCursorEvent;
-
-    NTSTATUS st = IddCxMonitorSetupHardwareCursor(m_monitor, &hwCursor);
-    if (!NT_SUCCESS(st)) {
-        OutputDebugStringW(L"Screen2PCDriver: IddCxMonitorSetupHardwareCursor failed\n");
-        StopHardwareCursor();
-        return;
-    }
-
-    m_hCursorThread = CreateThread(nullptr, 0, CursorThreadProc, this, 0, nullptr);
-    if (!m_hCursorThread) {
-        StopHardwareCursor();
-    }
+    // Hardware cursor reporting without a physical scanout overlay causes DWM on virtual
+    // monitors to desync cursor planes (leaving phantom/oversized or flickering cursors).
+    // Leave standard pointer path enabled so DXGI Desktop Duplication captures cursors cleanly.
+    (void)m_monitor;
 }
 
 void IndirectMonitorContext::StopHardwareCursor() {

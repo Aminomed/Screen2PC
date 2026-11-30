@@ -120,6 +120,7 @@ public:
 
     SenderStatus GetStatus() const;
     bool IsConnected() const { return m_connected.load(); }
+    bool IsDisconnecting() const { return m_disconnecting.load(); }
     bool IsUsingExternalDisplays() const { return m_usingExternalDisplays.load(); }
     std::vector<RECT> GetActiveVirtualOutputRects() const;
 

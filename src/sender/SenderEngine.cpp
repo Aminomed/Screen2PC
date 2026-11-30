@@ -1347,9 +1347,11 @@ void SenderEngine::ControlLoop() {
         }
     }
 
+    m_disconnecting = true;
     m_stop = true;
     m_connected = false;
     CleanupSessionResources();
+    m_disconnecting = false;
 
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_status.usingExternalDisplays = false;
@@ -1520,8 +1522,25 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         return c == CodecType::H264 || c == CodecType::HEVC || c == CodecType::HEVC10;
     };
 
+    auto notifyCodecFallback = [&](CodecType resolvedCodec, uint32_t outBitrateMbps, uint32_t outEffFps) {
+        w->desiredCodec.store(static_cast<uint8_t>(resolvedCodec));
+        if (w->streamIndex == 0 && m_hudControlCb) {
+            m_hudControlCb(resolvedCodec, w->desiredTargetFps.load());
+        }
+        ReconfigureStreamPayload req{};
+        req.streamIndex = w->streamIndex;
+        req.codec = static_cast<uint8_t>(resolvedCodec);
+        req.bitrateMbps = outBitrateMbps;
+        req.targetFps = outEffFps;
+        std::lock_guard<std::mutex> lock(m_controlSendMutex);
+        if (m_controlSock.IsValid()) {
+            m_controlSock.SendPacket(MsgType::ReconfigureStream, &req, sizeof(req));
+        }
+    };
+
     H264Encoder h264;
     if (isVideoCodec(activeCodec)) {
+        const CodecType requestedCodec = activeCodec;
         if (!h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, activeCodec)) {
             if (activeCodec == CodecType::HEVC10 &&
                 h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
@@ -1534,6 +1553,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             } else {
                 Logger::Instance().Warn("SND-WRK", L"Video encoder init failed; falling back to DeltaLossless.");
                 activeCodec = CodecType::DeltaLossless;
+            }
+            if (activeCodec != requestedCodec) {
+                notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
             }
         }
     }
@@ -1954,6 +1976,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                     Logger::Instance().Warn("SND-WRK", L"Live switch to video codec failed; keeping Delta Lossless.");
                     activeCodec = CodecType::DeltaLossless;
                 }
+                if (activeCodec != newCodec) {
+                    notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
+                }
                 sentInitialFrame = false;
             }
         } else if (isVideoCodec(activeCodec)) {
@@ -2250,22 +2275,28 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                     if (needKey) h264.RequestKeyframe();
                     encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
                     if (!encodeOk && !sentInitialFrame && !h264.WasLastCallWarmup()) {
-                        if (++consecutiveH264Fails >= 4) {
+                        const uint32_t failThreshold = (activeCodec == CodecType::HEVC10) ? 1u : 4u;
+                        if (++consecutiveH264Fails >= failThreshold) {
+                            const CodecType prevCodec = activeCodec;
                             if (h264.IsHardware()) {
                                 Logger::Instance().Warn("SND-WRK", L"GPU video encode failed at runtime; trying fallback encoder.");
                                 if (activeCodec == CodecType::HEVC10 &&
                                     h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
                                     activeCodec = CodecType::HEVC;
-                                    std::lock_guard<std::mutex> sl(w->statsMutex);
-                                    w->stats.codecName = h264Label();
-                                    w->stats.hardwareAccelerated = h264.IsHardware();
+                                    {
+                                        std::lock_guard<std::mutex> sl(w->statsMutex);
+                                        w->stats.codecName = h264Label();
+                                        w->stats.hardwareAccelerated = h264.IsHardware();
+                                    }
                                     consecutiveH264Fails = 0;
                                 } else if ((activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10) &&
                                            h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
                                     activeCodec = CodecType::H264;
-                                    std::lock_guard<std::mutex> sl(w->statsMutex);
-                                    w->stats.codecName = h264Label();
-                                    w->stats.hardwareAccelerated = h264.IsHardware();
+                                    {
+                                        std::lock_guard<std::mutex> sl(w->statsMutex);
+                                        w->stats.codecName = h264Label();
+                                        w->stats.hardwareAccelerated = h264.IsHardware();
+                                    }
                                     consecutiveH264Fails = 0;
                                 } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, false, activeCodec)) {
                                     std::lock_guard<std::mutex> sl(w->statsMutex);
@@ -2284,6 +2315,13 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                                 std::lock_guard<std::mutex> sl(w->statsMutex);
                                 w->stats.codecName = L"Delta Lossless";
                                 w->stats.hardwareAccelerated = false;
+                            }
+                            if (activeCodec != prevCodec) {
+                                notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
+                                if (activeCodec != CodecType::DeltaLossless) {
+                                    h264.RequestKeyframe();
+                                    encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
+                                }
                             }
                         }
                     } else if (encodeOk) {
@@ -2565,15 +2603,25 @@ SenderStatus SenderEngine::GetStatus() const {
         s = m_status;
     }
 
-    // Avoid synchronous named pipe probing during active connect, stream, or teardown;
-    // cache result and refresh every ~2.5s only when idle.
+    // Avoid synchronous named pipe probing on the UI/caller thread;
+    // cache result and refresh every ~2.5s on a background worker only when idle.
+    static std::atomic<bool> s_asyncDriverActive{ false };
+    static std::atomic<bool> s_asyncDriverProbeBusy{ false };
     ULONGLONG nowMs = GetTickCount64();
     ULONGLONG lastMs = m_lastDriverCheckMs.load();
     if (!m_connecting.load() && !m_connected.load() && !m_disconnecting.load() &&
         (lastMs == 0 || (nowMs - lastMs) >= 2500)) {
-        bool active = VirtualDisplayCtl::IsDriverActive();
-        m_cachedDriverActive.store(active);
-        m_lastDriverCheckMs.store(nowMs);
+        if (!s_asyncDriverProbeBusy.exchange(true)) {
+            m_lastDriverCheckMs.store(nowMs);
+            std::thread([]() {
+                const bool active = VirtualDisplayCtl::IsDriverActive();
+                s_asyncDriverActive.store(active);
+                s_asyncDriverProbeBusy.store(false);
+            }).detach();
+        }
+    }
+    if (m_lastDriverCheckMs.load() != 0) {
+        m_cachedDriverActive.store(s_asyncDriverActive.load());
     }
     s.driverActive = m_cachedDriverActive.load();
     s.fileStats = m_fileTransfer.GetStats();

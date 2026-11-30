@@ -2078,10 +2078,20 @@ void TestPhase4AudioHudHevc10AndEdgeKvm() {
           static_cast<uint8_t>(s2p::EdgeKvmMode::Bottom) == 4,
           "EdgeKvmMode enum values mismatch");
 
-    // 4. H264Encoder gracefully fails HEVC10 without D3D11/AMF so SenderEngine falls back to 8-bit HEVC
+    // 4. H264Encoder, AmfEncoder, and NvdecDecoder gracefully fail/shutdown without D3D11/AMF/NVDEC hardware
     s2p::H264Encoder enc10;
     CHECK(!enc10.Init(nullptr, nullptr, 320, 180, 60, 20, false, s2p::CodecType::HEVC10),
           "HEVC10 must return false without AMF hardware so fallback to 8-bit HEVC triggers cleanly");
+
+    s2p::AmfEncoder amf10;
+    CHECK(!amf10.Initialize(nullptr, nullptr, 320, 180, 60, 20000000, s2p::CodecType::HEVC10),
+          "AmfEncoder::Initialize(HEVC10) with null D3D11 device must fail cleanly");
+    amf10.Shutdown();
+
+    s2p::NvdecDecoder nvdec10;
+    CHECK(!nvdec10.Initialize(nullptr, nullptr, 320, 180, s2p::CodecType::HEVC10),
+          "NvdecDecoder::Initialize(HEVC10) with null D3D11 device must fail cleanly");
+    nvdec10.Shutdown();
 
     std::cout << "[PASS] TestPhase4AudioHudHevc10AndEdgeKvm\n";
 }

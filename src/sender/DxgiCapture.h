@@ -90,6 +90,9 @@ private:
     POINT m_lastWin32CursorPt{ -99999, -99999 };
     bool m_lastWin32Visible = false;
     bool m_usedWin32ShapeOverride = false;
+    bool m_dxgiCursorVisible = false;
+    uint32_t m_lastDxgiCursorW = 32;
+    uint32_t m_lastDxgiCursorH = 32;
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;

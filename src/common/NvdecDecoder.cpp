@@ -563,7 +563,52 @@ int NvdecDecoder::HandlePictureDisplay(void* dispInfoPtr) {
                 m_curOutNv12Tex->GetDesc(&td);
                 const bool fmtOk = is10Bit ? (td.Format == DXGI_FORMAT_P010) : (td.Format == DXGI_FORMAT_NV12);
                 if (fmtOk && td.Width == w && td.Height == h) {
-                    m_context->UpdateSubresource(m_curOutNv12Tex, 0, nullptr, dstBase, rowBytes, 0);
+                    if (is10Bit && m_device) {
+                        bool staged = false;
+                        bool needStg = !m_stagingOutTex;
+                        if (!needStg) {
+                            D3D11_TEXTURE2D_DESC sd{};
+                            m_stagingOutTex->GetDesc(&sd);
+                            if (sd.Width != w || sd.Height != h || sd.Format != td.Format) {
+                                m_stagingOutTex.Reset();
+                                needStg = true;
+                            }
+                        }
+                        if (needStg) {
+                            D3D11_TEXTURE2D_DESC stDesc{};
+                            stDesc.Width = w;
+                            stDesc.Height = h;
+                            stDesc.MipLevels = 1;
+                            stDesc.ArraySize = 1;
+                            stDesc.Format = td.Format;
+                            stDesc.SampleDesc.Count = 1;
+                            stDesc.Usage = D3D11_USAGE_STAGING;
+                            stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                            m_device->CreateTexture2D(&stDesc, nullptr, &m_stagingOutTex);
+                        }
+                        if (m_stagingOutTex) {
+                            D3D11_MAPPED_SUBRESOURCE mapped{};
+                            if (SUCCEEDED(m_context->Map(m_stagingOutTex.Get(), 0, D3D11_MAP_WRITE, 0, &mapped)) && mapped.pData) {
+                                const uint32_t totalRows = h + (h / 2u);
+                                const uint32_t copyBytes = (rowBytes < mapped.RowPitch) ? rowBytes : mapped.RowPitch;
+                                const auto* srcRows = static_cast<const uint8_t*>(dstBase);
+                                auto* dstRows = static_cast<uint8_t*>(mapped.pData);
+                                for (uint32_t row = 0; row < totalRows; ++row) {
+                                    std::memcpy(dstRows + static_cast<size_t>(row) * mapped.RowPitch,
+                                                srcRows + static_cast<size_t>(row) * rowBytes,
+                                                copyBytes);
+                                }
+                                m_context->Unmap(m_stagingOutTex.Get(), 0);
+                                m_context->CopyResource(m_curOutNv12Tex, m_stagingOutTex.Get());
+                                staged = true;
+                            }
+                        }
+                        if (!staged) {
+                            m_context->UpdateSubresource(m_curOutNv12Tex, 0, nullptr, dstBase, rowBytes, 0);
+                        }
+                    } else {
+                        m_context->UpdateSubresource(m_curOutNv12Tex, 0, nullptr, dstBase, rowBytes, 0);
+                    }
                     m_curDecodedToNv12 = true;
                     ok = true;
                 }

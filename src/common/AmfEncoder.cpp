@@ -271,9 +271,11 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         // Embed BT.709 Studio colorimetry in HEVC VUI
         setProp(L"HevcInColorProfile", MakeInt64(1));  // AMF_VIDEO_CONVERTER_COLOR_PROFILE_709
         setProp(L"HevcOutColorProfile", MakeInt64(1)); // BT.709
-        setProp(L"HevcNominalRange", MakeBool(false)); // Studio 16..235 (matches PSMainNv12)
-        setProp(L"HevcColorPrimaries", MakeInt64(1));  // BT.709
-        setProp(L"HevcTransferCharacteristic", MakeInt64(1)); // BT.709
+        setProp(L"HevcNominalRange", MakeInt64(0));    // Studio 16..235 (matches PSMainNv12)
+        setProp(L"HevcInputColorPrimaries", MakeInt64(1));  // BT.709
+        setProp(L"HevcOutputColorPrimaries", MakeInt64(1)); // BT.709
+        setProp(L"HevcInputTransferCharacteristic", MakeInt64(1));  // BT.709
+        setProp(L"HevcOutputTransferCharacteristic", MakeInt64(1)); // BT.709
         setProp(L"HevcQueryTimeout", MakeInt64(8));
     } else {
         setProp(L"Usage", MakeInt64(kAvcUsageUltraLowLatency));
@@ -306,6 +308,15 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"QueryTimeout", MakeInt64(8));
     }
 
+    if (m_is10Bit && m_device) {
+        UINT fmtSupport = 0;
+        if (FAILED(m_device->CheckFormatSupport(DXGI_FORMAT_P010, &fmtSupport)) ||
+            (fmtSupport & D3D11_FORMAT_SUPPORT_TEXTURE2D) == 0) {
+            Logger::Instance().Warn("AMF-INIT", L"GPU/D3D11 does not support DXGI_FORMAT_P010 — HEVC 10-Bit unavailable");
+            Shutdown();
+            return false;
+        }
+    }
     res = enc->pVtbl->Init(enc, amfSurfFmt, w, h);
     if (res != AMF_OK && codec == CodecType::H264) {
         // Fallback to Baseline profile if ConstrainedBaseline was rejected by older VCE
@@ -319,6 +330,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         Shutdown();
         return false;
     }
+    m_encoderInitialized = true;
 
     // Grab ExtraData (SPS/PPS[/VPS]) if exposed
     AMFVariantStruct extraVar{};
@@ -766,7 +778,10 @@ void AmfEncoder::Shutdown() {
     m_device.Reset();
 
     if (m_encoder) {
-        m_encoder->pVtbl->Terminate(m_encoder);
+        if (m_encoderInitialized) {
+            m_encoder->pVtbl->Terminate(m_encoder);
+            m_encoderInitialized = false;
+        }
         m_encoder->pVtbl->Release(m_encoder);
         m_encoder = nullptr;
     }
