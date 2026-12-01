@@ -90,6 +90,7 @@ constexpr int IDC_CHK_ALLOW_REMOTE  = 127;
 constexpr int IDC_BTN_TRUSTED_PCS   = 128;
 constexpr int IDC_SW_STREAM_MODE    = 129;
 constexpr int IDC_CHK_AUDIO         = 130;
+constexpr int IDC_BTN_OPEN_LOG      = 131;
 
 constexpr int IDC_LBL_PEERS         = 150;
 constexpr int IDC_LBL_IP            = 151;
@@ -125,6 +126,8 @@ constexpr int IDM_SHOW              = 2001;
 constexpr int IDM_TOGGLE            = 2002;
 constexpr int IDM_EXIT              = 2003;
 constexpr int IDM_CHECK_UPDATE      = 2004;
+constexpr int IDM_OPEN_LOG          = 2005;
+constexpr int IDM_OPEN_LOGDIR       = 2006;
 
 constexpr int kBaseClientW    = 540;
 constexpr int kBaseClientH    = 660;
@@ -429,6 +432,7 @@ void ApplySenderTabVisibility(HWND hwnd) {
     vis(IDC_LBL_LANG, t2);
     vis(IDC_LANG_COMBO, t2);
     vis(IDC_BTN_TRUSTED_PCS, t2);
+    vis(IDC_BTN_OPEN_LOG, t2);
     vis(IDC_BTN_UPDATE, t2);
 
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -565,6 +569,11 @@ void ApplyLiveStreamReconfigureIfConnected(HWND hwnd) {
     int codecIdx = 0, brIdx = s2p::kDefaultBitratePresetIdx, fpsIdx = 0;
     ReadStreamSettingsFromUi(hwnd, codec, bitrateMbps, targetFps, codecIdx, brIdx, fpsIdx);
 
+    s2p::Logger::Instance().Trace("UI-RCFG", L"ApplyLiveStreamReconfigure codec=" + std::to_wstring(static_cast<int>(codec)) +
+                                             L" adv=" + (g_streamAdvanced ? L"1" : L"0") +
+                                             L" mbps=" + std::to_wstring(bitrateMbps) +
+                                             L" fps=" + std::to_wstring(targetFps));
+
     SaveSetting(L"StreamAdvanced", g_streamAdvanced ? 1 : 0);
     SaveSetting(L"CodecIdx", codecIdx);
     if (g_streamAdvanced) {
@@ -575,7 +584,9 @@ void ApplyLiveStreamReconfigureIfConnected(HWND hwnd) {
     }
 
     if (g_engine && g_engine->IsConnected()) {
+        s2p::Logger::Instance().SetThreadBreadcrumb("UI", L"ReconfigureStream codec=" + std::to_wstring(static_cast<int>(codec)));
         g_engine->ReconfigureStream(codec, bitrateMbps, targetFps);
+        s2p::Logger::Instance().ClearThreadBreadcrumb("UI");
     }
 }
 
@@ -1280,7 +1291,8 @@ void LayoutMainControls(HWND hwnd, UINT dpi) {
     // Card: Updates, Vertrauen & Sprache (16, 476, 508, 148)
     mv(IDC_LBL_LANG,         30, 490, 150, 22, g_boldFont);
     mv(IDC_LANG_COMBO,      186, 487, 324, 140);
-    mv(IDC_BTN_TRUSTED_PCS,  30, 530, 480, 32);
+    mv(IDC_BTN_TRUSTED_PCS,  30, 530, 236, 32);
+    mv(IDC_BTN_OPEN_LOG,    274, 530, 236, 32);
     mv(IDC_BTN_UPDATE,       30, 572, 480, 32);
 }
 
@@ -1320,7 +1332,8 @@ void ApplySenderLanguage(HWND hwnd) {
     SetDlgItemTextW(hwnd, IDC_CHK_AUTOUPDATE,    Tr(L"Beim Start auf GitHub-Updates pruefen", L"Check GitHub updates on startup"));
     SetDlgItemTextW(hwnd, IDC_CHK_ALLOW_REMOTE,  Tr(L"Verbindungen von vertrauten PCs erlauben", L"Allow connections from trusted PCs"));
     SetDlgItemTextW(hwnd, IDC_LBL_LANG,          Tr(L"Sprache / Language:", L"Language / Sprache:"));
-    SetDlgItemTextW(hwnd, IDC_BTN_TRUSTED_PCS,   Tr(L"Vertraute PCs verwalten...", L"Manage Trusted PCs..."));
+    SetDlgItemTextW(hwnd, IDC_BTN_TRUSTED_PCS,   Tr(L"Vertraute PCs...", L"Trusted PCs..."));
+    SetDlgItemTextW(hwnd, IDC_BTN_OPEN_LOG,      Tr(L"Diagnose-Log oeffnen", L"Open Diagnostic Log"));
     SetDlgItemTextW(hwnd, IDC_BTN_UPDATE,        DefaultUpdateButtonText().c_str());
 
     if (g_tooltip) {
@@ -1482,7 +1495,8 @@ void CreateUiControls(HWND hwnd) {
     SendMessageW(langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
     SendMessageW(langCb, CB_SETCURSEL, s2p::lang::GetLangMode(), 0);
 
-    addCtrl(L"BUTTON", L"Vertraute PCs verwalten...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_TRUSTED_PCS);
+    addCtrl(L"BUTTON", L"Vertraute PCs...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_TRUSTED_PCS);
+    addCtrl(L"BUTTON", L"Diagnose-Log oeffnen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_OPEN_LOG);
     addCtrl(L"BUTTON", DefaultUpdateButtonText().c_str(), BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_UPDATE);
 
     g_tooltip = s2p::ui::CreateTooltipWindow(hwnd);
@@ -1502,15 +1516,18 @@ void ShowMainWindow(HWND hwnd) {
 }
 
 void ShowTrayMenu(HWND hwnd) {
+    using s2p::lang::Tr;
     POINT pt{};
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, IDM_SHOW, L"Fenster oeffnen");
+    AppendMenuW(menu, MF_STRING, IDM_SHOW, Tr(L"Fenster oeffnen", L"Open Window"));
     AppendMenuW(menu, MF_STRING, IDM_TOGGLE,
-                (g_engine && g_engine->IsConnected()) ? L"Trennen" : L"Verbinden");
-    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, L"Nach Updates suchen");
+                (g_engine && g_engine->IsConnected()) ? Tr(L"Trennen", L"Disconnect") : Tr(L"Verbinden", L"Connect"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log oeffnen", L"Open Diagnostic Log"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner oeffnen", L"Open Log Folder"));
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, Tr(L"Nach Updates suchen", L"Check for Updates"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Beenden");
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr(L"Beenden", L"Exit"));
     SetForegroundWindow(hwnd);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
@@ -2299,6 +2316,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_TRUSTED_PCS:
             OpenTrustedPcsWindow(hwnd);
             return 0;
+        case IDC_BTN_OPEN_LOG:
+        case IDM_OPEN_LOG: {
+            s2p::Logger::Instance().Flush();
+            std::wstring p = s2p::Logger::Instance().GetLogPath();
+            if (!p.empty()) {
+                ShellExecuteW(hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+        case IDM_OPEN_LOGDIR: {
+            s2p::Logger::Instance().Flush();
+            std::wstring d = s2p::Logger::Instance().GetLogDirectory();
+            if (!d.empty()) {
+                ShellExecuteW(hwnd, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
         case IDC_BTN_UPDATE:
             if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
                 PromptAndApplyUpdate(hwnd, g_pendingUpdate);
@@ -2346,6 +2380,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case IDM_EXIT:
+            s2p::Logger::Instance().Trace("UI", L"IDM_EXIT -> DestroyWindow");
             DestroyWindow(hwnd);
             return 0;
         }
@@ -2379,6 +2414,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        s2p::Logger::Instance().TouchUiHeartbeat();
         if (wp == TIMER_TRAY_RETRY) {
             ++g_trayRetryCount;
             if (AddTrayIcon(hwnd) || g_trayRetryCount >= 60) {
@@ -2650,6 +2686,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        s2p::Logger::Instance().Trace("UI", L"WM_DESTROY begin");
+        s2p::Logger::Instance().StopUiWatchdog();
         g_closing = true;
         g_reconnectArmed = false;
         KillTimer(hwnd, TIMER_TELEMETRY);
@@ -2672,6 +2710,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_scanThread.joinable()) g_scanThread.join();
         if (g_updateThread.joinable()) g_updateThread.join();
         if (g_engine) g_engine->Disconnect();
+        s2p::Logger::Instance().Trace("UI", L"WM_DESTROY complete");
+        s2p::Logger::Instance().Flush();
         if (g_font) { DeleteObject(g_font); g_font = nullptr; }
         if (g_boldFont) { DeleteObject(g_boldFont); g_boldFont = nullptr; }
         if (g_titleFont) { DeleteObject(g_titleFont); g_titleFont = nullptr; }
@@ -2729,6 +2769,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     InitCommonControlsEx(&icc);
 
     s2p::Logger::Instance().Init(L"Screen2PC_Sender.log");
+    s2p::Logger::Instance().InstallCrashHandler();
+    s2p::Logger::Instance().TouchUiHeartbeat();
+    s2p::Logger::Instance().StartUiWatchdog(2000);
 
     // Crash recovery: restore Windows lid-close sleep setting and remove any orphaned virtual monitors.
     s2p::LidCloseGuard::RecoverStaleStateOnStartup(GetIniPath());

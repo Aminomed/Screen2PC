@@ -317,14 +317,19 @@ bool NvdecDecoder::Initialize(ID3D11Device* device,
                               uint32_t width,
                               uint32_t height,
                               CodecType codec) {
+    Logger::Instance().Trace("NVDEC", L"Initialize begin codec=" + std::to_wstring(static_cast<int>(codec)) +
+                                      L" " + std::to_wstring(width) + L"x" + std::to_wstring(height));
     Shutdown();
     if (!device || !context || width < 16 || height < 16) return false;
     if (codec != CodecType::H264 && codec != CodecType::HEVC && codec != CodecType::HEVC10) return false;
 
+    Logger::Instance().SetThreadBreadcrumb("NVDEC", L"Load nvcuda/nvcuvid");
     m_impl = new Impl();
     m_impl->hCuda = LoadLibraryW(L"nvcuda.dll");
     m_impl->hCuvid = LoadLibraryW(L"nvcuvid.dll");
     if (!m_impl->hCuda || !m_impl->hCuvid) {
+        Logger::Instance().Trace("NVDEC", L"nvcuda.dll or nvcuvid.dll not found");
+        Logger::Instance().ClearThreadBreadcrumb("NVDEC");
         Shutdown();
         return false;
     }
@@ -415,11 +420,14 @@ bool NvdecDecoder::Initialize(ID3D11Device* device,
     pp.pfnDisplayPicture = DisplayCallbackThunk;
 
     if (m_impl->cuvidCreateVideoParser(&m_impl->parser, &pp) != CUDA_SUCCESS || !m_impl->parser) {
+        Logger::Instance().Trace("NVDEC", L"cuvidCreateVideoParser failed");
+        Logger::Instance().ClearThreadBreadcrumb("NVDEC");
         Shutdown();
         return false;
     }
 
     m_initialized = true;
+    Logger::Instance().ClearThreadBreadcrumb("NVDEC");
     Logger::Instance().Info("NVDEC-INIT",
         BackendName() + L" ready (" + std::to_wstring(width) + L"x" + std::to_wstring(height) + L")");
     return true;
@@ -438,6 +446,10 @@ int NvdecDecoder::HandleVideoSequence(void* videoFormatPtr) {
     if (dispW < 16 || dispH < 16) return 0;
 
     const bool is10Bit = (fmt->bit_depth_luma_minus8 > 0);
+    Logger::Instance().Trace("NVDEC-SEQ", L"HandleVideoSequence disp=" + std::to_wstring(dispW) + L"x" + std::to_wstring(dispH) +
+                                          L" codec=" + std::to_wstring(fmt->codec) +
+                                          L" bitDepth=" + std::to_wstring(8 + fmt->bit_depth_luma_minus8) +
+                                          L" chroma=" + std::to_wstring(fmt->chroma_format));
     uint32_t numSurfaces = std::max<uint32_t>(4u, static_cast<uint32_t>(fmt->min_num_decode_surfaces) + 2u);
     if (m_impl->decoder && m_impl->decW == dispW && m_impl->decH == dispH &&
         m_impl->decCodec == fmt->codec && m_impl->dec10Bit == is10Bit && m_impl->decSurfCount >= numSurfaces) {
@@ -470,7 +482,10 @@ int NvdecDecoder::HandleVideoSequence(void* videoFormatPtr) {
     info.ulNumOutputSurfaces = 2;
     info.vidLock = m_impl->ctxLock;
 
-    if (m_impl->cuvidCreateDecoder(&m_impl->decoder, &info) != CUDA_SUCCESS || !m_impl->decoder) {
+    CUresult decRes = m_impl->cuvidCreateDecoder(&m_impl->decoder, &info);
+    if (decRes != CUDA_SUCCESS || !m_impl->decoder) {
+        Logger::Instance().Warn("NVDEC-SEQ", L"cuvidCreateDecoder failed res=" + std::to_wstring(decRes) +
+                                             L" is10Bit=" + (is10Bit ? L"true" : L"false"));
         m_impl->decoder = nullptr;
         return 0;
     }

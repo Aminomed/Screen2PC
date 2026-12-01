@@ -94,6 +94,7 @@ constexpr int IDC_CHK_SMOOTH_VSYNC    = 237;
 constexpr int IDC_CHK_AUDIO           = 238;
 constexpr int IDC_LBL_EDGE_KVM        = 239;
 constexpr int IDC_EDGE_KVM_COMBO      = 243;
+constexpr int IDC_BTN_OPEN_LOG        = 244;
 
 constexpr int IDC_TAB_OVERVIEW      = 240;
 constexpr int IDC_TAB_TRANSFER      = 241;
@@ -103,6 +104,8 @@ constexpr int IDM_SHOW                = 3001;
 constexpr int IDM_EXIT                = 3002;
 constexpr int IDM_CHECK_UPDATE        = 3003;
 constexpr int IDM_SHOW_STREAMS        = 3004;
+constexpr int IDM_OPEN_LOG            = 3005;
+constexpr int IDM_OPEN_LOGDIR         = 3006;
 constexpr int IDM_REMOTE_CONNECT_BASE = 3100;
 constexpr int kMaxTrayRemoteLaptops   = 4;
 
@@ -315,6 +318,7 @@ void ApplyReceiverTabVisibility(HWND hwnd) {
     vis(IDC_BTN_COLORS, t2);
     vis(IDC_BTN_TRUSTED, t2);
     vis(IDC_BTN_FIREWALL, t2);
+    vis(IDC_BTN_OPEN_LOG, t2);
     vis(IDC_BTN_UPDATE, t2);
 
     InvalidateRect(GetDlgItem(hwnd, IDC_TAB_OVERVIEW), nullptr, FALSE);
@@ -1651,8 +1655,9 @@ void LayoutMainControls(HWND hwnd, UINT dpi) {
     // Card 2: Werkzeuge & Sicherheit (16, 474, 548, 106)
     mv(IDC_BTN_COLORS,       30, 490, 256, 34);
     mv(IDC_BTN_TRUSTED,     294, 490, 256, 34);
-    mv(IDC_BTN_FIREWALL,     30, 532, 256, 34);
-    mv(IDC_BTN_UPDATE,      294, 532, 256, 34);
+    mv(IDC_BTN_FIREWALL,     30, 532, 168, 34);
+    mv(IDC_BTN_OPEN_LOG,    206, 532, 168, 34);
+    mv(IDC_BTN_UPDATE,      382, 532, 168, 34);
 }
 
 void ApplyReceiverLanguage(HWND hwnd) {
@@ -1698,7 +1703,8 @@ void ApplyReceiverLanguage(HWND hwnd) {
     SetDlgItemTextW(hwnd, IDC_LBL_LANG,         Tr(L"Sprache / Language:", L"Language / Sprache:"));
     SetDlgItemTextW(hwnd, IDC_BTN_COLORS,       Tr(L"Farbe & HDR pro Monitor...", L"Color & HDR per Monitor..."));
     SetDlgItemTextW(hwnd, IDC_BTN_TRUSTED,      Tr(L"Vertraute Geraete...", L"Trusted Devices..."));
-    SetDlgItemTextW(hwnd, IDC_BTN_FIREWALL,     Tr(L"Firewall-Ports oeffnen (Admin)", L"Open Firewall Ports (Admin)"));
+    SetDlgItemTextW(hwnd, IDC_BTN_FIREWALL,     Tr(L"Firewall (Admin)", L"Firewall (Admin)"));
+    SetDlgItemTextW(hwnd, IDC_BTN_OPEN_LOG,     Tr(L"Diagnose-Log oeffnen", L"Open Diagnostic Log"));
     SetDlgItemTextW(hwnd, IDC_BTN_UPDATE,       DefaultUpdateButtonText().c_str());
 
     if (g_tooltip) {
@@ -1842,7 +1848,8 @@ void CreateUiControls(HWND hwnd) {
 
     addCtrl(L"BUTTON", L"Farbe & HDR pro Monitor...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_COLORS);
     addCtrl(L"BUTTON", L"Vertraute Geraete...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_TRUSTED);
-    addCtrl(L"BUTTON", L"Firewall-Ports oeffnen (Admin)", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_FIREWALL);
+    addCtrl(L"BUTTON", L"Firewall (Admin)", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_FIREWALL);
+    addCtrl(L"BUTTON", L"Diagnose-Log oeffnen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_OPEN_LOG);
     addCtrl(L"BUTTON", DefaultUpdateButtonText().c_str(), BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_UPDATE);
 
     g_tooltip = s2p::ui::CreateTooltipWindow(hwnd);
@@ -1877,6 +1884,8 @@ void ShowTrayMenu(HWND hwnd) {
     bool hasHidden = g_engine && g_engine->HasHiddenStreamWindows();
     AppendMenuW(menu, MF_STRING | (hasHidden ? MF_ENABLED : MF_GRAYED),
                 IDM_SHOW_STREAMS, Tr(L"Streamfenster wieder einblenden", L"Show Stream Windows"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log oeffnen", L"Open Diagnostic Log"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner oeffnen", L"Open Log Folder"));
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, Tr(L"Nach Updates suchen", L"Check for Updates"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr(L"Beenden", L"Exit"));
@@ -2215,6 +2224,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_TRUSTED:
             OpenTrustedDevicesWindow(hwnd);
             return 0;
+        case IDC_BTN_OPEN_LOG:
+        case IDM_OPEN_LOG: {
+            s2p::Logger::Instance().Flush();
+            std::wstring p = s2p::Logger::Instance().GetLogPath();
+            if (!p.empty()) {
+                ShellExecuteW(hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+        case IDM_OPEN_LOGDIR: {
+            s2p::Logger::Instance().Flush();
+            std::wstring d = s2p::Logger::Instance().GetLogDirectory();
+            if (!d.empty()) {
+                ShellExecuteW(hwnd, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
         case IDC_BTN_UPDATE:
             if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
                 PromptAndApplyUpdate(hwnd, g_pendingUpdate);
@@ -2412,6 +2438,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        s2p::Logger::Instance().TouchUiHeartbeat();
         if (wp == TIMER_TRAY_RETRY) {
             ++g_trayRetryCount;
             if (AddTrayIcon(hwnd) || g_trayRetryCount >= 60) {
@@ -2449,6 +2476,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        s2p::Logger::Instance().Trace("UI", L"WM_DESTROY begin");
+        s2p::Logger::Instance().StopUiWatchdog();
         g_closing = true;
         KillTimer(hwnd, TIMER_TELEMETRY);
         KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -2468,6 +2497,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_updateThread.joinable()) g_updateThread.join();
         if (g_remoteProbeThread.joinable()) g_remoteProbeThread.join();
         if (g_remoteConnectThread.joinable()) g_remoteConnectThread.join();
+        s2p::Logger::Instance().Trace("UI", L"WM_DESTROY complete");
+        s2p::Logger::Instance().Flush();
         if (g_font) { DeleteObject(g_font); g_font = nullptr; }
         if (g_boldFont) { DeleteObject(g_boldFont); g_boldFont = nullptr; }
         if (g_titleFont) { DeleteObject(g_titleFont); g_titleFont = nullptr; }
@@ -2525,6 +2556,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     InitCommonControlsEx(&icc);
 
     s2p::Logger::Instance().Init(L"Screen2PC_Receiver.log");
+    s2p::Logger::Instance().InstallCrashHandler();
+    s2p::Logger::Instance().TouchUiHeartbeat();
+    s2p::Logger::Instance().StartUiWatchdog(2000);
     s2p::WinsockGuard wsa;
     if (!wsa.Ok()) {
         if (!startInTray) {

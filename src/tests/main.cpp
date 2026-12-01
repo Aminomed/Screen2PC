@@ -2093,6 +2093,20 @@ void TestPhase4AudioHudHevc10AndEdgeKvm() {
           "NvdecDecoder::Initialize(HEVC10) with null D3D11 device must fail cleanly");
     nvdec10.Shutdown();
 
+    // 5. Diagnostic Logger writes persistent UTF-8 file, excludes Trace from UI ring, and manages breadcrumbs
+    auto& log = s2p::Logger::Instance();
+    CHECK(!log.GetLogPath().empty() && !log.GetLogDirectory().empty(), "Logger path/dir must be non-empty after Init");
+    const size_t beforeRingCount = log.GetRecentLines(300).size();
+    log.Trace("TEST-TRC", L"File-only diagnostic trace message");
+    log.SetThreadBreadcrumb("TestSlot", L"Step 1");
+    log.DumpBreadcrumbs("UNIT-TEST");
+    log.ClearThreadBreadcrumb("TestSlot");
+    log.Flush();
+    const size_t afterRingCount = log.GetRecentLines(300).size();
+    CHECK(afterRingCount == beforeRingCount, "Logger::Trace must not pollute UI GetRecentLines ring");
+    CHECK(GetFileAttributesW(log.GetLogPath().c_str()) != INVALID_FILE_ATTRIBUTES,
+          "Logger file must exist on disk after Trace/Flush");
+
     std::cout << "[PASS] TestPhase4AudioHudHevc10AndEdgeKvm\n";
 }
 

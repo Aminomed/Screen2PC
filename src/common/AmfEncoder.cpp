@@ -153,25 +153,43 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
                             uint32_t fps,
                             uint64_t bitrateBps,
                             CodecType codec) {
+    Logger::Instance().SetThreadBreadcrumb("AMF", L"Initialize: start codec=" + std::to_wstring(static_cast<int>(codec)) +
+                                                   L" " + std::to_wstring(width) + L"x" + std::to_wstring(height));
+    Logger::Instance().Trace("AMF", L"Initialize begin: codec=" + std::to_wstring(static_cast<int>(codec)) +
+                                    L" size=" + std::to_wstring(width) + L"x" + std::to_wstring(height) +
+                                    L" fps=" + std::to_wstring(fps) + L" bps=" + std::to_wstring(bitrateBps));
+
     Shutdown();
-    if (!device || !context || width == 0 || height == 0) return false;
-    if (codec != CodecType::H264 && codec != CodecType::HEVC && codec != CodecType::HEVC10) return false;
+    if (!device || !context || width == 0 || height == 0) {
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
+        return false;
+    }
+    if (codec != CodecType::H264 && codec != CodecType::HEVC && codec != CodecType::HEVC10) {
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
+        return false;
+    }
 
     HMODULE dll = LoadLibraryW(L"amfrt64.dll");
     if (!dll) {
+        Logger::Instance().Trace("AMF", L"LoadLibraryW(amfrt64.dll) failed err=" + std::to_wstring(GetLastError()));
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
     auto fnQueryVer = reinterpret_cast<AMFQueryVersion_Fn>(GetProcAddress(dll, "AMFQueryVersion"));
     auto fnInit = reinterpret_cast<AMFInit_Fn>(GetProcAddress(dll, "AMFInit"));
     if (!fnQueryVer || !fnInit) {
+        Logger::Instance().Trace("AMF", L"GetProcAddress AMFQueryVersion/AMFInit missing");
         FreeLibrary(dll);
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
     amf_uint64 runtimeVer = 0;
     if (fnQueryVer(&runtimeVer) != AMF_OK || runtimeVer == 0) {
+        Logger::Instance().Trace("AMF", L"AMFQueryVersion failed");
         FreeLibrary(dll);
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
@@ -181,13 +199,17 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         res = fnInit(runtimeVer, &factory);
     }
     if (res != AMF_OK || !factory) {
+        Logger::Instance().Trace("AMF", L"AMFInit failed res=" + std::to_wstring(static_cast<int>(res)));
         FreeLibrary(dll);
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
     AMFContext* amfCtx = nullptr;
     if (factory->pVtbl->CreateContext(factory, &amfCtx) != AMF_OK || !amfCtx) {
+        Logger::Instance().Trace("AMF", L"CreateContext failed");
         FreeLibrary(dll);
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
@@ -196,8 +218,10 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         res = amfCtx->pVtbl->InitDX11(amfCtx, device, AMF_DX11_0);
     }
     if (res != AMF_OK) {
+        Logger::Instance().Trace("AMF", L"InitDX11 failed res=" + std::to_wstring(static_cast<int>(res)));
         amfCtx->pVtbl->Release(amfCtx);
         FreeLibrary(dll);
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
@@ -207,11 +231,14 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     const DXGI_FORMAT dxgiYuvFmt = is10Bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
 
     const wchar_t* compId = isHevc ? kCompHevc : kCompAvc;
+    Logger::Instance().SetThreadBreadcrumb("AMF", std::wstring(L"CreateComponent ") + compId);
     AMFComponent* enc = nullptr;
     if (factory->pVtbl->CreateComponent(factory, amfCtx, compId, &enc) != AMF_OK || !enc) {
+        Logger::Instance().Trace("AMF", std::wstring(L"CreateComponent failed comp=") + compId);
         amfCtx->pVtbl->Terminate(amfCtx);
         amfCtx->pVtbl->Release(amfCtx);
         FreeLibrary(dll);
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         return false;
     }
 
@@ -313,20 +340,29 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         if (FAILED(m_device->CheckFormatSupport(DXGI_FORMAT_P010, &fmtSupport)) ||
             (fmtSupport & D3D11_FORMAT_SUPPORT_TEXTURE2D) == 0) {
             Logger::Instance().Warn("AMF-INIT", L"GPU/D3D11 does not support DXGI_FORMAT_P010 — HEVC 10-Bit unavailable");
+            Logger::Instance().ClearThreadBreadcrumb("AMF");
             Shutdown();
             return false;
         }
+        Logger::Instance().Trace("AMF", L"DXGI_FORMAT_P010 CheckFormatSupport=0x" + FormatHr(static_cast<long>(fmtSupport)));
     }
+    Logger::Instance().SetThreadBreadcrumb("AMF", L"enc->Init fmt=" + std::to_wstring(static_cast<int>(amfSurfFmt)) +
+                                                   L" " + std::to_wstring(w) + L"x" + std::to_wstring(h));
+    Logger::Instance().Trace("AMF", L"Calling encoder->Init(fmt=" + std::to_wstring(static_cast<int>(amfSurfFmt)) +
+                                    L", " + std::to_wstring(w) + L"x" + std::to_wstring(h) + L")");
     res = enc->pVtbl->Init(enc, amfSurfFmt, w, h);
+    Logger::Instance().Trace("AMF", L"encoder->Init returned res=" + std::to_wstring(static_cast<int>(res)));
     if (res != AMF_OK && codec == CodecType::H264) {
         // Fallback to Baseline profile if ConstrainedBaseline was rejected by older VCE
         setProp(L"Profile", MakeInt64(kAvcProfileBaseline));
         res = enc->pVtbl->Init(enc, AMF_SURFACE_NV12, w, h);
+        Logger::Instance().Trace("AMF", L"encoder->Init Baseline fallback returned res=" + std::to_wstring(static_cast<int>(res)));
     }
     if (res != AMF_OK) {
         Logger::Instance().Warn("AMF-INIT",
             L"encoder->Init failed (codec=" + std::to_wstring(static_cast<int>(codec)) +
             L", res=" + std::to_wstring(static_cast<int>(res)) + L")");
+        Logger::Instance().ClearThreadBreadcrumb("AMF");
         Shutdown();
         return false;
     }
@@ -351,21 +387,31 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         }
         ClearVariant(extraVar);
     }
+    Logger::Instance().Trace("AMF", L"Extradata bytes=" + std::to_wstring(m_extradata.size()));
 
     // Allocate 3 AMF DX11 NV12/P010 surfaces in a ring
+    Logger::Instance().SetThreadBreadcrumb("AMF", L"AllocSurface ring");
     for (size_t i = 0; i < kRingSize; ++i) {
-        if (m_amfCtx->pVtbl->AllocSurface(m_amfCtx, AMF_MEMORY_DX11, amfSurfFmt,
-                                          w, h, &m_amfSurfaces[i]) != AMF_OK || !m_amfSurfaces[i]) {
+        AMF_RESULT allocRes = m_amfCtx->pVtbl->AllocSurface(m_amfCtx, AMF_MEMORY_DX11, amfSurfFmt,
+                                                            w, h, &m_amfSurfaces[i]);
+        if (allocRes != AMF_OK || !m_amfSurfaces[i]) {
+            Logger::Instance().Trace("AMF", L"AllocSurface failed slot=" + std::to_wstring(i) +
+                                            L" res=" + std::to_wstring(static_cast<int>(allocRes)));
+            Logger::Instance().ClearThreadBreadcrumb("AMF");
             Shutdown();
             return false;
         }
         AMFPlane* plane = m_amfSurfaces[i]->pVtbl->GetPlaneAt(m_amfSurfaces[i], 0);
         if (!plane) {
+            Logger::Instance().Trace("AMF", L"GetPlaneAt(0) returned null slot=" + std::to_wstring(i));
+            Logger::Instance().ClearThreadBreadcrumb("AMF");
             Shutdown();
             return false;
         }
         auto* tex = reinterpret_cast<ID3D11Texture2D*>(plane->pVtbl->GetNative(plane));
         if (!tex) {
+            Logger::Instance().Trace("AMF", L"Plane->GetNative returned null slot=" + std::to_wstring(i));
+            Logger::Instance().ClearThreadBreadcrumb("AMF");
             Shutdown();
             return false;
         }
@@ -374,12 +420,17 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
 
     // Prefer our cs_5_0 Compute Shader BGRA -> NV12/P010 converter so the Radeon multimedia engine
     // does NOT stall competing between VideoProcessorBlt and VCN encode!
+    Logger::Instance().SetThreadBreadcrumb("AMF", L"InitComputeColorConverter");
     m_useCsColor = InitComputeColorConverter();
+    Logger::Instance().Trace("AMF", L"InitComputeColorConverter=" + std::wstring(m_useCsColor ? L"true" : L"false") +
+                                    L" directCsWrite=" + (m_directCsWrite ? L"true" : L"false"));
 
     if (!m_useCsColor) {
         // Fallback: D3D11 VideoProcessor for exact BGRA Full (0..255) -> NV12/P010 BT.709 Studio
         if (FAILED(device->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(m_videoDev.GetAddressOf()))) ||
             FAILED(context->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(m_videoCtx.GetAddressOf())))) {
+            Logger::Instance().Trace("AMF", L"QueryInterface ID3D11VideoDevice/Context failed");
+            Logger::Instance().ClearThreadBreadcrumb("AMF");
             Shutdown();
             return false;
         }
@@ -455,6 +506,7 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     }
 
     m_initialized = true;
+    Logger::Instance().ClearThreadBreadcrumb("AMF");
     Logger::Instance().Info("AMF-INIT",
         BackendName() + L" initialized " + std::to_wstring(width) + L"x" + std::to_wstring(height) +
         L"@" + std::to_wstring(m_fps) + L"Hz (" + std::to_wstring(m_bitrateBps / 1000000ULL) +
@@ -657,6 +709,12 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
         surf->pVtbl->SetProperty(surf, L"InsertPPS", MakeBool(forceKeyframe));
     }
 
+    const bool traceFrame = (pts == 0 || m_frameCounter <= 3);
+    if (traceFrame) {
+        Logger::Instance().SetThreadBreadcrumb("AMF-ENC", L"SubmitInput codec=" + std::to_wstring(static_cast<int>(m_codec)) +
+                                                           L" frame=" + std::to_wstring(m_frameCounter));
+    }
+
     AMF_RESULT res = AMF_INPUT_FULL;
     for (int retry = 0; retry < 30; ++retry) {
         res = m_encoder->pVtbl->SubmitInput(m_encoder, reinterpret_cast<AMFData*>(surf));
@@ -664,9 +722,16 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
         if (retry < 4) SwitchToThread(); else Sleep(1);
     }
     if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
+        Logger::Instance().Trace("AMF-ENC", L"SubmitInput failed res=" + std::to_wstring(static_cast<int>(res)) +
+                                            L" codec=" + std::to_wstring(static_cast<int>(m_codec)));
+        if (traceFrame) Logger::Instance().ClearThreadBreadcrumb("AMF-ENC");
         return false;
     }
 
+    if (traceFrame) {
+        Logger::Instance().SetThreadBreadcrumb("AMF-ENC", L"QueryOutput codec=" + std::to_wstring(static_cast<int>(m_codec)) +
+                                                           L" frame=" + std::to_wstring(m_frameCounter));
+    }
     AMFData* outData = nullptr;
     for (int poll = 0; poll < 40; ++poll) {
         res = m_encoder->pVtbl->QueryOutput(m_encoder, &outData);
@@ -674,8 +739,15 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
         if (res != AMF_REPEAT && res != AMF_OK) break;
         if (poll < 4) SwitchToThread(); else Sleep(1);
     }
+    if (traceFrame) Logger::Instance().ClearThreadBreadcrumb("AMF-ENC");
     if (!outData) {
+        Logger::Instance().Trace("AMF-ENC", L"QueryOutput empty/failed res=" + std::to_wstring(static_cast<int>(res)) +
+                                            L" codec=" + std::to_wstring(static_cast<int>(m_codec)));
         return false;
+    }
+    if (traceFrame) {
+        Logger::Instance().Trace("AMF-ENC", L"Frame encoded ok frame=" + std::to_wstring(m_frameCounter) +
+                                            L" codec=" + std::to_wstring(static_cast<int>(m_codec)));
     }
 
     AMFBuffer* buf = nullptr;
@@ -777,24 +849,35 @@ void AmfEncoder::Shutdown() {
     m_context.Reset();
     m_device.Reset();
 
+    if (m_encoder || m_amfCtx || m_dll) {
+        Logger::Instance().Trace("AMF", L"Shutdown begin");
+        Logger::Instance().SetThreadBreadcrumb("AMF", L"Shutdown");
+    }
+
     if (m_encoder) {
         if (m_encoderInitialized) {
+            Logger::Instance().Trace("AMF", L"Calling encoder->Terminate");
             m_encoder->pVtbl->Terminate(m_encoder);
             m_encoderInitialized = false;
         }
+        Logger::Instance().Trace("AMF", L"Calling encoder->Release");
         m_encoder->pVtbl->Release(m_encoder);
         m_encoder = nullptr;
     }
     if (m_amfCtx) {
+        Logger::Instance().Trace("AMF", L"Calling amfCtx->Terminate/Release");
         m_amfCtx->pVtbl->Terminate(m_amfCtx);
         m_amfCtx->pVtbl->Release(m_amfCtx);
         m_amfCtx = nullptr;
     }
     m_factory = nullptr;
     if (m_dll) {
+        Logger::Instance().Trace("AMF", L"Calling FreeLibrary(amfrt64.dll)");
         FreeLibrary(m_dll);
         m_dll = nullptr;
+        Logger::Instance().Trace("AMF", L"Shutdown complete");
     }
+    Logger::Instance().ClearThreadBreadcrumb("AMF");
 }
 
 } // namespace s2p

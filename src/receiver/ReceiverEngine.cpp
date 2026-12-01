@@ -1475,6 +1475,10 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                         } else {
                             if (h264W != vh.width || h264H != vh.height ||
                                 (h264.IsInitialized() && h264.ActiveCodec() != frameCodec)) {
+                                Logger::Instance().Trace("RCV-VID", L"Decoder reinit monitor=" + std::to_wstring(w->monitorIndex) +
+                                                                    L" codec=" + std::to_wstring(static_cast<int>(frameCodec)) +
+                                                                    L" is10Bit=" + (is10Bit ? L"true" : L"false") +
+                                                                    L" size=" + std::to_wstring(vh.width) + L"x" + std::to_wstring(vh.height));
                                 h264.Shutdown();
                                 h264W = vh.width;
                                 h264H = vh.height;
@@ -1492,6 +1496,10 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                                     initOk = h264.Init(renderer.Device(), renderer.Context(),
                                                        vh.width, vh.height, false, fpsHint, frameCodec);
                                 }
+                                Logger::Instance().Trace("RCV-VID", L"h264.Init monitor=" + std::to_wstring(w->monitorIndex) +
+                                                                    L" ok=" + (initOk ? L"true" : L"false") +
+                                                                    L" nvdec=" + (h264.IsNvdecActive() ? L"true" : L"false") +
+                                                                    L" hw=" + (h264.IsHardwareDxva() ? L"true" : L"false"));
                                 if (!initOk) {
                                     h264InitFailed = true;
                                 } else {
@@ -1894,6 +1902,8 @@ void ReceiverEngine::StopStreamWorkers() {
 }
 
 void ReceiverEngine::DisconnectSession() {
+    Logger::Instance().Trace("RCV-DSC", L"DisconnectSession begin");
+    Logger::Instance().SetThreadBreadcrumb("RcvDisconnect", L"Stopping active session");
     m_sessionStop = true;
     std::lock_guard<std::mutex> dl(m_disconnectMutex);
     m_audioReceiver.Stop();
@@ -1908,6 +1918,7 @@ void ReceiverEngine::DisconnectSession() {
             m_activeCtrlSock.Close();
         }
     }
+    Logger::Instance().SetThreadBreadcrumb("RcvDisconnect", L"StopStreamWorkers");
     StopStreamWorkers();
     {
         std::lock_guard<std::mutex> pl(m_peerIpMutex);
@@ -1925,6 +1936,8 @@ void ReceiverEngine::DisconnectSession() {
         m_status.stateText = L"Bereit - Warte auf Verbindung vom Laptop (Port " +
                              std::to_wstring(kPortControl) + L")";
     }
+    Logger::Instance().ClearThreadBreadcrumb("RcvDisconnect");
+    Logger::Instance().Trace("RCV-DSC", L"DisconnectSession done");
 }
 
 ReceiverStatus ReceiverEngine::GetStatus() const {

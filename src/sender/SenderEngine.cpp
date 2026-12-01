@@ -456,11 +456,19 @@ std::vector<DiscoveredPeer> SenderEngine::DiscoverPeers(uint32_t timeoutMs) {
 }
 
 bool SenderEngine::Connect(const SenderConfig& cfg) {
+    Logger::Instance().SetThreadBreadcrumb("Connect", L"Acquiring lifecycleMutex ip=" + Utf8ToWide(cfg.targetIp));
+    Logger::Instance().Trace("SND-CONN", L"Connect() called target=" + Utf8ToWide(cfg.targetIp) +
+                                         L" codec=" + std::to_wstring(static_cast<int>(cfg.codec)) +
+                                         L" mode=" + std::to_wstring(static_cast<int>(cfg.mode)) +
+                                         L" mbps=" + std::to_wstring(cfg.bitrateMbps) +
+                                         L" fps=" + std::to_wstring(cfg.targetFps));
     std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
+    Logger::Instance().SetThreadBreadcrumb("Connect", L"DisconnectInternal pre-connect");
     DisconnectInternal();
 
     {
         bool active = VirtualDisplayCtl::IsDriverActive();
+        Logger::Instance().Trace("SND-CONN", L"DriverActive=" + std::wstring(active ? L"true" : L"false"));
         m_cachedDriverActive.store(active);
         m_lastDriverCheckMs.store(GetTickCount64());
         std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -483,6 +491,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
     m_connecting = true;
     m_createdVirtualDisplays = false;
 
+    Logger::Instance().SetThreadBreadcrumb("Connect", L"TCP Connect " + Utf8ToWide(cfg.targetIp) + L":" + std::to_wstring(cfg.controlPort));
     if (!m_controlSock.Connect(cfg.targetIp, cfg.controlPort, 3000, &m_stop)) {
         m_connecting = false;
         std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -491,6 +500,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         m_status.lastError = L"TCP-Verbindung zum PC (" + Utf8ToWide(cfg.targetIp) + L":" +
                              std::to_wstring(cfg.controlPort) + L") fehlgeschlagen.";
         Logger::Instance().Error("SND-CONN", m_status.lastError);
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
 
@@ -514,12 +524,15 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
     }
     helloReq.senderVersion = CurrentAppVersionTuple();
 
+    Logger::Instance().SetThreadBreadcrumb("Connect", L"Send HelloSender");
     if (!m_controlSock.SendPacket(MsgType::HelloSender, &helloReq, sizeof(helloReq))) {
         m_connecting = false;
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_status.connecting = false;
         m_status.lastError = L"Handshake senden fehlgeschlagen.";
+        Logger::Instance().Error("SND-CONN", m_status.lastError);
         m_controlSock.Close();
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
 
@@ -765,6 +778,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 
     std::vector<DisplayOutputInfo> captureOutputs;
     std::wstring vddErr;
+    Logger::Instance().SetThreadBreadcrumb("Connect", L"SetupVirtualDisplays");
     if (!SetupVirtualDisplays(helloResp, cfg, captureOutputs, vddErr)) {
         Logger::Instance().Error("SND-VDD", vddErr);
         m_connecting = false;
@@ -773,8 +787,10 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         m_status.stateText = L"Display-Setup fehlgeschlagen";
         m_status.lastError = vddErr;
         m_controlSock.Close();
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
+    Logger::Instance().Trace("SND-VDD", L"SetupVirtualDisplays succeeded captureOutputs=" + std::to_wstring(captureOutputs.size()));
 
     if (cfg.mode != DisplayMode::MirrorPrimary && !captureOutputs.empty()) {
         std::vector<RECT> vRects;
@@ -810,10 +826,13 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         startReq.streams[i].targetFps = effFps;
     }
 
+    Logger::Instance().SetThreadBreadcrumb("Connect", L"Send StartSession & wait SessionAck");
     if (!m_controlSock.SendPacket(MsgType::StartSession, &startReq, sizeof(startReq))) {
         DisconnectInternal();
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_status.lastError = L"StartSession konnte nicht gesendet werden.";
+        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
 
@@ -823,6 +842,8 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         DisconnectInternal();
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_status.lastError = L"Keine SessionAck-Antwort vom PC erhalten.";
+        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
 
@@ -833,6 +854,8 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         DisconnectInternal();
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_status.lastError = std::wstring(L"PC hat Session abgelehnt: ") + ack.message;
+        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
 
@@ -920,6 +943,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 
     m_controlThread = std::thread(&SenderEngine::ControlLoop, this);
 
+    Logger::Instance().ClearThreadBreadcrumb("Connect");
     Logger::Instance().Info("SND-OK", L"Streaming session started with " + std::to_wstring(streamCount) + L" stream(s).");
     return true;
 }
@@ -1182,6 +1206,12 @@ bool SenderEngine::SetupVirtualDisplays(const HelloReceiverPayload& hello,
 }
 
 bool SenderEngine::ReconfigureStream(CodecType codec, uint32_t bitrateMbps, uint32_t targetFps) {
+    Logger::Instance().SetThreadBreadcrumb("Reconfig", L"codec=" + std::to_wstring(static_cast<int>(codec)) +
+                                                        L" mbps=" + std::to_wstring(bitrateMbps) +
+                                                        L" fps=" + std::to_wstring(targetFps));
+    Logger::Instance().Trace("SND-RCFG", L"ReconfigureStream codec=" + std::to_wstring(static_cast<int>(codec)) +
+                                         L" mbps=" + std::to_wstring(bitrateMbps) +
+                                         L" fps=" + std::to_wstring(targetFps));
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_cfg.codec = codec;
@@ -1189,6 +1219,8 @@ bool SenderEngine::ReconfigureStream(CodecType codec, uint32_t bitrateMbps, uint
         m_cfg.targetFps = targetFps;
     }
     if (!m_connected.load()) {
+        Logger::Instance().Trace("SND-RCFG", L"ReconfigureStream: not connected");
+        Logger::Instance().ClearThreadBreadcrumb("Reconfig");
         return false;
     }
 
@@ -1216,13 +1248,18 @@ bool SenderEngine::ReconfigureStream(CodecType codec, uint32_t bitrateMbps, uint
     }
 
     if (!notices.empty()) {
+        Logger::Instance().SetThreadBreadcrumb("Reconfig", L"Acquiring controlSendMutex");
         std::lock_guard<std::mutex> lock(m_controlSendMutex);
         if (m_controlSock.IsValid()) {
             for (const auto& req : notices) {
-                m_controlSock.SendPacket(MsgType::ReconfigureStream, &req, sizeof(req));
+                bool ok = m_controlSock.SendPacket(MsgType::ReconfigureStream, &req, sizeof(req));
+                Logger::Instance().Trace("SND-RCFG", L"Sent ReconfigureStream stream=" + std::to_wstring(req.streamIndex) +
+                                                     L" codec=" + std::to_wstring(req.codec) +
+                                                     L" ok=" + (ok ? L"true" : L"false"));
             }
         }
     }
+    Logger::Instance().ClearThreadBreadcrumb("Reconfig");
     return true;
 }
 
@@ -1347,11 +1384,15 @@ void SenderEngine::ControlLoop() {
         }
     }
 
+    Logger::Instance().Trace("SND-CTL", L"ControlLoop exiting -> starting CleanupSessionResources");
+    Logger::Instance().SetThreadBreadcrumb("Control", L"Exiting -> CleanupSessionResources");
     m_disconnecting = true;
     m_stop = true;
     m_connected = false;
     CleanupSessionResources();
     m_disconnecting = false;
+    Logger::Instance().ClearThreadBreadcrumb("Control");
+    Logger::Instance().Trace("SND-CTL", L"ControlLoop cleanup done");
 
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_status.usingExternalDisplays = false;
@@ -1450,7 +1491,9 @@ void SenderEngine::SendClipboardData(uint32_t kind, uint64_t hash64, const std::
 
 void SenderEngine::RunStreamWorker(StreamWorker* w) {
     ComScope comScope;
+    const std::string slotName = "Worker" + std::to_string(w->streamIndex);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"Connecting stream port " + std::to_wstring(w->streamPort));
     Logger::Instance().Info("SND-WRK", L"Starting worker for monitor " + std::to_wstring(w->targetPcMonitor) +
                             L" (" + std::to_wstring(w->width) + L"x" + std::to_wstring(w->height) + L")");
 
@@ -1465,12 +1508,14 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     }
     if (!connected) {
         Logger::Instance().Error("SND-WRK", L"Failed to connect stream socket on port " + std::to_wstring(w->streamPort));
+        Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
         return;
     }
     // Tight 64KB SNDBUF eliminates kernel TCP queue bloat so Latest-Frame-Wins backpressure works immediately
     sock.TuneLowLatency(64 * 1024, 64 * 1024);
     sock.SetTimeouts(6000, 6000);
 
+    Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"DxgiCapture::Init");
     DxgiCapture capture;
     bool capOk = false;
     for (int retry = 0; retry < 5 && !m_stop && !w->stop; ++retry) {
@@ -1483,6 +1528,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     if (!capOk) {
         Logger::Instance().Error("SND-WRK", L"DxgiCapture::Init failed for adapter=" +
                                  std::to_wstring(w->adapterIndex) + L" output=" + std::to_wstring(w->outputIndex));
+        Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
         return;
     }
 
@@ -1523,6 +1569,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     };
 
     auto notifyCodecFallback = [&](CodecType resolvedCodec, uint32_t outBitrateMbps, uint32_t outEffFps) {
+        Logger::Instance().Trace("SND-WRK", L"notifyCodecFallback stream=" + std::to_wstring(w->streamIndex) +
+                                            L" resolvedCodec=" + std::to_wstring(static_cast<int>(resolvedCodec)));
         w->desiredCodec.store(static_cast<uint8_t>(resolvedCodec));
         if (w->streamIndex == 0 && m_hudControlCb) {
             m_hudControlCb(resolvedCodec, w->desiredTargetFps.load());
@@ -1541,6 +1589,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     H264Encoder h264;
     if (isVideoCodec(activeCodec)) {
         const CodecType requestedCodec = activeCodec;
+        Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"H264Encoder::Init codec=" + std::to_wstring(static_cast<int>(activeCodec)));
+        Logger::Instance().Trace("SND-WRK", L"Calling H264Encoder::Init stream=" + std::to_wstring(w->streamIndex) +
+                                            L" codec=" + std::to_wstring(static_cast<int>(activeCodec)));
         if (!h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, activeCodec)) {
             if (activeCodec == CodecType::HEVC10 &&
                 h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
@@ -1558,6 +1609,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
             }
         }
+        Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
     }
 
     auto h264Label = [&]() -> std::wstring {
@@ -1962,6 +2014,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             } else {
                 delta.Reset();
                 gpuDelta.Shutdown();
+                Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"LiveReconfig H264Encoder::Init codec=" + std::to_wstring(static_cast<int>(newCodec)));
+                Logger::Instance().Trace("SND-WRK", L"applyLiveReconfigure stream=" + std::to_wstring(w->streamIndex) +
+                                                    L" newCodec=" + std::to_wstring(static_cast<int>(newCodec)) +
+                                                    L" mbps=" + std::to_wstring(liveBitrateMbps) +
+                                                    L" effFps=" + std::to_wstring(effFps));
                 if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, newCodec)) {
                     activeCodec = newCodec;
                 } else if (newCodec == CodecType::HEVC10 &&
@@ -1979,6 +2036,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 if (activeCodec != newCodec) {
                     notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
                 }
+                Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
                 sentInitialFrame = false;
             }
         } else if (isVideoCodec(activeCodec)) {
@@ -2488,6 +2546,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     }
 
     const bool hadSendFailure = sendFailed.load();
+    Logger::Instance().Trace("SND-WRK", L"Worker loop exited stream=" + std::to_wstring(w->streamIndex) +
+                                        L" hadSendFailure=" + (hadSendFailure ? L"true" : L"false"));
+    Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"stopAsyncSendThread");
     stopAsyncSendThread(hadSendFailure);
 
     if (sock.IsValid() && !hadSendFailure) {
@@ -2499,10 +2560,14 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     videoUdpSock.Close();
     gpuDelta.Shutdown();
     capture.Shutdown();
+    Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"h264.Shutdown");
     h264.Shutdown();
+    Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
+    Logger::Instance().Trace("SND-WRK", L"Worker exited cleanly stream=" + std::to_wstring(w->streamIndex));
 }
 
 void SenderEngine::SignalStop() {
+    Logger::Instance().Trace("SND-ENG", L"SignalStop() called");
     m_stop = true;
     std::lock_guard<std::mutex> wl(m_workersMutex);
     for (auto& w : m_workers) {
@@ -2511,19 +2576,24 @@ void SenderEngine::SignalStop() {
 }
 
 void SenderEngine::Disconnect() {
+    Logger::Instance().Trace("SND-ENG", L"Disconnect() called");
     SignalStop();
     std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
     DisconnectInternal();
 }
 
 void SenderEngine::CleanupSessionResources() {
+    Logger::Instance().SetThreadBreadcrumb("Cleanup", L"Acquiring cleanupMutex");
+    Logger::Instance().Trace("SND-CLN", L"CleanupSessionResources begin");
     std::lock_guard<std::mutex> cleanLock(m_cleanupMutex);
+    Logger::Instance().SetThreadBreadcrumb("Cleanup", L"Stopping Audio/Clipboard/FileTransfer/Sockets");
     m_audioSender.Stop();
     m_clipboard.Stop();
     m_fileTransfer.Stop();
     m_controlSock.Close();
     m_realtimeUdpSock.Close();
     if (m_realtimeUdpThread.joinable()) {
+        Logger::Instance().SetThreadBreadcrumb("Cleanup", L"Joining realtimeUdpThread");
         if (m_realtimeUdpThread.get_id() == std::this_thread::get_id()) {
             m_realtimeUdpThread.detach();
         } else {
@@ -2540,7 +2610,10 @@ void SenderEngine::CleanupSessionResources() {
         toJoin.swap(m_workers);
     }
     for (auto& w : toJoin) {
+        Logger::Instance().SetThreadBreadcrumb("Cleanup", L"Joining StreamWorker stream=" + std::to_wstring(w->streamIndex));
+        Logger::Instance().Trace("SND-CLN", L"Joining StreamWorker " + std::to_wstring(w->streamIndex));
         if (w->thread.joinable()) w->thread.join();
+        Logger::Instance().Trace("SND-CLN", L"Joined StreamWorker " + std::to_wstring(w->streamIndex));
     }
 
     m_usingExternalDisplays = false;
@@ -2550,11 +2623,17 @@ void SenderEngine::CleanupSessionResources() {
     }
 
     if (m_createdVirtualDisplays.exchange(false)) {
+        Logger::Instance().SetThreadBreadcrumb("Cleanup", L"VirtualDisplayCtl::ClearMonitors");
+        Logger::Instance().Trace("SND-CLN", L"Clearing virtual displays via driver");
         VirtualDisplayCtl::ClearMonitors();
     }
+    Logger::Instance().ClearThreadBreadcrumb("Cleanup");
+    Logger::Instance().Trace("SND-CLN", L"CleanupSessionResources done");
 }
 
 void SenderEngine::DisconnectInternal() {
+    Logger::Instance().SetThreadBreadcrumb("Disconnect", L"Stopping session");
+    Logger::Instance().Trace("SND-DSC", L"DisconnectInternal begin");
     m_disconnecting = true;
     m_stop = true;
     m_connected = false;
@@ -2576,6 +2655,7 @@ void SenderEngine::DisconnectInternal() {
         ctrlToJoin = std::move(m_controlThread);
     }
     if (ctrlToJoin.joinable()) {
+        Logger::Instance().SetThreadBreadcrumb("Disconnect", L"Joining ControlThread");
         if (ctrlToJoin.get_id() == std::this_thread::get_id()) {
             ctrlToJoin.detach();
         } else {
@@ -2583,8 +2663,11 @@ void SenderEngine::DisconnectInternal() {
         }
     }
 
+    Logger::Instance().SetThreadBreadcrumb("Disconnect", L"CleanupSessionResources");
     CleanupSessionResources();
     m_disconnecting = false;
+    Logger::Instance().ClearThreadBreadcrumb("Disconnect");
+    Logger::Instance().Trace("SND-DSC", L"DisconnectInternal done");
 
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_status.connected = false;
