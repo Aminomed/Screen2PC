@@ -21,6 +21,8 @@
 #include "../common/ClipboardSync.h"
 #include "../common/FileTransfer.h"
 #include "../common/AudioStream.h"
+#include "../common/NetworkQuality.h"
+#include "../common/WakeOnLan.h"
 #include "DxgiCapture.h"
 
 namespace s2p {
@@ -40,7 +42,11 @@ using PinPromptCallback = std::function<bool(const std::wstring& pcName,
                                            std::string& outPin)>;
 
 using RemoteConnectCallback = std::function<void(const std::string& pcIp, const std::wstring& pcName)>;
-using HudStreamControlCallback = std::function<void(CodecType codec, uint32_t targetFps)>;
+using HudStreamControlCallback = std::function<void(CodecType codec,
+                                                    uint32_t targetFps,
+                                                    uint8_t profileId,
+                                                    uint8_t audioControl,
+                                                    uint8_t dimControl)>;
 
 struct SenderConfig {
     std::string targetIp;
@@ -68,6 +74,8 @@ struct StreamStats {
     double avgEncodeMs = 0.0;
     double avgSendMs = 0.0;
     bool losslessSettleActive = false;
+    double networkJitterMs = 0.0;
+    uint8_t networkQuality = 0;
 };
 
 struct SenderStatus {
@@ -111,6 +119,7 @@ public:
     std::vector<TrustedDeviceEntry> GetTrustedPcs() const;
     bool RemoveTrustedPcByKey(const std::wstring& key);
     bool ClearAllTrustedPcs();
+    bool SendWakeOnLanToTrustedPc(const TrustedDeviceEntry& pc) const;
 
     bool Connect(const SenderConfig& cfg);
     void SignalStop();
@@ -130,6 +139,8 @@ public:
     bool IsAudioEnabled() const { return m_audioEnabled.load(); }
     size_t SendFiles(const std::vector<std::wstring>& paths) { return m_fileTransfer.QueuePaths(paths); }
     void CancelFileTransfer() { m_fileTransfer.CancelCurrent(); }
+    std::vector<FileTransferHistoryItem> GetFileTransferHistory() const { return m_fileTransfer.GetHistory(); }
+    void ClearFileTransferHistory() { m_fileTransfer.ClearHistory(); }
 
 private:
     void DisconnectInternal();

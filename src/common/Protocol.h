@@ -273,9 +273,11 @@ struct ReconfigureStreamPayload {
 };
 
 struct HudStreamControlPayload {
-    uint8_t  codec;            // CodecType, or 0xFF = keep current
-    uint8_t  pad[3];
-    uint32_t targetFps;        // 0 = Auto, 30/60/90/120, or 0xFFFFFFFFu = keep current
+    uint8_t  codec;        // CodecType, or 0xFF = keep current
+    uint8_t  profileId;    // 0 = keep/none, 1 = WorkText, 2 = VideoCinema, 3 = BatteryMobile
+    uint8_t  audioControl; // 0 = keep, 1 = enable, 2 = disable
+    uint8_t  dimControl;   // 0 = keep, 1 = enable, 2 = disable
+    uint32_t targetFps;    // 0 = Auto, 30/60/90/120, or 0xFFFFFFFFu = keep current
 };
 
 struct AudioPacketHeader {
@@ -395,6 +397,8 @@ struct KvmKeyEvent {
 };
 
 #pragma pack(pop)
+
+static_assert(sizeof(HudStreamControlPayload) == 8, "HudStreamControlPayload size must remain 8 bytes");
 
 inline AppVersionTuple CurrentAppVersionTuple() {
     AppVersionTuple t{};

@@ -22,140 +22,138 @@
 #include <vector>
 
 #include "../common/AppIcon.h"
+#include "../common/AudioStream.h"
 #include "../common/Autostart.h"
 #include "../common/ColorProfile.h"
+#include "../common/D2DUi.h"
+#include "../common/DesktopProfiles.h"
+#include "../common/Hotkeys.h"
 #include "../common/KvmInput.h"
 #include "../common/Lang.h"
 #include "../common/Logger.h"
 #include "../common/NetSocket.h"
+#include "../common/NetworkQuality.h"
 #include "../common/Pairing.h"
 #include "../common/UiTheme.h"
 #include "../common/Updater.h"
+#include "../common/WakeOnLan.h"
 #include "ReceiverEngine.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
 
-constexpr UINT WM_TRAYICON          = WM_APP + 10;
-constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 11;
-constexpr UINT WM_UPDATE_DL_DONE    = WM_APP + 12;
-constexpr UINT WM_DISCONNECT_DONE   = WM_APP + 13;
-constexpr UINT WM_PIN_SHOW          = WM_APP + 14;
-constexpr UINT WM_PIN_DISMISS       = WM_APP + 15;
+using s2p::lang::Tr;
+
+constexpr UINT WM_TRAYICON            = WM_APP + 10;
+constexpr UINT WM_UPDATE_CHECK_DONE   = WM_APP + 11;
+constexpr UINT WM_UPDATE_DL_DONE      = WM_APP + 12;
+constexpr UINT WM_DISCONNECT_DONE     = WM_APP + 13;
+constexpr UINT WM_PIN_SHOW            = WM_APP + 14;
+constexpr UINT WM_PIN_DISMISS         = WM_APP + 15;
 constexpr UINT WM_VERSION_MISMATCH    = WM_APP + 16;
 constexpr UINT WM_REMOTE_PROBE_DONE   = WM_APP + 17;
 constexpr UINT WM_REMOTE_CONNECT_DONE = WM_APP + 18;
+constexpr UINT WM_APP_HUD_SYNC        = WM_APP + 19;
 
 constexpr UINT_PTR TIMER_TELEMETRY  = 1;
 constexpr UINT_PTR TIMER_TRAY_RETRY = 2;
 
-constexpr int IDC_INFO_LABEL        = 201;
-constexpr int IDC_CHK_FULLSCR       = 202;
-constexpr int IDC_BTN_DISCONN       = 203;
-constexpr int IDC_STATS_TEXT        = 204;
-constexpr int IDC_BTN_FIREWALL      = 205;
-constexpr int IDC_CHK_CLIPBOARD     = 206;
-constexpr int IDC_BTN_SENDFILE      = 207;
-constexpr int IDC_BTN_OPEN_DL       = 208;
-constexpr int IDC_CHK_KVM           = 209;
-constexpr int IDC_CHK_AUTOSTART     = 210;
-constexpr int IDC_CHK_AUTOUPDATE    = 211;
-constexpr int IDC_BTN_COLORS        = 212;
-constexpr int IDC_BTN_UPDATE        = 213;
-constexpr int IDC_BTN_SENDFOLDER    = 214;
-constexpr int IDC_FILE_PROGRESS     = 215;
-constexpr int IDC_BTN_CANCELFILE    = 216;
-constexpr int IDC_FILE_STATUS       = 217;
-constexpr int IDC_BTN_SHOW_STREAMS  = 218;
-constexpr int IDC_BTN_TRUSTED       = 219;
-constexpr int IDC_LBL_MOUSE_SPEED   = 220;
-constexpr int IDC_TB_MOUSE_SPEED    = 221;
-constexpr int IDC_VAL_MOUSE_SPEED   = 222;
-constexpr int IDC_LBL_SCROLL_SPEED  = 223;
-constexpr int IDC_TB_SCROLL_SPEED   = 224;
-constexpr int IDC_VAL_SCROLL_SPEED  = 225;
-constexpr int IDC_HERO_TITLE        = 226;
-constexpr int IDC_LBL_TELEMETRY     = 227;
-constexpr int IDC_DROP_TITLE        = 228;
-constexpr int IDC_DROP_SUB          = 229;
-constexpr int IDC_CHK_STREAM_HUD    = 230;
-constexpr int IDC_LBL_LANG          = 231;
-constexpr int IDC_LANG_COMBO        = 232;
-constexpr int IDC_LBL_REMOTE_LAPTOP = 233;
-constexpr int IDC_REMOTE_LAPTOP_COMBO = 234;
-constexpr int IDC_BTN_REMOTE_CONNECT  = 235;
-constexpr int IDC_BTN_REMOTE_SCAN     = 236;
-constexpr int IDC_CHK_SMOOTH_VSYNC    = 237;
-constexpr int IDC_CHK_AUDIO           = 238;
-constexpr int IDC_LBL_EDGE_KVM        = 239;
-constexpr int IDC_EDGE_KVM_COMBO      = 243;
-constexpr int IDC_BTN_OPEN_LOG        = 244;
+// D2DUi Control IDs
+constexpr int ID_NAV_BASE           = 100; // 100..104
+constexpr int ID_PROFILE_BASE       = 110; // 111..113
 
-constexpr int IDC_TAB_OVERVIEW      = 240;
-constexpr int IDC_TAB_TRANSFER      = 241;
-constexpr int IDC_TAB_SETTINGS      = 242;
+constexpr int ID_DROP_LAPTOPS       = 120;
+constexpr int ID_BTN_PROBE          = 121;
+constexpr int ID_BTN_REMOTE_CONN    = 122;
+constexpr int ID_BTN_WOL            = 123;
+constexpr int ID_BTN_SHOW_STREAMS   = 124;
+constexpr int ID_BTN_DISCONN        = 125;
 
-constexpr int IDM_SHOW                = 3001;
-constexpr int IDM_EXIT                = 3002;
-constexpr int IDM_CHECK_UPDATE        = 3003;
-constexpr int IDM_SHOW_STREAMS        = 3004;
-constexpr int IDM_OPEN_LOG            = 3005;
-constexpr int IDM_OPEN_LOGDIR         = 3006;
-constexpr int IDM_REMOTE_CONNECT_BASE = 3100;
-constexpr int kMaxTrayRemoteLaptops   = 4;
+constexpr int ID_TOG_AUDIO          = 130;
+constexpr int ID_TOG_AUDIO_MUTE     = 131;
+constexpr int ID_SLD_AUDIO_VOL      = 132;
+constexpr int ID_DROP_AUDIO_DEV     = 133;
+constexpr int ID_TOG_SMOOTH         = 134;
+constexpr int ID_TOG_KVM            = 135;
+constexpr int ID_TOG_FULLSCR        = 136;
 
-// Color calibration window control IDs
-constexpr int IDC_CLR_LBL_MON       = 400;
-constexpr int IDC_CLR_MON_COMBO     = 401;
-constexpr int IDC_CLR_HDR_INFO      = 402;
-constexpr int IDC_CLR_CHK_HDR       = 403;
-constexpr int IDC_CLR_LBL_BASE      = 404; // 404..409 used by slider labels if needed; we use 430+ for safety
-constexpr int IDC_CLR_TB_BRIGHT     = 410;
-constexpr int IDC_CLR_TB_GAMMA      = 411;
-constexpr int IDC_CLR_TB_CONTRAST   = 412;
-constexpr int IDC_CLR_TB_SAT        = 413;
-constexpr int IDC_CLR_TB_RED        = 414;
-constexpr int IDC_CLR_TB_GREEN      = 415;
-constexpr int IDC_CLR_TB_BLUE       = 416;
-constexpr int IDC_CLR_VAL_BRIGHT    = 420;
-constexpr int IDC_CLR_VAL_GAMMA     = 421;
-constexpr int IDC_CLR_VAL_CONTRAST  = 422;
-constexpr int IDC_CLR_VAL_SAT       = 423;
-constexpr int IDC_CLR_VAL_RED       = 424;
-constexpr int IDC_CLR_VAL_GREEN     = 425;
-constexpr int IDC_CLR_VAL_BLUE      = 426;
-constexpr int IDC_CLR_BTN_RESET     = 430;
-constexpr int IDC_CLR_BTN_CLOSE     = 431;
-constexpr int IDC_CLR_NAME_BASE     = 440; // 440..446 slider caption statics
+constexpr int ID_MON_CARD_BASE      = 140; // 140..147
+constexpr int ID_TOG_CLR_HDR        = 150;
+constexpr int ID_SLD_CLR_BRIGHT     = 151;
+constexpr int ID_SLD_CLR_CONTRAST   = 152;
+constexpr int ID_SLD_CLR_GAMMA      = 153;
+constexpr int ID_SLD_CLR_SAT        = 154;
+constexpr int ID_SLD_CLR_RED        = 155;
+constexpr int ID_SLD_CLR_GREEN      = 156;
+constexpr int ID_SLD_CLR_BLUE       = 157;
+constexpr int ID_BTN_CLR_RESET      = 158;
 
-// PIN Popup window control IDs
+constexpr int ID_DROP_ZONE          = 170;
+constexpr int ID_BTN_SENDFILES      = 171;
+constexpr int ID_BTN_SENDFOLDERS    = 172;
+constexpr int ID_BTN_OPENDL         = 173;
+constexpr int ID_BTN_CANCELFILE     = 174;
+constexpr int ID_BTN_CLEAR_HIST     = 175;
+constexpr int ID_BTN_HIST_EXPL_BASE = 180; // 180..199
+
+constexpr int ID_DROP_EDGE_KVM      = 200;
+constexpr int ID_SLD_MOUSE_SPEED    = 201;
+constexpr int ID_SLD_SCROLL_SPEED   = 202;
+constexpr int ID_TOG_CLIPBOARD      = 203;
+constexpr int ID_TOG_HUD_VISIBLE    = 204;
+constexpr int ID_TOG_HUD_AUTOHIDE   = 205;
+constexpr int ID_HOTKEY_ROW_BASE    = 210; // 210..213
+constexpr int ID_BTN_HK_RESET       = 214;
+
+constexpr int ID_DROP_THEME         = 220;
+constexpr int ID_DROP_LANG          = 221;
+constexpr int ID_TOG_AUTOSTART      = 222;
+constexpr int ID_TOG_AUTOUPDATE     = 223;
+constexpr int ID_BTN_UPDATE         = 224;
+constexpr int ID_BTN_FIREWALL       = 225;
+constexpr int ID_BTN_TRUSTED        = 226;
+
+constexpr int ID_BTN_OPEN_LOGDIR    = 240;
+constexpr int ID_BTN_OPEN_LOG       = 241;
+constexpr int ID_BTN_COPY_LOG       = 242;
+
+constexpr int ID_MODAL_BACKDROP     = 300;
+constexpr int ID_MODAL_CLOSE        = 301;
+constexpr int ID_MODAL_CLEAR_ALL    = 302;
+constexpr int ID_MODAL_WOL_BASE     = 310; // 310..339
+constexpr int ID_MODAL_DEL_BASE     = 350; // 350..379
+
+// Non-blocking Pin Popup Win32 controls
 constexpr int IDC_PINP_TITLE        = 601;
 constexpr int IDC_PINP_INFO         = 602;
 constexpr int IDC_PINP_CODE         = 603;
 constexpr int IDC_PINP_CHK_REMEMBER = 604;
 constexpr int IDC_PINP_BTN_REJECT   = 605;
 
-// Trusted devices window control IDs
-constexpr int IDC_TR_INFO           = 701;
-constexpr int IDC_TR_LIST           = 702;
-constexpr int IDC_TR_BTN_REMOVE     = 703;
-constexpr int IDC_TR_BTN_CLEAR      = 704;
-constexpr int IDC_TR_BTN_REFRESH    = 705;
-constexpr int IDC_TR_BTN_CLOSE      = 706;
+// Tray menu IDs
+constexpr int IDM_SHOW                = 3001;
+constexpr int IDM_EXIT                = 3002;
+constexpr int IDM_CHECK_UPDATE        = 3003;
+constexpr int IDM_OPEN_LOG            = 3004;
+constexpr int IDM_OPEN_LOGDIR         = 3005;
+constexpr int IDM_SHOW_STREAMS        = 3006;
+constexpr int IDM_REMOTE_CONNECT_BASE = 3100;
+constexpr int kMaxTrayRemoteLaptops   = 12;
 
-constexpr int kMainBaseW    = 580;
-constexpr int kMainBaseH    = 698;
-constexpr int kColorBaseW   = 472;
-constexpr int kColorBaseH   = 422;
-constexpr int kPinPopBaseW  = 430;
-constexpr int kPinPopBaseH  = 258;
-constexpr int kTrustedBaseW = 590;
-constexpr int kTrustedBaseH = 380;
+constexpr float kDefaultWinW = 940.0f;
+constexpr float kDefaultWinH = 650.0f;
+constexpr float kMinWinW     = 780.0f;
+constexpr float kMinWinH     = 520.0f;
+constexpr int   kPinPopBaseW = 430;
+constexpr int   kPinPopBaseH = 258;
 
 struct UpdateCheckResult {
     s2p::UpdateReleaseInfo info;
@@ -173,30 +171,85 @@ struct VersionMismatchNotice {
     std::wstring message;
 };
 
+struct RemoteConnectDoneMsg {
+    s2p::RemoteConnectTriggerResult result;
+    bool fromTray = false;
+};
+
 s2p::ReceiverEngine* g_engine = nullptr;
 HWND g_hwnd = nullptr;
-HWND g_colorWnd = nullptr;
 HWND g_pinPopupWnd = nullptr;
-HWND g_trustedWnd = nullptr;
-HWND g_tooltip = nullptr;
-
-HFONT g_font = nullptr;
-HFONT g_boldFont = nullptr;
-HFONT g_titleFont = nullptr;
-HFONT g_monoFont = nullptr;
-HFONT g_colorFont = nullptr;
 HFONT g_pinPopFont = nullptr;
 HFONT g_pinPopBigFont = nullptr;
-HFONT g_trustedFont = nullptr;
-UINT g_currentDpi = 96;
+s2p::ui::ThemePalette g_pinTheme;
 
-s2p::ui::ThemePalette g_theme;
-s2p::ui::StatusTone g_heroTone = s2p::ui::StatusTone::Neutral;
-int g_activeTab = 0; // 0 = Uebersicht, 1 = Dateitransfer, 2 = Einstellungen
+s2p::d2d::D2DWindowSurface g_surface;
+s2p::d2d::D2DUiContext g_ui;
 
+int g_activeTab = 0; // 0=Dashboard, 1=Monitore, 2=Transfer, 3=Settings, 4=Diagnostics
+int g_themeMode = 0; // 0=System, 1=Dark, 2=Light
+int g_langMode = 0;  // 0=Auto, 1=DE, 2=EN
+s2p::DesktopProfileId g_activeProfile = s2p::DesktopProfileId::Custom;
+
+// Preferences & Live UI state
+bool g_startFullscreen = true;
+bool g_clipboardEnabled = true;
+bool g_kvmEnabled = true;
+bool g_hudVisible = true;
+bool g_hudAutoHide = false;
+bool g_smoothVSync = false;
+bool g_audioEnabled = true;
+bool g_audioMuted = false;
+uint32_t g_audioVolumePct = 100;
+std::wstring g_audioOutputDeviceId;
+std::vector<s2p::AudioOutputDevice> g_audioDevices;
+s2p::EdgeKvmMode g_edgeKvmMode = s2p::EdgeKvmMode::Off;
+uint32_t g_mouseSpeedPct = 150;
+uint32_t g_scrollSpeedPct = 200;
+bool g_autoUpdate = true;
+bool g_autostart = false;
+
+s2p::ReceiverHotkeys g_hotkeys{};
+int g_recordingHotkeyIdx = -1; // -1 none, 0..3 slot
+
+uint32_t g_selectedColorMon = 0;
+bool g_colorIniDirty = false;
+bool g_audioVolIniDirty = false;
+bool g_kvmSpeedIniDirty = false;
+
+// Trusted laptops / Remote connect
+bool g_trustedModalOpen = false;
+std::vector<s2p::TrustedDeviceEntry> g_trustedCache;
+std::vector<s2p::TrustedDeviceEntry> g_remoteLaptops;
+std::vector<s2p::RemoteLaptopProbeResult> g_remoteProbeCache;
+int g_selectedLaptopIdx = 0;
+std::wstring g_remoteStatusBanner;
+uint64_t g_remoteStatusUntilMs = 0;
+
+// Dropdown anchors recorded per render
+D2D1_RECT_F g_rcDropLaptops{};
+D2D1_RECT_F g_rcDropAudioDev{};
+D2D1_RECT_F g_rcDropEdgeKvm{};
+D2D1_RECT_F g_rcDropTheme{};
+D2D1_RECT_F g_rcDropLang{};
+
+// Sparklines history
+std::vector<float> g_histFps(36, 0.0f);
+std::vector<float> g_histMbps(36, 0.0f);
+std::vector<float> g_histDecMs(36, 0.0f);
+std::vector<float> g_histJitterMs(36, 0.0f);
+uint64_t g_lastSparkSampleMs = 0;
+
+// Toast
+std::wstring g_toastMsg;
+uint64_t g_toastUntilMs = 0;
+bool g_toastError = false;
+
+// Tray & async workers
 NOTIFYICONDATAW g_nid{};
 bool g_trayIconAdded = false;
 int g_trayRetryCount = 0;
+std::wstring g_lastTrayTip;
 UINT g_wmShowExisting = 0;
 UINT g_wmTaskbarCreated = 0;
 
@@ -211,134 +264,12 @@ std::atomic<bool> g_remoteProbeBusy{false};
 std::atomic<bool> g_remoteConnectBusy{false};
 bool g_promptOpen = false;
 bool g_verPromptOpen = false;
-ULONGLONG g_lastVerPromptTick = 0;
+uint64_t g_lastVerPromptTick = 0;
 s2p::UpdateReleaseInfo g_pendingUpdate{};
 
-struct RemoteConnectDoneMsg {
-    s2p::RemoteConnectTriggerResult result;
-    bool fromTray = false;
-};
-
-uint32_t g_selectedColorMonitor = UINT32_MAX;
-bool g_colorPopulating = false;
-
 std::shared_ptr<s2p::PinPopupSession> g_activePinSession;
-std::vector<s2p::TrustedDeviceEntry> g_trustedCache;
-std::vector<s2p::TrustedDeviceEntry> g_remoteLaptops;
-std::vector<s2p::RemoteLaptopProbeResult> g_remoteProbeCache;
-std::wstring g_remoteStatusBanner;
-ULONGLONG g_remoteStatusUntilMs = 0;
 bool g_lastSessionActiveUi = false;
 uint32_t g_lastNotifiedBatchId = 0;
-
-bool IsToggleChecked(HWND hwnd, int id) {
-    HWND c = GetDlgItem(hwnd, id);
-    return c && (GetWindowLongPtrW(c, GWLP_USERDATA) != 0);
-}
-
-void SetToggleChecked(HWND hwnd, int id, bool checked) {
-    HWND c = GetDlgItem(hwnd, id);
-    if (!c) return;
-    SetWindowLongPtrW(c, GWLP_USERDATA, checked ? 1 : 0);
-    InvalidateRect(c, nullptr, FALSE);
-}
-
-bool ToggleSwitch(HWND hwnd, int id) {
-    bool next = !IsToggleChecked(hwnd, id);
-    SetToggleChecked(hwnd, id, next);
-    return next;
-}
-
-bool IsReceiverCardControlId(int id) {
-    switch (id) {
-    case IDC_HERO_TITLE:
-    case IDC_INFO_LABEL:
-    case IDC_LBL_REMOTE_LAPTOP:
-    case IDC_LBL_MOUSE_SPEED:
-    case IDC_VAL_MOUSE_SPEED:
-    case IDC_LBL_SCROLL_SPEED:
-    case IDC_VAL_SCROLL_SPEED:
-    case IDC_TB_MOUSE_SPEED:
-    case IDC_TB_SCROLL_SPEED:
-    case IDC_LBL_TELEMETRY:
-    case IDC_DROP_TITLE:
-    case IDC_DROP_SUB:
-    case IDC_FILE_STATUS:
-    case IDC_LBL_EDGE_KVM:
-    case IDC_LBL_LANG:
-        return true;
-    default:
-        return false;
-    }
-}
-
-void ApplyReceiverTabVisibility(HWND hwnd) {
-    auto vis = [&](int id, bool show) {
-        HWND c = GetDlgItem(hwnd, id);
-        if (c) ShowWindow(c, show ? SW_SHOW : SW_HIDE);
-    };
-    const bool t0 = (g_activeTab == 0);
-    const bool t1 = (g_activeTab == 1);
-    const bool t2 = (g_activeTab == 2);
-
-    vis(IDC_LBL_REMOTE_LAPTOP, t0);
-    vis(IDC_REMOTE_LAPTOP_COMBO, t0);
-    vis(IDC_BTN_REMOTE_CONNECT, t0);
-    vis(IDC_BTN_REMOTE_SCAN, t0);
-    vis(IDC_CHK_FULLSCR, t0);
-    vis(IDC_CHK_CLIPBOARD, t0);
-    vis(IDC_CHK_KVM, t0);
-    vis(IDC_LBL_MOUSE_SPEED, t0);
-    vis(IDC_TB_MOUSE_SPEED, t0);
-    vis(IDC_VAL_MOUSE_SPEED, t0);
-    vis(IDC_LBL_SCROLL_SPEED, t0);
-    vis(IDC_TB_SCROLL_SPEED, t0);
-    vis(IDC_VAL_SCROLL_SPEED, t0);
-    vis(IDC_LBL_TELEMETRY, t0);
-    vis(IDC_STATS_TEXT, t0);
-
-    vis(IDC_DROP_TITLE, t1);
-    vis(IDC_DROP_SUB, t1);
-    vis(IDC_BTN_SENDFILE, t1);
-    vis(IDC_BTN_SENDFOLDER, t1);
-    vis(IDC_BTN_OPEN_DL, t1);
-    vis(IDC_FILE_PROGRESS, t1);
-    vis(IDC_BTN_CANCELFILE, t1);
-    vis(IDC_FILE_STATUS, t1);
-
-    vis(IDC_CHK_AUTOSTART, t2);
-    vis(IDC_CHK_AUTOUPDATE, t2);
-    vis(IDC_CHK_STREAM_HUD, t2);
-    vis(IDC_CHK_SMOOTH_VSYNC, t2);
-    vis(IDC_CHK_AUDIO, t2);
-    vis(IDC_LBL_EDGE_KVM, t2);
-    vis(IDC_EDGE_KVM_COMBO, t2);
-    vis(IDC_LBL_LANG, t2);
-    vis(IDC_LANG_COMBO, t2);
-    vis(IDC_BTN_COLORS, t2);
-    vis(IDC_BTN_TRUSTED, t2);
-    vis(IDC_BTN_FIREWALL, t2);
-    vis(IDC_BTN_OPEN_LOG, t2);
-    vis(IDC_BTN_UPDATE, t2);
-
-    InvalidateRect(GetDlgItem(hwnd, IDC_TAB_OVERVIEW), nullptr, FALSE);
-    InvalidateRect(GetDlgItem(hwnd, IDC_TAB_TRANSFER), nullptr, FALSE);
-    InvalidateRect(GetDlgItem(hwnd, IDC_TAB_SETTINGS), nullptr, FALSE);
-    InvalidateRect(hwnd, nullptr, TRUE);
-}
-
-void ApplyReceiverTheme(HWND hwnd, bool dark) {
-    g_theme.Init(dark);
-    s2p::ui::ApplyWindowTheme(hwnd, dark);
-    s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_REMOTE_LAPTOP_COMBO), dark, L"DarkMode_CFD");
-    s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_EDGE_KVM_COMBO), dark, L"DarkMode_CFD");
-    s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_LANG_COMBO), dark, L"DarkMode_CFD");
-    s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_STATS_TEXT), dark);
-    if (g_colorWnd && IsWindow(g_colorWnd)) s2p::ui::ApplyWindowTheme(g_colorWnd, dark);
-    if (g_pinPopupWnd && IsWindow(g_pinPopupWnd)) s2p::ui::ApplyWindowTheme(g_pinPopupWnd, dark);
-    if (g_trustedWnd && IsWindow(g_trustedWnd)) s2p::ui::ApplyWindowTheme(g_trustedWnd, dark);
-    InvalidateRect(hwnd, nullptr, TRUE);
-}
 
 int DpiScale(int px96, UINT dpi) {
     return MulDiv(px96, static_cast<int>(dpi), 96);
@@ -350,6 +281,12 @@ UINT GetWindowDpiSafe(HWND hwnd) {
         if (d >= 72) return d;
     }
     return 96;
+}
+
+bool ResolveDarkTheme() {
+    if (g_themeMode == 1) return true;
+    if (g_themeMode == 2) return false;
+    return s2p::ui::IsSystemDarkMode();
 }
 
 std::wstring GetReceiverIniPath() {
@@ -377,11 +314,57 @@ void SaveUintPref(const wchar_t* key, uint32_t val) {
     WritePrivateProfileStringW(L"Receiver", key, std::to_wstring(val).c_str(), GetReceiverIniPath().c_str());
 }
 
-std::wstring DefaultUpdateButtonText() {
-    if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
-        return L"Update verfuegbar: v" + s2p::FormatAppVersion(g_pendingUpdate.version);
+std::wstring LoadStrPref(const wchar_t* key, const wchar_t* defVal = L"") {
+    wchar_t buf[512]{};
+    GetPrivateProfileStringW(L"Receiver", key, defVal, buf, _countof(buf), GetReceiverIniPath().c_str());
+    return std::wstring(buf);
+}
+
+void SaveStrPref(const wchar_t* key, const std::wstring& val) {
+    WritePrivateProfileStringW(L"Receiver", key, val.c_str(), GetReceiverIniPath().c_str());
+}
+
+void ShowToast(const std::wstring& msg, bool isError = false, uint64_t durationMs = 3400) {
+    g_toastMsg = msg;
+    g_toastError = isError;
+    g_toastUntilMs = GetTickCount64() + durationMs;
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+void PushSample(std::vector<float>& vec, float val) {
+    if (vec.empty()) return;
+    for (size_t i = 1; i < vec.size(); ++i) {
+        vec[i - 1] = vec[i];
     }
-    return L"Nach Updates suchen (v" + s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L")";
+    vec.back() = val;
+}
+
+std::wstring FormatBytesHuman(uint64_t bytes) {
+    std::wostringstream ss;
+    ss << std::fixed;
+    if (bytes >= (1024ULL * 1024ULL * 1024ULL)) {
+        ss << std::setprecision(2) << (static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)) << L" GB";
+    } else if (bytes >= (1024ULL * 1024ULL)) {
+        ss << std::setprecision(1) << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << L" MB";
+    } else if (bytes >= 1024ULL) {
+        ss << std::setprecision(0) << (static_cast<double>(bytes) / 1024.0) << L" KB";
+    } else {
+        ss << bytes << L" B";
+    }
+    return ss.str();
+}
+
+void RefreshAudioDeviceList() {
+    g_audioDevices = s2p::EnumerateAudioOutputDevices();
+}
+
+void OpenFirewallPortsElevated() {
+    const wchar_t* cmdArgs =
+        L"/c netsh advfirewall firewall delete rule name=\"Screen2PC\" >nul 2>&1 & "
+        L"netsh advfirewall firewall delete rule name=\"Screen2PC Discovery\" >nul 2>&1 & "
+        L"netsh advfirewall firewall add rule name=\"Screen2PC\" dir=in action=allow protocol=TCP localport=48211-48215 & "
+        L"netsh advfirewall firewall add rule name=\"Screen2PC Discovery\" dir=in action=allow protocol=UDP localport=48210,48215,48216,48217,48219";
+    ShellExecuteW(g_hwnd, L"runas", L"cmd.exe", cmdArgs, nullptr, SW_HIDE);
 }
 
 bool AddTrayIcon(HWND hwnd) {
@@ -391,7 +374,7 @@ bool AddTrayIcon(HWND hwnd) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = s2p::LoadAppSmallIcon(GetModuleHandleW(nullptr));
-    wcscpy_s(g_nid.szTip, L"Screen2PC Receiver (PC)");
+    wcscpy_s(g_nid.szTip, L"Screen2PC Receiver (Gaming PC)");
     if (g_trayIconAdded && Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
         return true;
     }
@@ -399,77 +382,21 @@ bool AddTrayIcon(HWND hwnd) {
     return g_trayIconAdded;
 }
 
-void RefreshRemoteLaptopCombo(HWND hwnd) {
-    if (!hwnd || !g_engine) return;
-    HWND cb = GetDlgItem(hwnd, IDC_REMOTE_LAPTOP_COMBO);
-    if (!cb) return;
-
-    std::wstring prevKey;
-    LRESULT prevSel = SendMessageW(cb, CB_GETCURSEL, 0, 0);
-    if (prevSel >= 0 && static_cast<size_t>(prevSel) < g_remoteLaptops.size()) {
-        prevKey = g_remoteLaptops[prevSel].key;
-    }
-
+void RefreshRemoteLaptopList() {
+    if (!g_engine) return;
     g_remoteLaptops = g_engine->GetTrustedDevices();
-    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
-
-    using s2p::lang::Tr;
-    if (g_remoteLaptops.empty()) {
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
-            Tr(L"Noch kein gekoppelter Laptop", L"No paired laptop yet")));
-        SendMessageW(cb, CB_SETCURSEL, 0, 0);
-        s2p::ui::EnableDlgItemIfChanged(hwnd, IDC_BTN_REMOTE_CONNECT, FALSE);
-        return;
+    if (g_selectedLaptopIdx >= static_cast<int>(g_remoteLaptops.size())) {
+        g_selectedLaptopIdx = g_remoteLaptops.empty() ? -1 : 0;
     }
-
-    int restoreIdx = 0;
-    for (size_t i = 0; i < g_remoteLaptops.size(); ++i) {
-        const auto& dev = g_remoteLaptops[i];
-        if (!prevKey.empty() && _wcsicmp(dev.key.c_str(), prevKey.c_str()) == 0) {
-            restoreIdx = static_cast<int>(i);
-        }
-
-        const s2p::RemoteLaptopProbeResult* match = nullptr;
-        for (const auto& p : g_remoteProbeCache) {
-            if ((!dev.deviceIdHex.empty() && !p.deviceIdHex.empty() &&
-                 _wcsicmp(dev.deviceIdHex.c_str(), p.deviceIdHex.c_str()) == 0) ||
-                (!dev.macStr.empty() && !p.macStr.empty() &&
-                 _wcsicmp(dev.macStr.c_str(), p.macStr.c_str()) == 0) ||
-                (!dev.lastIp.empty() && _wcsicmp(dev.lastIp.c_str(), s2p::Utf8ToWide(p.ip).c_str()) == 0)) {
-                match = &p;
-                break;
-            }
-        }
-
-        std::wstring label = dev.name.empty() ? L"Laptop" : dev.name;
-        if (match) {
-            if (match->isConnected) {
-                label += Tr(L" [Verbunden]", L" [Connected]");
-            } else if (!match->allowRemoteConnect) {
-                label += Tr(L" [Online - Fernstart aus]", L" [Online - Remote off]");
-            } else if (!match->isTrusted) {
-                label += Tr(L" [Online - nicht freigegeben]", L" [Online - not trusted]");
-            } else {
-                label += L" [Online]";
-            }
-        } else if (!dev.lastIp.empty()) {
-            label += L" (" + dev.lastIp + L")";
-        }
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+    if (g_selectedLaptopIdx < 0 && !g_remoteLaptops.empty()) {
+        g_selectedLaptopIdx = 0;
     }
-    SendMessageW(cb, CB_SETCURSEL, restoreIdx, 0);
-
-    bool sessActive = g_engine->GetStatus().sessionActive;
-    s2p::ui::EnableDlgItemIfChanged(hwnd, IDC_BTN_REMOTE_CONNECT,
-        (!sessActive && !g_remoteConnectBusy.load()) ? TRUE : FALSE);
 }
 
 void StartAsyncRemoteProbe() {
     if (g_closing.load() || !g_engine) return;
     if (g_remoteProbeBusy.exchange(true)) return;
-    if (g_hwnd) {
-        s2p::ui::EnableDlgItemIfChanged(g_hwnd, IDC_BTN_REMOTE_SCAN, FALSE);
-    }
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     if (g_remoteProbeThread.joinable()) g_remoteProbeThread.join();
     g_remoteProbeThread = std::thread([]() {
         auto* found = new std::vector<s2p::RemoteLaptopProbeResult>(g_engine->ProbeRemoteLaptops(650));
@@ -487,14 +414,10 @@ void StartAsyncRemoteConnect(const s2p::TrustedDeviceEntry& laptop, bool fromTra
     if (g_engine->GetStatus().sessionActive) return;
     if (g_remoteConnectBusy.exchange(true)) return;
 
-    using s2p::lang::Tr;
     g_remoteStatusBanner = Tr(L"Sende Verbindungsanfrage an ", L"Sending connect request to ") +
                            (laptop.name.empty() ? L"Laptop" : laptop.name) + L"...";
     g_remoteStatusUntilMs = GetTickCount64() + 8000;
-    if (g_hwnd) {
-        s2p::ui::EnableDlgItemIfChanged(g_hwnd, IDC_BTN_REMOTE_CONNECT, FALSE);
-        s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_BTN_REMOTE_CONNECT, Tr(L"Anfrage...", L"Connecting..."));
-    }
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 
     if (g_remoteConnectThread.joinable()) g_remoteConnectThread.join();
     g_remoteConnectThread = std::thread([laptop, fromTray]() {
@@ -510,333 +433,158 @@ void StartAsyncRemoteConnect(const s2p::TrustedDeviceEntry& laptop, bool fromTra
     });
 }
 
-// ============================================================================
-// Color & HDR Calibration Window
-// ============================================================================
+void StartAsyncUpdateCheck(bool userInitiated) {
+    if (g_closing.load() || g_updateBusy.exchange(true)) return;
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    if (g_updateThread.joinable()) g_updateThread.join();
+    g_updateThread = std::thread([userInitiated]() {
+        auto* res = new UpdateCheckResult{};
+        res->info = s2p::CheckForGitHubUpdate();
+        res->userInitiated = userInitiated;
+        if (!g_closing.load() && g_hwnd) {
+            PostMessageW(g_hwnd, WM_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(res));
+        } else {
+            delete res;
+            g_updateBusy = false;
+        }
+    });
+}
 
-void UpdateSliderValueLabel(HWND colorHwnd, int tbId, int valPos) {
-    int lblId = tbId + 10; // 410..416 -> 420..426
-    std::wostringstream ss;
-    if (tbId == IDC_CLR_TB_GAMMA) {
-        ss << std::fixed << std::setprecision(2) << (static_cast<double>(valPos) / 100.0);
+void PromptAndApplyUpdate(HWND hwnd, const s2p::UpdateReleaseInfo& info) {
+    if (!info.valid || !info.updateAvailable || g_promptOpen || g_closing.load()) return;
+    g_promptOpen = true;
+
+    std::wostringstream msg;
+    msg << Tr(L"Es ist ein neues Screen2PC-Update auf GitHub verfügbar!\r\n\r\nInstallierte Version: v",
+              L"A new Screen2PC update is available on GitHub!\r\n\r\nInstalled version: v")
+        << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"\r\n"
+        << Tr(L"Neue Version:         v", L"New version:          v") << s2p::FormatAppVersion(info.version)
+        << L" (" << info.tagName << L")\r\n\r\n"
+        << Tr(L"Möchtest du das Update jetzt automatisch herunterladen, entpacken und installieren?",
+              L"Download, extract and install the update automatically now?");
+
+    int ans = MessageBoxW(hwnd, msg.str().c_str(), Tr(L"Screen2PC Update verfügbar", L"Screen2PC Update Available"),
+                          MB_YESNO | MB_ICONINFORMATION);
+    g_promptOpen = false;
+    if (ans != IDYES || g_closing.load()) return;
+    if (g_updateBusy.exchange(true)) return;
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+
+    if (g_updateThread.joinable()) g_updateThread.join();
+    s2p::UpdateReleaseInfo copyInfo = info;
+    g_updateThread = std::thread([copyInfo]() {
+        auto* dlRes = new UpdateDownloadResult{};
+        dlRes->ok = s2p::DownloadAndLaunchSelfUpdate(copyInfo, false, false, dlRes->error);
+        if (!g_closing.load() && g_hwnd) {
+            PostMessageW(g_hwnd, WM_UPDATE_DL_DONE, 0, reinterpret_cast<LPARAM>(dlRes));
+        } else {
+            delete dlRes;
+            g_updateBusy = false;
+        }
+    });
+}
+
+std::vector<std::wstring> PickFilesDialog(HWND owner) {
+    std::vector<wchar_t> buf(32768, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Alle Dateien (*.*)\0*.*\0\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.lpstrTitle = Tr(L"Dateien an Laptop senden", L"Send files to Laptop");
+    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    std::vector<std::wstring> out;
+    if (!GetOpenFileNameW(&ofn)) return out;
+
+    const wchar_t* p = buf.data();
+    std::wstring first = p;
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        out.push_back(first);
     } else {
-        ss << valPos << L" %";
-    }
-    SetDlgItemTextW(colorHwnd, lblId, ss.str().c_str());
-}
-
-std::wstring FormatColorMonitorLabel(uint32_t idx, const s2p::ReceiverStatus& st) {
-    std::wostringstream ss;
-    ss << L"Monitor #" << (idx + 1);
-    if (idx < st.localMonitors.size()) {
-        const auto& m = st.localMonitors[idx];
-        ss << L" (" << m.width << L"x" << m.height << L"@" << m.refreshHz << L"Hz)";
-    }
-    if (idx < st.localMonitorHdr.size() && st.localMonitorHdr[idx].isHdr) {
-        int nits = static_cast<int>(std::lround(st.localMonitorHdr[idx].sdrWhiteScale * 80.0f));
-        ss << L" [HDR - " << nits << L" Nits]";
-    } else {
-        ss << L" [SDR]";
-    }
-    return ss.str();
-}
-
-void PopulateColorDialog() {
-    if (!g_colorWnd || !g_engine) return;
-    g_colorPopulating = true;
-
-    auto st = g_engine->GetStatus();
-    uint32_t monCount = static_cast<uint32_t>(std::max<size_t>(1, std::min<size_t>(st.localMonitors.size(), s2p::kMaxMonitors)));
-
-    if (g_selectedColorMonitor == UINT32_MAX || g_selectedColorMonitor >= monCount) {
-        g_selectedColorMonitor = 0;
-        for (uint32_t i = 0; i < st.localMonitorHdr.size() && i < monCount; ++i) {
-            if (st.localMonitorHdr[i].isHdr) {
-                g_selectedColorMonitor = i;
-                break;
-            }
+        while (*p != L'\0') {
+            std::wstring name = p;
+            out.push_back(first + L"\\" + name);
+            p += name.size() + 1;
         }
     }
-
-    HWND cb = GetDlgItem(g_colorWnd, IDC_CLR_MON_COMBO);
-    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
-    for (uint32_t i = 0; i < monCount; ++i) {
-        std::wstring lbl = FormatColorMonitorLabel(i, st);
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
-    }
-    SendMessageW(cb, CB_SETCURSEL, g_selectedColorMonitor, 0);
-
-    bool isHdrMon = (g_selectedColorMonitor < st.localMonitorHdr.size()) && st.localMonitorHdr[g_selectedColorMonitor].isHdr;
-    std::wostringstream info;
-    if (isHdrMon) {
-        int nits = static_cast<int>(std::lround(st.localMonitorHdr[g_selectedColorMonitor].sdrWhiteScale * 80.0f));
-        info << L"Erkannt: Windows HDR aktiv (SDR-Weisslevel: " << nits
-             << L" Nits). scRGB 16-Bit + Gamma 2.2 gleicht Farben exakt an SDR-Monitore an.";
-    } else {
-        info << L"Erkannt: Standard-SDR-Monitor. Empfehlung: Standardwerte belassen oder dezent nachjustieren.";
-    }
-    SetDlgItemTextW(g_colorWnd, IDC_CLR_HDR_INFO, info.str().c_str());
-
-    s2p::MonitorColorConfig cfg = g_engine->GetMonitorColorConfig(g_selectedColorMonitor);
-    s2p::ClampColorConfig(cfg);
-
-    SendDlgItemMessageW(g_colorWnd, IDC_CLR_CHK_HDR, BM_SETCHECK,
-                        cfg.hdrOutputEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    auto setTb = [&](int tbId, int val) {
-        SendDlgItemMessageW(g_colorWnd, tbId, TBM_SETPOS, TRUE, val);
-        UpdateSliderValueLabel(g_colorWnd, tbId, val);
-    };
-    setTb(IDC_CLR_TB_BRIGHT,   static_cast<int>(std::lround(cfg.brightnessPct)));
-    setTb(IDC_CLR_TB_GAMMA,    static_cast<int>(std::lround(cfg.gamma * 100.0f)));
-    setTb(IDC_CLR_TB_CONTRAST, static_cast<int>(std::lround(cfg.contrastPct)));
-    setTb(IDC_CLR_TB_SAT,      static_cast<int>(std::lround(cfg.saturationPct)));
-    setTb(IDC_CLR_TB_RED,      static_cast<int>(std::lround(cfg.redGainPct)));
-    setTb(IDC_CLR_TB_GREEN,    static_cast<int>(std::lround(cfg.greenGainPct)));
-    setTb(IDC_CLR_TB_BLUE,     static_cast<int>(std::lround(cfg.blueGainPct)));
-
-    g_colorPopulating = false;
+    return out;
 }
 
-s2p::MonitorColorConfig ReadColorDialogValues() {
-    s2p::MonitorColorConfig cfg{};
-    if (!g_colorWnd) return cfg;
-    cfg.hdrOutputEnabled = SendDlgItemMessageW(g_colorWnd, IDC_CLR_CHK_HDR, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    cfg.brightnessPct    = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_BRIGHT, TBM_GETPOS, 0, 0));
-    cfg.gamma            = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_GAMMA, TBM_GETPOS, 0, 0)) / 100.0f;
-    cfg.contrastPct      = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_CONTRAST, TBM_GETPOS, 0, 0));
-    cfg.saturationPct    = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_SAT, TBM_GETPOS, 0, 0));
-    cfg.redGainPct       = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_RED, TBM_GETPOS, 0, 0));
-    cfg.greenGainPct     = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_GREEN, TBM_GETPOS, 0, 0));
-    cfg.blueGainPct      = static_cast<float>(SendDlgItemMessageW(g_colorWnd, IDC_CLR_TB_BLUE, TBM_GETPOS, 0, 0));
-    s2p::ClampColorConfig(cfg);
-    return cfg;
-}
+std::vector<std::wstring> PickFoldersDialog(HWND owner) {
+    std::vector<std::wstring> out;
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+    if (FAILED(hr) || !dlg) return out;
 
-void LayoutColorControls(HWND hwnd, UINT dpi) {
-    if (g_colorFont) DeleteObject(g_colorFont);
-    g_colorFont = CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    auto mv = [&](int id, int x, int y, int w, int h) {
-        HWND c = GetDlgItem(hwnd, id);
-        if (!c) return;
-        MoveWindow(c, DpiScale(x, dpi), DpiScale(y, dpi), DpiScale(w, dpi), DpiScale(h, dpi), TRUE);
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_colorFont), TRUE);
-    };
-
-    mv(IDC_CLR_LBL_MON,   16, 16,  90,  20);
-    mv(IDC_CLR_MON_COMBO,112, 12, 344, 160);
-    mv(IDC_CLR_HDR_INFO,  16, 44, 440,  34);
-    mv(IDC_CLR_CHK_HDR,   16, 84, 440,  22);
-
-    int y = 116;
-    for (int i = 0; i < 7; ++i) {
-        mv(IDC_CLR_NAME_BASE + i, 16,  y + 4, 108, 20);
-        mv(IDC_CLR_TB_BRIGHT + i, 126, y,     260, 28);
-        mv(IDC_CLR_VAL_BRIGHT + i,392, y + 4,  62, 20);
-        y += 34;
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
     }
-
-    mv(IDC_CLR_BTN_RESET, 16,  y + 10, 240, 30);
-    mv(IDC_CLR_BTN_CLOSE, 336, y + 10, 120, 30);
-}
-
-LRESULT CALLBACK ColorWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE: {
-        auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
-            return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                                   0, 0, 10, 10, hwnd,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                   GetModuleHandleW(nullptr), nullptr);
-        };
-
-        addCtrl(L"STATIC", L"PC-Monitor:", 0, IDC_CLR_LBL_MON);
-        addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_CLR_MON_COMBO);
-        addCtrl(L"STATIC", L"", 0, IDC_CLR_HDR_INFO);
-
-        addCtrl(L"BUTTON", L"HDR scRGB-Ausgabe && Gamma-2.2-Korrektur (empfohlen fuer HDR)",
-                BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CLR_CHK_HDR);
-
-        struct SliderRow {
-            int tbId;
-            int lblId;
-            const wchar_t* name;
-            int minV;
-            int maxV;
-            int ticFreq;
-        };
-        const SliderRow rows[] = {
-            { IDC_CLR_TB_BRIGHT,   IDC_CLR_VAL_BRIGHT,   L"Helligkeit:",  50, 200, 15 },
-            { IDC_CLR_TB_GAMMA,    IDC_CLR_VAL_GAMMA,    L"Gamma (EOTF):",160, 280, 10 },
-            { IDC_CLR_TB_CONTRAST, IDC_CLR_VAL_CONTRAST, L"Kontrast:",    60, 140, 10 },
-            { IDC_CLR_TB_SAT,      IDC_CLR_VAL_SAT,      L"Saettigung:",  50, 160, 10 },
-            { IDC_CLR_TB_RED,      IDC_CLR_VAL_RED,      L"Rot-Anteil:",  70, 130, 10 },
-            { IDC_CLR_TB_GREEN,    IDC_CLR_VAL_GREEN,    L"Gruen-Anteil:",70, 130, 10 },
-            { IDC_CLR_TB_BLUE,     IDC_CLR_VAL_BLUE,     L"Blau-Anteil:", 70, 130, 10 },
-        };
-
-        for (int i = 0; i < 7; ++i) {
-            const auto& r = rows[i];
-            addCtrl(L"STATIC", r.name, 0, IDC_CLR_NAME_BASE + i);
-            HWND tb = addCtrl(TRACKBAR_CLASSW, L"", TBS_AUTOTICKS | WS_TABSTOP, r.tbId);
-            SendMessageW(tb, TBM_SETRANGE, FALSE, MAKELONG(r.minV, r.maxV));
-            SendMessageW(tb, TBM_SETTICFREQ, r.ticFreq, 0);
-            addCtrl(L"STATIC", L"100 %", SS_RIGHT, r.lblId);
-        }
-
-        addCtrl(L"BUTTON", L"Standardwerte wiederherstellen", BS_PUSHBUTTON | WS_TABSTOP, IDC_CLR_BTN_RESET);
-        addCtrl(L"BUTTON", L"Schliessen", BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_CLR_BTN_CLOSE);
-
-        LayoutColorControls(hwnd, GetWindowDpiSafe(hwnd));
-        s2p::ui::ApplyWindowTheme(hwnd, g_theme.dark);
-        s2p::ui::ApplyChildTheme(GetDlgItem(hwnd, IDC_CLR_MON_COMBO), g_theme.dark, L"DarkMode_CFD");
-        return 0;
-    }
-
-    case WM_ERASEBKGND: {
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        if (g_theme.brushWindow) {
-            FillRect(reinterpret_cast<HDC>(wp), &rc, g_theme.brushWindow);
-            return 1;
-        }
-        break;
-    }
-
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORDLG:
-        return s2p::ui::HandleCtlColor(msg, wp, g_theme, false);
-
-    case WM_DPICHANGED: {
-        RECT* suggested = reinterpret_cast<RECT*>(lp);
-        if (suggested) {
-            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left,
-                         suggested->bottom - suggested->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        LayoutColorControls(hwnd, HIWORD(wp));
-        return 0;
-    }
-
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case IDC_CLR_MON_COMBO:
-            if (HIWORD(wp) == CBN_SELCHANGE) {
-                LRESULT idx = SendDlgItemMessageW(hwnd, IDC_CLR_MON_COMBO, CB_GETCURSEL, 0, 0);
-                if (idx >= 0) {
-                    g_selectedColorMonitor = static_cast<uint32_t>(idx);
-                    PopulateColorDialog();
+    dlg->SetTitle(Tr(L"Ordner (inkl. Unterordner) an Laptop senden", L"Send folders (incl. subfolders) to Laptop"));
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItemArray* items = nullptr;
+        if (SUCCEEDED(dlg->GetResults(&items)) && items) {
+            DWORD count = 0;
+            items->GetCount(&count);
+            for (DWORD i = 0; i < count; ++i) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(items->GetItemAt(i, &item)) && item) {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                        out.emplace_back(path);
+                        CoTaskMemFree(path);
+                    }
+                    item->Release();
                 }
             }
-            return 0;
-        case IDC_CLR_CHK_HDR:
-            if (!g_colorPopulating && g_engine) {
-                auto cfg = ReadColorDialogValues();
-                g_engine->SetMonitorColorConfig(g_selectedColorMonitor, cfg);
-                s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMonitor, cfg);
-            }
-            return 0;
-        case IDC_CLR_BTN_RESET:
-            if (g_engine) {
-                s2p::MonitorColorConfig def{};
-                g_engine->SetMonitorColorConfig(g_selectedColorMonitor, def);
-                s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMonitor, def);
-                PopulateColorDialog();
-            }
-            return 0;
-        case IDC_CLR_BTN_CLOSE:
-            DestroyWindow(hwnd);
-            return 0;
+            items->Release();
         }
-        break;
-
-    case WM_HSCROLL: {
-        if (g_colorPopulating || !g_engine || !lp) break;
-        HWND tb = reinterpret_cast<HWND>(lp);
-        int id = GetDlgCtrlID(tb);
-        if (id >= IDC_CLR_TB_BRIGHT && id <= IDC_CLR_TB_BLUE) {
-            int pos = static_cast<int>(SendMessageW(tb, TBM_GETPOS, 0, 0));
-            UpdateSliderValueLabel(hwnd, id, pos);
-            auto cfg = ReadColorDialogValues();
-            g_engine->SetMonitorColorConfig(g_selectedColorMonitor, cfg);
-            if (LOWORD(wp) != TB_THUMBTRACK) {
-                s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMonitor, cfg);
-            }
-        }
-        return 0;
     }
-
-    case WM_CLOSE:
-        if (g_engine && g_selectedColorMonitor < s2p::kMaxMonitors) {
-            s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMonitor, ReadColorDialogValues());
-        }
-        DestroyWindow(hwnd);
-        return 0;
-
-    case WM_DESTROY:
-        if (g_engine && g_selectedColorMonitor < s2p::kMaxMonitors) {
-            s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMonitor,
-                                           g_engine->GetMonitorColorConfig(g_selectedColorMonitor));
-        }
-        if (g_colorFont) { DeleteObject(g_colorFont); g_colorFont = nullptr; }
-        g_colorWnd = nullptr;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    dlg->Release();
+    return out;
 }
 
-void OpenColorSettingsWindow(HWND parent) {
-    if (g_engine) {
-        g_engine->RefreshLocalMonitorInfo();
-    }
-    if (g_colorWnd && IsWindow(g_colorWnd)) {
-        PopulateColorDialog();
-        ShowWindow(g_colorWnd, SW_SHOW);
-        SetForegroundWindow(g_colorWnd);
-        return;
-    }
+void ShowMainWindow(HWND hwnd) {
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
 
-    static bool registered = false;
-    if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = ColorWndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hIcon = s2p::LoadAppLargeIcon();
-        wc.hIconSm = s2p::LoadAppSmallIcon();
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        wc.lpszClassName = L"Screen2PCColorWnd";
-        RegisterClassExW(&wc);
-        registered = true;
+void ShowTrayMenu(HWND hwnd) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMENU menu = CreatePopupMenu();
+
+    if (g_engine && !g_engine->GetStatus().sessionActive) {
+        g_remoteLaptops = g_engine->GetTrustedDevices();
+        const int maxItems = static_cast<int>(std::min<size_t>(g_remoteLaptops.size(), kMaxTrayRemoteLaptops));
+        for (int i = 0; i < maxItems; ++i) {
+            std::wstring name = g_remoteLaptops[i].name.empty() ? L"Laptop" : g_remoteLaptops[i].name;
+            std::wstring label = Tr(L"Mit ", L"Connect to ") + name + Tr(L" verbinden", L"");
+            AppendMenuW(menu, MF_STRING | (g_remoteConnectBusy.load() ? MF_GRAYED : MF_ENABLED),
+                        static_cast<UINT_PTR>(IDM_REMOTE_CONNECT_BASE + i), label.c_str());
+        }
+        if (maxItems > 0) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
 
-    UINT dpi = GetWindowDpiSafe(parent);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT wr{ 0, 0, DpiScale(kColorBaseW, dpi), DpiScale(kColorBaseH, dpi) };
-    AdjustWindowRectExForDpi(&wr, style, FALSE, 0, dpi);
-
-    g_colorWnd = CreateWindowExW(
-        0, L"Screen2PCColorWnd",
-        L"Farbe & HDR pro Monitor (Treiberfrei / Echtzeit)",
-        style,
-        CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
-        parent, nullptr, GetModuleHandleW(nullptr), nullptr);
-
-    if (g_colorWnd) {
-        PopulateColorDialog();
-        ShowWindow(g_colorWnd, SW_SHOW);
-        UpdateWindow(g_colorWnd);
-    }
+    AppendMenuW(menu, MF_STRING, IDM_SHOW, Tr(L"Statusfenster öffnen", L"Open Status Window"));
+    bool hasHidden = g_engine && g_engine->HasHiddenStreamWindows();
+    AppendMenuW(menu, MF_STRING | (hasHidden ? MF_ENABLED : MF_GRAYED),
+                IDM_SHOW_STREAMS, Tr(L"Streamfenster wieder einblenden", L"Show Stream Windows"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log öffnen", L"Open Diagnostic Log"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner öffnen", L"Open Log Folder"));
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, Tr(L"Nach Updates suchen", L"Check for Updates"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr(L"Beenden", L"Exit"));
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
 }
 
 // ============================================================================
-// Non-blocking PIN Popup Window on PC
+// Non-Blocking Topmost PIN Popup Window on PC
 // ============================================================================
 
 void LayoutPinPopupControls(HWND hwnd, UINT dpi) {
@@ -868,22 +616,20 @@ void PopulatePinPopupContent() {
     const auto& req = g_activePinSession->req;
 
     std::wostringstream info;
-    info << L"Geraet: " << (req.senderName.empty() ? L"Laptop" : req.senderName)
+    info << Tr(L"Gerät: ", L"Device: ") << (req.senderName.empty() ? L"Laptop" : req.senderName)
          << L"  (IP: " << s2p::Utf8ToWide(req.senderIp) << L")\r\n";
     if (!s2p::IsAllZero(req.senderMac, 6)) {
-        info << L"MAC-Adresse: " << s2p::FormatMacAddress(req.senderMac) << L"\r\n";
+        info << Tr(L"MAC-Adresse: ", L"MAC Address: ") << s2p::FormatMacAddress(req.senderMac) << L"\r\n";
     } else if (!s2p::IsAllZero(req.senderDeviceId, 16)) {
-        info << L"Geraete-ID: " << s2p::FormatHex(req.senderDeviceId, 8) << L"... (LAN)\r\n";
+        info << Tr(L"Geräte-ID: ", L"Device ID: ") << s2p::FormatHex(req.senderDeviceId, 8) << L"... (LAN)\r\n";
     } else {
-        info << L"MAC-Adresse: Unbekannt\r\n";
+        info << Tr(L"MAC-Adresse: Unbekannt\r\n", L"MAC Address: Unknown\r\n");
     }
-    info << L"Diese einmalige 6-stellige PIN am Laptop eingeben:";
+    info << Tr(L"Diese einmalige 6-stellige PIN am Laptop eingeben:", L"Enter this one-time 6-digit PIN on your laptop:");
     SetDlgItemTextW(g_pinPopupWnd, IDC_PINP_INFO, info.str().c_str());
 
     std::wstring pinW = s2p::Utf8ToWide(req.pinCode);
-    if (pinW.size() == 6) {
-        pinW.insert(3, L"  ");
-    }
+    if (pinW.size() == 6) pinW.insert(3, L"  ");
     SetDlgItemTextW(g_pinPopupWnd, IDC_PINP_CODE, pinW.c_str());
 
     SendDlgItemMessageW(g_pinPopupWnd, IDC_PINP_CHK_REMEMBER, BM_SETCHECK,
@@ -893,51 +639,48 @@ void PopulatePinPopupContent() {
 LRESULT CALLBACK PinPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
+        const bool dark = ResolveDarkTheme();
+        g_pinTheme.Init(dark);
         auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
             return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                                    0, 0, 10, 10, hwnd,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                    GetModuleHandleW(nullptr), nullptr);
         };
-        addCtrl(L"STATIC", L"Neue Screen2PC Verbindungsanfrage", 0, IDC_PINP_TITLE);
+        addCtrl(L"STATIC", Tr(L"Neue Screen2PC Verbindungsanfrage", L"New Screen2PC Connection Request"), 0, IDC_PINP_TITLE);
         addCtrl(L"STATIC", L"", 0, IDC_PINP_INFO);
         addCtrl(L"STATIC", L"------", SS_CENTER | SS_SUNKEN, IDC_PINP_CODE);
-        addCtrl(L"BUTTON", L"Dieses Geraet dauerhaft merken (MAC speichern)",
+        addCtrl(L"BUTTON", Tr(L"Dieses Gerät dauerhaft merken (MAC speichern)", L"Remember this device permanently (save MAC)"),
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_PINP_CHK_REMEMBER);
-        addCtrl(L"BUTTON", L"Ablehnen", BS_PUSHBUTTON | WS_TABSTOP, IDC_PINP_BTN_REJECT);
+        addCtrl(L"BUTTON", Tr(L"Ablehnen", L"Reject"), BS_PUSHBUTTON | WS_TABSTOP, IDC_PINP_BTN_REJECT);
 
         LayoutPinPopupControls(hwnd, GetWindowDpiSafe(hwnd));
-        s2p::ui::ApplyWindowTheme(hwnd, g_theme.dark);
+        s2p::ui::ApplyWindowTheme(hwnd, dark);
         return 0;
     }
-
     case WM_ERASEBKGND: {
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        if (g_theme.brushWindow) {
-            FillRect(reinterpret_cast<HDC>(wp), &rc, g_theme.brushWindow);
+        if (g_pinTheme.brushWindow) {
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_pinTheme.brushWindow);
             return 1;
         }
         break;
     }
-
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORDLG:
-        return s2p::ui::HandleCtlColor(msg, wp, g_theme, false);
-
+        return s2p::ui::HandleCtlColor(msg, wp, g_pinTheme, false);
     case WM_DPICHANGED: {
         RECT* suggested = reinterpret_cast<RECT*>(lp);
         if (suggested) {
             SetWindowPos(hwnd, HWND_TOPMOST, suggested->left, suggested->top,
-                         suggested->right - suggested->left,
-                         suggested->bottom - suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
                          SWP_NOACTIVATE);
         }
         LayoutPinPopupControls(hwnd, HIWORD(wp));
         return 0;
     }
-
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_PINP_CHK_REMEMBER) {
             if (g_activePinSession) {
@@ -955,7 +698,6 @@ LRESULT CALLBACK PinPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
-
     case WM_CLOSE:
         if (g_activePinSession) {
             g_activePinSession->rejected.store(true);
@@ -963,10 +705,10 @@ LRESULT CALLBACK PinPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         DestroyWindow(hwnd);
         return 0;
-
     case WM_DESTROY:
         if (g_pinPopFont) { DeleteObject(g_pinPopFont); g_pinPopFont = nullptr; }
         if (g_pinPopBigFont) { DeleteObject(g_pinPopBigFont); g_pinPopBigFont = nullptr; }
+        g_pinTheme.Destroy();
         g_pinPopupWnd = nullptr;
         return 0;
     }
@@ -983,7 +725,6 @@ void ShowOrUpdatePinPopupWindow(const std::shared_ptr<s2p::PinPopupSession>& ses
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         return;
     }
-
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{};
@@ -998,14 +739,12 @@ void ShowOrUpdatePinPopupWindow(const std::shared_ptr<s2p::PinPopupSession>& ses
         RegisterClassExW(&wc);
         registered = true;
     }
-
     UINT dpi = GetDpiForSystem();
     if (dpi < 72) dpi = 96;
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     DWORD exStyle = WS_EX_TOPMOST;
     RECT wr{ 0, 0, DpiScale(kPinPopBaseW, dpi), DpiScale(kPinPopBaseH, dpi) };
     AdjustWindowRectExForDpi(&wr, style, FALSE, exStyle, dpi);
-
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int w = wr.right - wr.left;
@@ -1014,10 +753,8 @@ void ShowOrUpdatePinPopupWindow(const std::shared_ptr<s2p::PinPopupSession>& ses
     int y = wa.top + ((wa.bottom - wa.top) - h) / 2;
 
     g_pinPopupWnd = CreateWindowExW(
-        exStyle, L"Screen2PCPinPopupWnd", L"Screen2PC Kopplungs-PIN",
-        style, x, y, w, h,
-        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-
+        exStyle, L"Screen2PCPinPopupWnd", Tr(L"Screen2PC Kopplungs-PIN", L"Screen2PC Pairing PIN"),
+        style, x, y, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (g_pinPopupWnd) {
         PopulatePinPopupContent();
         ShowWindow(g_pinPopupWnd, SW_SHOWNOACTIVATE);
@@ -1034,864 +771,1158 @@ void DismissPinPopupWindow() {
 }
 
 // ============================================================================
-// Trusted Devices Management Window on PC
+// Direct2D / Mica UI Rendering (5 Tabs)
 // ============================================================================
 
-void PopulateTrustedDevicesList() {
-    if (!g_trustedWnd || !g_engine) return;
-    HWND lv = GetDlgItem(g_trustedWnd, IDC_TR_LIST);
-    if (!lv) return;
+void RenderReceiverUi(HWND hwnd, HDC targetDc) {
+    UINT dpi = GetWindowDpiSafe(hwnd);
+    if (!g_surface.BeginPaint(hwnd, dpi)) return;
+    g_ui.BeginFrame();
 
-    ListView_DeleteAllItems(lv);
-    g_trustedCache = g_engine->GetTrustedDevices();
+    auto* rt = g_surface.RenderTarget();
+    const auto& pal = g_surface.Palette();
+    const float vpW = g_surface.ViewportWidthDip();
+    const float vpH = g_surface.ViewportHeightDip();
+    const bool en = s2p::lang::IsEnglish();
 
-    for (size_t i = 0; i < g_trustedCache.size(); ++i) {
-        const auto& e = g_trustedCache[i];
-        std::wstring name = e.name.empty() ? L"Laptop" : e.name;
-        std::wstring mac = !e.macStr.empty() ? e.macStr
-                                             : (!e.deviceIdHex.empty() ? (L"ID: " + e.deviceIdHex.substr(0, 12)) : e.key);
-        std::wstring ip = e.lastIp.empty() ? L"-" : e.lastIp;
-        std::wstring utc = e.addedUtc.empty() ? L"-" : e.addedUtc;
+    s2p::ReceiverStatus st{};
+    if (g_engine) st = g_engine->GetStatus();
 
-        LVITEMW item{};
-        item.mask = LVIF_TEXT;
-        item.iItem = static_cast<int>(i);
-        item.pszText = name.data();
-        int row = ListView_InsertItem(lv, &item);
-        if (row >= 0) {
-            ListView_SetItemText(lv, row, 1, mac.data());
-            ListView_SetItemText(lv, row, 2, ip.data());
-            ListView_SetItemText(lv, row, 3, utc.data());
-        }
-    }
+    const float sideW = 216.0f;
 
-    std::wstring info = L"Gespeicherte vertraute Geraete (" + std::to_wstring(g_trustedCache.size()) +
-                        L"): Diese Geraete duerfen sich ohne erneute PIN verbinden.";
-    SetDlgItemTextW(g_trustedWnd, IDC_TR_INFO, info.c_str());
-}
+    // 1. Left Sidebar
+    {
+        D2D1_RECT_F sideRc{ 0.0f, 0.0f, sideW, vpH };
+        rt->FillRectangle(sideRc, g_surface.Brush(pal.bgSidebar));
+        rt->DrawLine(D2D1::Point2F(sideW, 0.0f), D2D1::Point2F(sideW, vpH), g_surface.Brush(pal.border), 1.0f);
 
-void LayoutTrustedControls(HWND hwnd, UINT dpi) {
-    if (g_trustedFont) DeleteObject(g_trustedFont);
-    g_trustedFont = CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    auto mv = [&](int id, int x, int y, int w, int h) {
-        HWND c = GetDlgItem(hwnd, id);
-        if (!c) return;
-        MoveWindow(c, DpiScale(x, dpi), DpiScale(y, dpi), DpiScale(w, dpi), DpiScale(h, dpi), TRUE);
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_trustedFont), TRUE);
-    };
+        g_ui.DrawIcon(g_surface, s2p::d2d::IconKind::AppLogo,
+                      D2D1::RectF(16.0f, 18.0f, 42.0f, 44.0f), pal.accent);
+        g_ui.DrawTextBox(g_surface, L"Screen2PC", D2D1::RectF(50.0f, 15.0f, sideW - 12.0f, 34.0f),
+                         g_surface.FontTitle(), pal.textPrimary);
+        std::wstring sub = L"v" + s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L" · Gaming PC";
+        g_ui.DrawTextBox(g_surface, sub, D2D1::RectF(50.0f, 33.0f, sideW - 12.0f, 48.0f),
+                         g_surface.FontCaption(), pal.textSecondary);
 
-    mv(IDC_TR_INFO,        16,  12, 558,  22);
-    mv(IDC_TR_LIST,        16,  40, 558, 282);
-    mv(IDC_TR_BTN_REMOVE,  16, 334, 174,  30);
-    mv(IDC_TR_BTN_CLEAR,  198, 334, 134,  30);
-    mv(IDC_TR_BTN_REFRESH,340, 334, 114,  30);
-    mv(IDC_TR_BTN_CLOSE,  462, 334, 112,  30);
-
-    HWND lv = GetDlgItem(hwnd, IDC_TR_LIST);
-    if (lv) {
-        ListView_SetColumnWidth(lv, 0, DpiScale(140, dpi));
-        ListView_SetColumnWidth(lv, 1, DpiScale(150, dpi));
-        ListView_SetColumnWidth(lv, 2, DpiScale(116, dpi));
-        ListView_SetColumnWidth(lv, 3, DpiScale(136, dpi));
-    }
-}
-
-LRESULT CALLBACK TrustedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE: {
-        auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
-            return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                                   0, 0, 10, 10, hwnd,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                   GetModuleHandleW(nullptr), nullptr);
+        struct NavItem { int idx; s2p::d2d::IconKind ic; const wchar_t* de; const wchar_t* enL; };
+        const NavItem navs[] = {
+            { 0, s2p::d2d::IconKind::Dashboard,   L"Dashboard",     L"Dashboard" },
+            { 1, s2p::d2d::IconKind::Monitors,    L"Monitore",      L"Monitors" },
+            { 2, s2p::d2d::IconKind::Transfer,    L"Dateitransfer", L"File Transfer" },
+            { 3, s2p::d2d::IconKind::Settings,    L"Einstellungen", L"Settings" },
+            { 4, s2p::d2d::IconKind::Diagnostics, L"Diagnose",      L"Diagnostics" }
         };
-
-        addCtrl(L"STATIC", L"", 0, IDC_TR_INFO);
-        HWND lv = addCtrl(WC_LISTVIEWW, L"",
-                          LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,
-                          IDC_TR_LIST);
-        ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-
-        const wchar_t* cols[] = { L"Geraet", L"MAC / ID", L"Letzte IP", L"Hinzugefuegt (UTC)" };
-        for (int c = 0; c < 4; ++c) {
-            LVCOLUMNW lvc{};
-            lvc.mask = LVCF_TEXT | LVCF_WIDTH;
-            lvc.cx = 120;
-            lvc.pszText = const_cast<LPWSTR>(cols[c]);
-            ListView_InsertColumn(lv, c, &lvc);
+        float ny = 66.0f;
+        for (const auto& n : navs) {
+            D2D1_RECT_F navRc{ 10.0f, ny, sideW - 10.0f, ny + 36.0f };
+            g_ui.DrawSidebarNavItem(g_surface, ID_NAV_BASE + n.idx, navRc, n.ic,
+                                    en ? n.enL : n.de, g_activeTab == n.idx);
+            ny += 40.0f;
         }
 
-        addCtrl(L"BUTTON", L"Ausgewaehltes entfernen", BS_PUSHBUTTON | WS_TABSTOP, IDC_TR_BTN_REMOVE);
-        addCtrl(L"BUTTON", L"Alle entfernen", BS_PUSHBUTTON | WS_TABSTOP, IDC_TR_BTN_CLEAR);
-        addCtrl(L"BUTTON", L"Aktualisieren", BS_PUSHBUTTON | WS_TABSTOP, IDC_TR_BTN_REFRESH);
-        addCtrl(L"BUTTON", L"Schliessen", BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_TR_BTN_CLOSE);
+        // Bottom Connection Card
+        D2D1_RECT_F cardRc{ 12.0f, std::max(ny + 8.0f, vpH - 118.0f), sideW - 12.0f, vpH - 12.0f };
+        g_ui.DrawCard(g_surface, cardRc, false, false, st.sessionActive, 10.0f);
 
-        LayoutTrustedControls(hwnd, GetWindowDpiSafe(hwnd));
-        s2p::ui::ApplyWindowTheme(hwnd, g_theme.dark);
-        s2p::ui::ApplyChildTheme(lv, g_theme.dark);
-        return 0;
-    }
+        D2D1_COLOR_F dotCol = st.sessionActive ? pal.success : (st.running ? pal.accent : pal.neutralDot);
+        std::wstring hdr = st.sessionActive
+            ? (st.senderName.empty() ? L"Laptop" : st.senderName)
+            : Tr(L"Warte auf Laptop", L"Listening on LAN");
+        g_ui.DrawStatusDot(g_surface, cardRc.left + 14.0f, cardRc.top + 18.0f, 4.5f, dotCol);
+        g_ui.DrawTextBox(g_surface, hdr,
+                         D2D1::RectF(cardRc.left + 26.0f, cardRc.top + 8.0f, cardRc.right - 10.0f, cardRc.top + 28.0f),
+                         g_surface.FontBodyBold(), pal.textPrimary);
 
-    case WM_ERASEBKGND: {
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        if (g_theme.brushWindow) {
-            FillRect(reinterpret_cast<HDC>(wp), &rc, g_theme.brushWindow);
-            return 1;
+        std::wstring ipTxt = !st.localIps.empty() ? s2p::Utf8ToWide(st.localIps[0]) : L"LAN";
+        std::wstring subLine = st.sessionActive
+            ? (s2p::Utf8ToWide(st.senderIp) + L" · " + std::to_wstring(st.streams.size()) + L" Stream")
+            : (L"IP: " + ipTxt + Tr(L" · Treiberfrei", L" · Driver-free"));
+        g_ui.DrawTextBox(g_surface, subLine,
+                         D2D1::RectF(cardRc.left + 12.0f, cardRc.top + 30.0f, cardRc.right - 10.0f, cardRc.top + 48.0f),
+                         g_surface.FontCaption(), pal.textSecondary);
+
+        s2p::NetworkQualityLevel nq = s2p::NetworkQualityLevel::Good;
+        uint64_t fecRec = 0;
+        if (!st.streams.empty()) {
+            nq = static_cast<s2p::NetworkQualityLevel>(st.streams[0].networkQuality);
+            fecRec = st.streams[0].fecPacketsRecovered;
         }
-        break;
+        std::wstring badgeTxt = st.sessionActive
+            ? (std::wstring(s2p::NetworkQualityLabel(nq, en)) + (fecRec > 0 ? (L" · FEC " + std::to_wstring(fecRec)) : L""))
+            : Tr(L"100% Treiberfrei", L"100% Driver-free");
+        D2D1_COLOR_F bFg = st.sessionActive
+            ? (nq == s2p::NetworkQualityLevel::Good ? pal.success : (nq == s2p::NetworkQualityLevel::Warning ? pal.warning : pal.danger))
+            : pal.accent;
+        g_ui.DrawPillBadge(g_surface,
+                           D2D1::RectF(cardRc.left + 12.0f, cardRc.top + 56.0f, cardRc.right - 12.0f, cardRc.top + 80.0f),
+                           badgeTxt, bFg, D2D1::ColorF(bFg.r, bFg.g, bFg.b, 0.16f), st.sessionActive);
     }
 
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORDLG:
-        return s2p::ui::HandleCtlColor(msg, wp, g_theme, false);
+    // 2. Main Viewport
+    const D2D1_RECT_F vpRc{ sideW + 14.0f, 12.0f, vpW - 12.0f, vpH - 12.0f };
+    const float cw = vpRc.right - vpRc.left - 12.0f;
+    const float left = vpRc.left;
+    const float scrollY = g_ui.ScrollY();
+    float y = vpRc.top + 4.0f - scrollY;
+    const float contentTopOrigin = y;
 
-    case WM_DPICHANGED: {
-        RECT* suggested = reinterpret_cast<RECT*>(lp);
-        if (suggested) {
-            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left,
-                         suggested->bottom - suggested->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+    rt->PushAxisAlignedClip(vpRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    if (g_activeTab == 0) {
+        // ==================== TAB 0: DASHBOARD ====================
+        g_ui.DrawTextBox(g_surface, Tr(L"Dashboard & Audio-Komfort", L"Dashboard & Quick Control"),
+                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        y += 32.0f;
+
+        // 1-Click Desktop Profiles
+        g_ui.DrawTextBox(g_surface, Tr(L"DESKTOP-PROFILE (LIVE SYNC ZUM LAPTOP)", L"DESKTOP PROFILES (LIVE SYNC)"),
+                         D2D1::RectF(left, y, left + cw, y + 18.0f), g_surface.FontCaption(), pal.textSecondary);
+        y += 22.0f;
+        const float gap3 = 10.0f;
+        const float pw = (cw - 2.0f * gap3) / 3.0f;
+        const s2p::DesktopProfileId profIds[3] = {
+            s2p::DesktopProfileId::WorkText, s2p::DesktopProfileId::VideoCinema, s2p::DesktopProfileId::BatteryMobile
+        };
+        const s2p::d2d::IconKind profIcons[3] = {
+            s2p::d2d::IconKind::Briefcase, s2p::d2d::IconKind::Film, s2p::d2d::IconKind::Bolt
+        };
+        for (int i = 0; i < 3; ++i) {
+            D2D1_RECT_F prc{ left + i * (pw + gap3), y, left + i * (pw + gap3) + pw, y + 58.0f };
+            bool active = (g_activeProfile == profIds[i]);
+            bool hov = (g_ui.HotId() == ID_PROFILE_BASE + static_cast<int>(profIds[i]));
+            g_ui.DrawCard(g_surface, prc, false, hov, active, 8.0f);
+            g_ui.DrawIcon(g_surface, profIcons[i],
+                          D2D1::RectF(prc.left + 12.0f, prc.top + 12.0f, prc.left + 28.0f, prc.top + 28.0f),
+                          active ? pal.accent : pal.textSecondary);
+            g_ui.DrawTextBox(g_surface, s2p::DesktopProfileShortLabel(profIds[i], en),
+                             D2D1::RectF(prc.left + 34.0f, prc.top + 9.0f, prc.right - 10.0f, prc.top + 30.0f),
+                             g_surface.FontBodyBold(), active ? pal.accent : pal.textPrimary);
+            g_ui.DrawTextBox(g_surface, s2p::DesktopProfileSubtitle(profIds[i], en),
+                             D2D1::RectF(prc.left + 12.0f, prc.top + 32.0f, prc.right - 10.0f, prc.top + 50.0f),
+                             g_surface.FontCaption(), pal.textSecondary);
+            g_ui.AddHit({ ID_PROFILE_BASE + static_cast<int>(profIds[i]), 0, s2p::d2d::HitKind::Button, prc, 0, 0, true });
         }
-        LayoutTrustedControls(hwnd, HIWORD(wp));
-        return 0;
-    }
+        y += 70.0f;
 
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case IDC_TR_BTN_REMOVE: {
-            HWND lv = GetDlgItem(hwnd, IDC_TR_LIST);
-            int sel = lv ? ListView_GetNextItem(lv, -1, LVNI_SELECTED) : -1;
-            if (sel >= 0 && static_cast<size_t>(sel) < g_trustedCache.size() && g_engine) {
-                g_engine->RemoveTrustedDeviceByKey(g_trustedCache[sel].key);
-                PopulateTrustedDevicesList();
+        // 4 Live KPI Cards with Sparklines + FEC
+        double maxFps = 0.0, sumMbps = 0.0, avgDec = 0.0, jitterMs = 0.0;
+        uint64_t fecRecov = 0, fecDrop = 0;
+        s2p::NetworkQualityLevel nq = s2p::NetworkQualityLevel::Good;
+        if (!st.streams.empty()) {
+            for (const auto& s : st.streams) {
+                maxFps = std::max(maxFps, s.fps);
+                sumMbps += s.mbps;
+                avgDec += s.avgDecodeMs;
+                fecRecov += s.fecPacketsRecovered;
+                fecDrop += s.fecFramesDropped;
             }
-            return 0;
+            avgDec /= static_cast<double>(st.streams.size());
+            jitterMs = st.streams[0].networkJitterMs;
+            nq = static_cast<s2p::NetworkQualityLevel>(st.streams[0].networkQuality);
         }
-        case IDC_TR_BTN_CLEAR:
-            if (g_engine && !g_trustedCache.empty()) {
-                int ans = MessageBoxW(hwnd,
-                    L"Wirklich alle gespeicherten vertrauten Geraete entfernen?\r\nBeim naechsten Verbinden wird wieder eine 6-stellige PIN abgefragt.",
-                    L"Vertraute Geraete", MB_YESNO | MB_ICONQUESTION);
-                if (ans == IDYES) {
-                    g_engine->ClearAllTrustedDevices();
-                    PopulateTrustedDevicesList();
-                }
-            }
-            return 0;
-        case IDC_TR_BTN_REFRESH:
-            PopulateTrustedDevicesList();
-            return 0;
-        case IDC_TR_BTN_CLOSE:
-            DestroyWindow(hwnd);
-            return 0;
+        std::wostringstream sFps, sMbps, sDec, sNet;
+        sFps << std::fixed << std::setprecision(1) << maxFps;
+        sMbps << std::fixed << std::setprecision(1) << sumMbps << L" Mbit";
+        sDec << std::fixed << std::setprecision(1) << avgDec << L" ms";
+        sNet << s2p::NetworkQualityLabel(nq, en);
+        if (fecRecov > 0 || fecDrop > 0) {
+            sNet << L" (" << fecRecov << L"/" << fecDrop << L")";
         }
-        break;
-
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-
-    case WM_DESTROY:
-        if (g_trustedFont) { DeleteObject(g_trustedFont); g_trustedFont = nullptr; }
-        g_trustedWnd = nullptr;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void OpenTrustedDevicesWindow(HWND parent) {
-    if (g_trustedWnd && IsWindow(g_trustedWnd)) {
-        PopulateTrustedDevicesList();
-        ShowWindow(g_trustedWnd, SW_SHOW);
-        SetForegroundWindow(g_trustedWnd);
-        return;
-    }
-
-    static bool registered = false;
-    if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = TrustedWndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hIcon = s2p::LoadAppLargeIcon();
-        wc.hIconSm = s2p::LoadAppSmallIcon();
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        wc.lpszClassName = L"Screen2PCTrustedWnd";
-        RegisterClassExW(&wc);
-        registered = true;
-    }
-
-    UINT dpi = GetWindowDpiSafe(parent);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT wr{ 0, 0, DpiScale(kTrustedBaseW, dpi), DpiScale(kTrustedBaseH, dpi) };
-    AdjustWindowRectExForDpi(&wr, style, FALSE, 0, dpi);
-
-    g_trustedWnd = CreateWindowExW(
-        0, L"Screen2PCTrustedWnd",
-        L"Vertraute Geraete (PIN-Kopplung / MAC-Liste)",
-        style,
-        CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
-        parent, nullptr, GetModuleHandleW(nullptr), nullptr);
-
-    if (g_trustedWnd) {
-        PopulateTrustedDevicesList();
-        ShowWindow(g_trustedWnd, SW_SHOW);
-        UpdateWindow(g_trustedWnd);
-    }
-}
-
-// ============================================================================
-// File & Folder Pickers + Auto-Updater
-// ============================================================================
-
-std::vector<std::wstring> PickFilesDialog(HWND owner) {
-    std::vector<wchar_t> buf(32768, L'\0');
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"Alle Dateien (*.*)\0*.*\0\0";
-    ofn.lpstrFile = buf.data();
-    ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrTitle = L"Dateien an den Laptop senden";
-    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    std::vector<std::wstring> out;
-    if (!GetOpenFileNameW(&ofn)) return out;
-
-    const wchar_t* p = buf.data();
-    std::wstring first = p;
-    p += first.size() + 1;
-    if (*p == L'\0') {
-        out.push_back(first);
-    } else {
-        while (*p != L'\0') {
-            std::wstring name = p;
-            out.push_back(first + L"\\" + name);
-            p += name.size() + 1;
+        D2D1_COLOR_F qualCol = (nq == s2p::NetworkQualityLevel::Good) ? pal.success
+                             : ((nq == s2p::NetworkQualityLevel::Warning) ? pal.warning : pal.danger);
+        struct KpiSpec { const wchar_t* title; std::wstring val; const std::vector<float>* hist; float minV; float maxV; D2D1_COLOR_F col; };
+        const KpiSpec kpis[4] = {
+            { L"FPS", sFps.str(), &g_histFps, 0.0f, 125.0f, pal.accent },
+            { L"Bitrate", sMbps.str(), &g_histMbps, 0.0f, 160.0f, pal.accent },
+            { Tr(L"Decode", L"Decode"), sDec.str(), &g_histDecMs, 0.0f, 16.0f, pal.success },
+            { Tr(L"Netzwerk / FEC", L"Network / FEC"), sNet.str(), &g_histJitterMs, 0.0f, 18.0f, qualCol }
+        };
+        const float kw = (cw - 3.0f * 10.0f) / 4.0f;
+        for (int i = 0; i < 4; ++i) {
+            D2D1_RECT_F krc{ left + i * (kw + 10.0f), y, left + i * (kw + 10.0f) + kw, y + 76.0f };
+            g_ui.DrawCard(g_surface, krc, false, false, false, 8.0f);
+            g_ui.DrawTextBox(g_surface, kpis[i].title,
+                             D2D1::RectF(krc.left + 10.0f, krc.top + 6.0f, krc.right - 10.0f, krc.top + 22.0f),
+                             g_surface.FontCaption(), pal.textSecondary);
+            g_ui.DrawTextBox(g_surface, kpis[i].val,
+                             D2D1::RectF(krc.left + 10.0f, krc.top + 22.0f, krc.right - 10.0f, krc.top + 46.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+            g_ui.DrawSparkline(g_surface,
+                               D2D1::RectF(krc.left + 10.0f, krc.top + 49.0f, krc.right - 10.0f, krc.bottom - 7.0f),
+                               *kpis[i].hist, kpis[i].minV, kpis[i].maxV, kpis[i].col);
         }
-    }
-    return out;
-}
+        y += 88.0f;
 
-std::vector<std::wstring> PickFoldersDialog(HWND owner) {
-    std::vector<std::wstring> out;
-    IFileOpenDialog* dlg = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
-    if (FAILED(hr) || !dlg) return out;
+        // Card: Remote Laptops & Session Controls
+        {
+            D2D1_RECT_F rcCard{ left, y, left + cw, y + 130.0f };
+            g_ui.DrawCard(g_surface, rcCard);
+            g_ui.DrawTextBox(g_surface, Tr(L"Bekannte Laptops & Stream-Steuerung", L"Known Laptops & Session Controls"),
+                             D2D1::RectF(rcCard.left + 14.0f, rcCard.top + 10.0f, rcCard.right - 14.0f, rcCard.top + 30.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
 
-    DWORD opts = 0;
-    if (SUCCEEDED(dlg->GetOptions(&opts))) {
-        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
-    }
-    dlg->SetTitle(L"Ordner (inkl. Unterordner) an den Laptop senden");
-    if (SUCCEEDED(dlg->Show(owner))) {
-        IShellItemArray* items = nullptr;
-        if (SUCCEEDED(dlg->GetResults(&items)) && items) {
-            DWORD count = 0;
-            items->GetCount(&count);
-            for (DWORD i = 0; i < count; ++i) {
-                IShellItem* item = nullptr;
-                if (SUCCEEDED(items->GetItemAt(i, &item)) && item) {
-                    PWSTR path = nullptr;
-                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                        out.emplace_back(path);
-                        CoTaskMemFree(path);
+            std::wstring lapDropLbl = Tr(L"Keine vertrauten Laptops (Erstverbindung am Laptop starten)",
+                                         L"No trusted laptops (pair from laptop first)");
+            bool selOnline = false;
+            bool selHasMac = false;
+            if (g_selectedLaptopIdx >= 0 && g_selectedLaptopIdx < static_cast<int>(g_remoteLaptops.size())) {
+                const auto& e = g_remoteLaptops[g_selectedLaptopIdx];
+                selHasMac = !e.macStr.empty();
+                const std::string eLastIp = s2p::WideToUtf8(e.lastIp);
+                std::wstring stTag = Tr(L"Offline/Ruhemodus", L"Offline/Sleep");
+                for (const auto& pr : g_remoteProbeCache) {
+                    bool match = (!e.deviceIdHex.empty() && pr.deviceIdHex == e.deviceIdHex) ||
+                                 (!eLastIp.empty() && pr.ip == eLastIp);
+                    if (match) {
+                        selOnline = true;
+                        stTag = pr.allowRemoteConnect ? Tr(L"Bereit", L"Ready") : Tr(L"Deaktiviert", L"Disabled");
+                        break;
                     }
-                    item->Release();
+                }
+                lapDropLbl = (e.name.empty() ? L"Laptop" : e.name) + L" (" + e.lastIp + L" · " + stTag + L")";
+            }
+
+            g_rcDropLaptops = D2D1::RectF(rcCard.left + 14.0f, rcCard.top + 38.0f, rcCard.right - 124.0f, rcCard.top + 70.0f);
+            g_ui.DrawDropdown(g_surface, ID_DROP_LAPTOPS, g_rcDropLaptops, lapDropLbl, !g_remoteLaptops.empty());
+            g_ui.DrawButton(g_surface, ID_BTN_PROBE,
+                            D2D1::RectF(rcCard.right - 116.0f, rcCard.top + 38.0f, rcCard.right - 14.0f, rcCard.top + 70.0f),
+                            g_remoteProbeBusy.load() ? Tr(L"Suche...", L"Scanning...") : Tr(L"Suchen", L"Scan"),
+                            s2p::d2d::ButtonKind::Secondary, !g_remoteProbeBusy.load());
+
+            const float bAvail = cw - 28.0f - 24.0f;
+            const float bw = bAvail * 0.25f;
+            float bx = rcCard.left + 14.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_REMOTE_CONN, D2D1::RectF(bx, rcCard.top + 80.0f, bx + bw, rcCard.top + 114.0f),
+                            g_remoteConnectBusy.load() ? Tr(L"Anfrage...", L"Connecting...") : Tr(L"Laptop verbinden", L"Connect Laptop"),
+                            s2p::d2d::ButtonKind::Primary,
+                            !st.sessionActive && !g_remoteConnectBusy.load() && g_selectedLaptopIdx >= 0 && selOnline);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_WOL, D2D1::RectF(bx, rcCard.top + 80.0f, bx + bw, rcCard.top + 114.0f),
+                            L"Wake-on-LAN", s2p::d2d::ButtonKind::AccentSoft, selHasMac, s2p::d2d::IconKind::Bolt);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_SHOW_STREAMS, D2D1::RectF(bx, rcCard.top + 80.0f, bx + bw, rcCard.top + 114.0f),
+                            Tr(L"Stream-Fenster", L"Show Streams"), s2p::d2d::ButtonKind::Secondary, st.hasHiddenStreams);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_DISCONN, D2D1::RectF(bx, rcCard.top + 80.0f, rcCard.right - 14.0f, rcCard.top + 114.0f),
+                            Tr(L"Trennen", L"Disconnect"), s2p::d2d::ButtonKind::Danger,
+                            st.sessionActive && !g_disconnBusy.load());
+            y += 142.0f;
+        }
+
+        // Card: Audio-Komfort & Schnellsteuerung
+        {
+            D2D1_RECT_F ac{ left, y, left + cw, y + 216.0f };
+            g_ui.DrawCard(g_surface, ac);
+            g_ui.DrawTextBox(g_surface, Tr(L"Audio-Komfort & Stream-Optionen", L"Audio Comfort & Stream Options"),
+                             D2D1::RectF(ac.left + 14.0f, ac.top + 10.0f, ac.right - 14.0f, ac.top + 30.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+
+            const float half = (cw - 36.0f) * 0.5f;
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUDIO,
+                                  D2D1::RectF(ac.left + 12.0f, ac.top + 38.0f, ac.left + 12.0f + half, ac.top + 74.0f),
+                                  Tr(L"Audio aktiv", L"Audio enabled"), Tr(L"48 kHz Stereo WASAPI", L"48 kHz Stereo WASAPI"),
+                                  g_audioEnabled);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUDIO_MUTE,
+                                  D2D1::RectF(ac.left + 22.0f + half, ac.top + 38.0f, ac.right - 12.0f, ac.top + 74.0f),
+                                  Tr(L"Ton stumm", L"Mute audio"), Tr(L"Schnell stummschalten", L"Quick mute"),
+                                  g_audioMuted);
+
+            g_ui.DrawSlider(g_surface, ID_SLD_AUDIO_VOL,
+                            D2D1::RectF(ac.left + 14.0f, ac.top + 82.0f, ac.left + 14.0f + half, ac.top + 118.0f),
+                            Tr(L"Lautstärke", L"Volume"), std::to_wstring(g_audioVolumePct) + L" %",
+                            static_cast<float>(g_audioVolumePct), 0.0f, 100.0f, g_audioEnabled);
+
+            std::wstring curDevLbl = Tr(L"Ausgabe: Systemstandard", L"Output: System Default");
+            for (const auto& d : g_audioDevices) {
+                if (!g_audioOutputDeviceId.empty() && d.id == g_audioOutputDeviceId) {
+                    curDevLbl = d.name;
+                    break;
                 }
             }
-            items->Release();
+            g_rcDropAudioDev = D2D1::RectF(ac.left + 22.0f + half, ac.top + 86.0f, ac.right - 14.0f, ac.top + 118.0f);
+            g_ui.DrawDropdown(g_surface, ID_DROP_AUDIO_DEV, g_rcDropAudioDev, curDevLbl, g_audioEnabled);
+
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_SMOOTH,
+                                  D2D1::RectF(ac.left + 12.0f, ac.top + 128.0f, ac.left + 12.0f + half, ac.top + 164.0f),
+                                  Tr(L"Smooth Mode (VSync / G-Sync)", L"Smooth Mode (VSync / G-Sync)"),
+                                  Tr(L"Gleichmäßig für Video", L"Smoother video cadence"), g_smoothVSync);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_FULLSCR,
+                                  D2D1::RectF(ac.left + 22.0f + half, ac.top + 128.0f, ac.right - 12.0f, ac.top + 164.0f),
+                                  Tr(L"Im Vollbild starten", L"Start in fullscreen"),
+                                  Tr(L"F11 wechselt jederzeit", L"F11 toggles anytime"), g_startFullscreen);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_KVM,
+                                  D2D1::RectF(ac.left + 12.0f, ac.top + 170.0f, ac.left + 12.0f + half, ac.top + 206.0f),
+                                  Tr(L"KVM-Steuerung aktiv", L"KVM control enabled"),
+                                  Tr(L"100% Hook-frei (RawInput)", L"100% Hook-free (RawInput)"), g_kvmEnabled);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_HUD_VISIBLE,
+                                  D2D1::RectF(ac.left + 22.0f + half, ac.top + 170.0f, ac.right - 12.0f, ac.top + 206.0f),
+                                  Tr(L"In-Stream Quick-HUD", L"In-Stream Quick-HUD"),
+                                  Tr(L"Live-Toolbar im Stream", L"Live overlay toolbar"), g_hudVisible);
+            y += 228.0f;
         }
-    }
-    dlg->Release();
-    return out;
-}
+    } else if (g_activeTab == 1) {
+        // ==================== TAB 1: MONITORE & FARBKALIBRIERUNG ====================
+        g_ui.DrawTextBox(g_surface, Tr(L"PC-Monitore & Farb-/HDR-Kalibrierung", L"PC Monitors & Color / HDR Calibration"),
+                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        y += 34.0f;
 
-void StartAsyncUpdateCheck(bool userInitiated) {
-    if (g_closing.load()) return;
-    if (g_updateBusy.exchange(true)) {
-        return;
-    }
-    if (g_hwnd && userInitiated) {
-        EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_UPDATE), FALSE);
-        SetDlgItemTextW(g_hwnd, IDC_BTN_UPDATE, L"Pruefe GitHub...");
-    }
-    if (g_updateThread.joinable()) g_updateThread.join();
-    g_updateThread = std::thread([userInitiated]() {
-        auto* res = new UpdateCheckResult{};
-        res->info = s2p::CheckForGitHubUpdate();
-        res->userInitiated = userInitiated;
-        if (!g_closing.load() && g_hwnd) {
-            PostMessageW(g_hwnd, WM_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(res));
-        } else {
-            delete res;
-            g_updateBusy = false;
-        }
-    });
-}
+        const size_t monCount = std::max<size_t>(1, st.localMonitors.size());
+        if (g_selectedColorMon >= monCount) g_selectedColorMon = 0;
 
-void PromptAndApplyUpdate(HWND hwnd, const s2p::UpdateReleaseInfo& info) {
-    if (!info.valid || !info.updateAvailable || g_promptOpen || g_closing.load()) return;
-    g_promptOpen = true;
+        // Visual Local Monitor Cards
+        {
+            D2D1_RECT_F mc{ left, y, left + cw, y + 168.0f };
+            g_ui.DrawCard(g_surface, mc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Lokale PC-Monitore (Zum Kalibrieren anklicken)", L"Local PC Monitors (Click to calibrate)"),
+                             D2D1::RectF(mc.left + 14.0f, mc.top + 10.0f, mc.right - 14.0f, mc.top + 30.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
 
-    std::wostringstream msg;
-    msg << L"Es ist ein neues Screen2PC-Update auf GitHub verfuegbar!\r\n\r\n"
-        << L"Installierte Version: v" << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"\r\n"
-        << L"Neue Version:         v" << s2p::FormatAppVersion(info.version)
-        << L" (" << info.tagName << L")\r\n\r\n"
-        << L"Moechtest du das Update jetzt automatisch herunterladen, entpacken und installieren?\r\n"
-        << L"(Dieser PC bleibt weiterhin 100 % treiberfrei. Die App startet nach dem Update automatisch neu.)";
+            const float gap = 14.0f;
+            const size_t showM = std::min<size_t>(monCount, 4);
+            const float singleW = std::min(220.0f, (cw - 28.0f - static_cast<float>(showM - 1) * gap) / static_cast<float>(showM));
+            const float totalRowW = singleW * static_cast<float>(showM) + static_cast<float>(showM - 1) * gap;
+            float cx = mc.left + (cw - totalRowW) * 0.5f;
 
-    int ans = MessageBoxW(hwnd, msg.str().c_str(), L"Screen2PC Update verfuegbar", MB_YESNO | MB_ICONINFORMATION);
-    g_promptOpen = false;
-    if (ans != IDYES || g_closing.load()) {
-        return;
-    }
+            for (size_t i = 0; i < showM; ++i) {
+                std::wstring resTxt = L"1920×1080";
+                std::wstring tag = L"PC #" + std::to_wstring(i + 1);
+                if (i < st.localMonitors.size()) {
+                    const auto& m = st.localMonitors[i];
+                    resTxt = std::to_wstring(m.right - m.left) + L"×" + std::to_wstring(m.bottom - m.top);
+                    if (m.isPrimary) tag += L" ★";
+                }
+                bool isHdr = (i < st.localMonitorHdr.size()) && st.localMonitorHdr[i].isHdr;
+                bool streaming = (i < st.streams.size());
+                bool sel = (g_selectedColorMon == static_cast<uint32_t>(i));
+                std::wstring stTxt = isHdr ? L"HDR" : L"SDR";
+                if (streaming) stTxt += L" · " + st.streams[i].codecName;
 
-    if (g_updateBusy.exchange(true)) {
-        return;
-    }
-    EnableWindow(GetDlgItem(hwnd, IDC_BTN_UPDATE), FALSE);
-    SetDlgItemTextW(hwnd, IDC_BTN_UPDATE, L"Lade Update herunter...");
-
-    if (g_updateThread.joinable()) g_updateThread.join();
-    s2p::UpdateReleaseInfo copyInfo = info;
-    g_updateThread = std::thread([copyInfo]() {
-        auto* dlRes = new UpdateDownloadResult{};
-        dlRes->ok = s2p::DownloadAndLaunchSelfUpdate(copyInfo, false, false, dlRes->error);
-        if (!g_closing.load() && g_hwnd) {
-            PostMessageW(g_hwnd, WM_UPDATE_DL_DONE, 0, reinterpret_cast<LPARAM>(dlRes));
-        } else {
-            delete dlRes;
-            g_updateBusy = false;
-        }
-    });
-}
-
-void ShowMainWindow(HWND hwnd) {
-    if (IsIconic(hwnd)) {
-        ShowWindow(hwnd, SW_RESTORE);
-    }
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-}
-
-std::wstring FormatFileProgressText(const s2p::FileTransferStats& fs) {
-    if (fs.transferring) {
-        std::wostringstream ss;
-        if (fs.isSending && fs.batchTotalFiles > 0) {
-            uint64_t doneBytes = fs.batchCompletedBytes + fs.currentFileBytes;
-            uint64_t totalBytes = std::max<uint64_t>(doneBytes, fs.batchTotalBytes);
-            double pct = (totalBytes > 0)
-                             ? std::min(100.0, (100.0 * static_cast<double>(doneBytes)) / static_cast<double>(totalBytes))
-                             : (100.0 * static_cast<double>(fs.batchCompletedFiles) / static_cast<double>(fs.batchTotalFiles));
-            double doneMb = static_cast<double>(doneBytes) / (1024.0 * 1024.0);
-            double totalMb = static_cast<double>(totalBytes) / (1024.0 * 1024.0);
-            double remMb = std::max(0.0, totalMb - doneMb);
-            uint32_t curFileNum = std::min(fs.batchTotalFiles, fs.batchCompletedFiles + 1);
-
-            ss << L"Sende (" << curFileNum << L"/" << fs.batchTotalFiles << L"): "
-               << std::fixed << std::setprecision(0) << pct << L" %  |  "
-               << std::setprecision(1) << doneMb << L" / " << totalMb << L" MB (noch " << remMb << L" MB)";
-            if (fs.currentSpeedMBps > 0.05) {
-                ss << L"  |  " << std::setprecision(1) << fs.currentSpeedMBps << L" MB/s";
+                D2D1_RECT_F cardRc{ cx, mc.top + 38.0f, cx + singleW, mc.bottom - 10.0f };
+                D2D1_RECT_F prevRc{ cx + 8.0f, mc.top + 42.0f, cx + singleW - 8.0f, mc.top + 108.0f };
+                g_ui.DrawMonitorCard(g_surface, ID_MON_CARD_BASE + static_cast<int>(i), static_cast<int>(i),
+                                     cardRc, prevRc, tag, resTxt,
+                                     Tr(L"Monitor ", L"Monitor ") + std::to_wstring(i + 1), stTxt, streaming, sel);
+                cx += singleW + gap;
             }
-            return ss.str();
+            y += 180.0f;
         }
-        ss << (fs.isSending ? L"Sende: " : L"Empfange: ");
-        ss << (fs.currentFileName.empty() ? L"Datei..." : fs.currentFileName);
-        if (fs.currentFileTotal > 0) {
-            double pct = std::min(100.0, (100.0 * static_cast<double>(fs.currentFileBytes)) /
-                                           static_cast<double>(fs.currentFileTotal));
-            ss << L"  (" << std::fixed << std::setprecision(0) << pct << L" %";
-            if (fs.currentSpeedMBps > 0.05) {
-                ss << L", " << std::setprecision(1) << fs.currentSpeedMBps << L" MB/s";
+
+        // Inline Color / HDR Calibration Card
+        {
+            s2p::MonitorColorConfig cfg = g_engine ? g_engine->GetMonitorColorConfig(g_selectedColorMon) : s2p::MonitorColorConfig{};
+            bool monHdr = (g_selectedColorMon < st.localMonitorHdr.size()) && st.localMonitorHdr[g_selectedColorMon].isHdr;
+            std::wstring hdrSub = monHdr
+                ? Tr(L"OS meldet HDR aktiv (scRGB 16-Bit Pipeline)", L"Windows reports HDR active (scRGB pipeline)")
+                : Tr(L"OS meldet SDR (Gilt sobald Monitor in HDR ist)", L"Windows reports SDR (applies when monitor uses HDR)");
+
+            D2D1_RECT_F cc{ left, y, left + cw, y + 292.0f };
+            g_ui.DrawCard(g_surface, cc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Farbkalibrierung: Monitor ", L"Color Calibration: Monitor ") + std::to_wstring(g_selectedColorMon + 1),
+                             D2D1::RectF(cc.left + 14.0f, cc.top + 10.0f, cc.right - 140.0f, cc.top + 32.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+            g_ui.DrawButton(g_surface, ID_BTN_CLR_RESET,
+                            D2D1::RectF(cc.right - 128.0f, cc.top + 10.0f, cc.right - 14.0f, cc.top + 34.0f),
+                            Tr(L"Zurücksetzen", L"Reset"), s2p::d2d::ButtonKind::Secondary);
+
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_CLR_HDR,
+                                  D2D1::RectF(cc.left + 12.0f, cc.top + 40.0f, cc.right - 12.0f, cc.top + 78.0f),
+                                  Tr(L"HDR-Ausgabe aktivieren (10-Bit / Gamma 2.2)", L"Enable HDR Output (10-Bit / Gamma 2.2)"),
+                                  hdrSub, cfg.hdrOutputEnabled);
+
+            const float half = (cw - 38.0f) * 0.5f;
+            const float lx = cc.left + 14.0f;
+            const float rx = cc.left + 24.0f + half;
+
+            std::wostringstream gSs;
+            gSs << std::fixed << std::setprecision(2) << cfg.gamma;
+
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_BRIGHT, D2D1::RectF(lx, cc.top + 88.0f, lx + half, cc.top + 126.0f),
+                            Tr(L"Helligkeit", L"Brightness"), std::to_wstring(static_cast<int>(std::lround(cfg.brightnessPct))) + L" %",
+                            cfg.brightnessPct, 50.0f, 200.0f);
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_CONTRAST, D2D1::RectF(rx, cc.top + 88.0f, cc.right - 14.0f, cc.top + 126.0f),
+                            Tr(L"Kontrast", L"Contrast"), std::to_wstring(static_cast<int>(std::lround(cfg.contrastPct))) + L" %",
+                            cfg.contrastPct, 60.0f, 140.0f);
+
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_GAMMA, D2D1::RectF(lx, cc.top + 136.0f, lx + half, cc.top + 174.0f),
+                            L"Gamma", gSs.str(), cfg.gamma * 100.0f, 160.0f, 280.0f);
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_SAT, D2D1::RectF(rx, cc.top + 136.0f, cc.right - 14.0f, cc.top + 174.0f),
+                            Tr(L"Sättigung", L"Saturation"), std::to_wstring(static_cast<int>(std::lround(cfg.saturationPct))) + L" %",
+                            cfg.saturationPct, 50.0f, 160.0f);
+
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_RED, D2D1::RectF(lx, cc.top + 184.0f, lx + half, cc.top + 222.0f),
+                            Tr(L"Rot-Gain", L"Red Gain"), std::to_wstring(static_cast<int>(std::lround(cfg.redGainPct))) + L" %",
+                            cfg.redGainPct, 70.0f, 130.0f);
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_GREEN, D2D1::RectF(rx, cc.top + 184.0f, cc.right - 14.0f, cc.top + 222.0f),
+                            Tr(L"Grün-Gain", L"Green Gain"), std::to_wstring(static_cast<int>(std::lround(cfg.greenGainPct))) + L" %",
+                            cfg.greenGainPct, 70.0f, 130.0f);
+
+            g_ui.DrawSlider(g_surface, ID_SLD_CLR_BLUE, D2D1::RectF(lx, cc.top + 232.0f, lx + half, cc.top + 270.0f),
+                            Tr(L"Blau-Gain", L"Blue Gain"), std::to_wstring(static_cast<int>(std::lround(cfg.blueGainPct))) + L" %",
+                            cfg.blueGainPct, 70.0f, 130.0f);
+            g_ui.DrawTextBox(g_surface, Tr(L"Änderungen wirken sofort live im Stream-Fenster.", L"Changes apply live in the stream window."),
+                             D2D1::RectF(rx, cc.top + 236.0f, cc.right - 14.0f, cc.top + 270.0f),
+                             g_surface.FontCaption(), pal.textSecondary);
+            y += 304.0f;
+        }
+    } else if (g_activeTab == 2) {
+        // ==================== TAB 2: DATEITRANSFER ====================
+        g_ui.DrawTextBox(g_surface, Tr(L"Dateitransfer & Verlauf", L"File Transfer & History"),
+                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        y += 34.0f;
+
+        {
+            D2D1_RECT_F dz{ left, y, left + cw, y + 188.0f };
+            g_ui.DrawCard(g_surface, dz);
+
+            D2D1_RECT_F dashRc{ dz.left + 14.0f, dz.top + 14.0f, dz.right - 14.0f, dz.top + 96.0f };
+            g_ui.DrawCard(g_surface, dashRc, true, g_ui.HotId() == ID_DROP_ZONE, false, 8.0f);
+            g_ui.DrawIcon(g_surface, s2p::d2d::IconKind::Upload,
+                          D2D1::RectF(dashRc.left + (dashRc.right - dashRc.left) * 0.5f - 12.0f, dashRc.top + 12.0f,
+                                      dashRc.left + (dashRc.right - dashRc.left) * 0.5f + 12.0f, dashRc.top + 36.0f),
+                          pal.accent);
+            g_ui.DrawTextBox(g_surface,
+                             Tr(L"Dateien oder Ordner hierher ziehen (oder direkt ins Stream-Fenster!)",
+                                L"Drop files or folders here (or directly onto the Stream Window!)"),
+                             D2D1::RectF(dashRc.left + 16.0f, dashRc.top + 40.0f, dashRc.right - 16.0f, dashRc.top + 62.0f),
+                             g_surface.FontBodyBold(), pal.textPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g_ui.DrawTextBox(g_surface,
+                             st.sessionActive ? Tr(L"Direktübertragung zum Surface Laptop über TCP-Port 48214",
+                                                   L"Direct transfer to Surface Laptop on TCP port 48214")
+                                              : Tr(L"Aktive Session erforderlich", L"Active session required"),
+                             D2D1::RectF(dashRc.left + 16.0f, dashRc.top + 62.0f, dashRc.right - 16.0f, dashRc.top + 82.0f),
+                             g_surface.FontCaption(), pal.textSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g_ui.AddHit({ ID_DROP_ZONE, 0, s2p::d2d::HitKind::DropZone, dashRc, 0, 0, true });
+
+            const bool showCancel = st.fileStats.transferring;
+            const int btnCount = showCancel ? 4 : 3;
+            const float bw = (cw - 28.0f - static_cast<float>(btnCount - 1) * 8.0f) / static_cast<float>(btnCount);
+            float bx = dz.left + 14.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_SENDFILES, D2D1::RectF(bx, dz.top + 106.0f, bx + bw, dz.top + 138.0f),
+                            Tr(L"Dateien senden", L"Send files"), s2p::d2d::ButtonKind::Primary,
+                            st.fileStats.active, s2p::d2d::IconKind::Upload);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_SENDFOLDERS, D2D1::RectF(bx, dz.top + 106.0f, bx + bw, dz.top + 138.0f),
+                            Tr(L"Ordner senden", L"Send folders"), s2p::d2d::ButtonKind::Secondary,
+                            st.fileStats.active, s2p::d2d::IconKind::Folder);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_OPENDL, D2D1::RectF(bx, dz.top + 106.0f, showCancel ? (bx + bw) : (dz.right - 14.0f), dz.top + 138.0f),
+                            Tr(L"Empfangsordner", L"Download folder"), s2p::d2d::ButtonKind::Secondary);
+            if (showCancel) {
+                bx += bw + 8.0f;
+                g_ui.DrawButton(g_surface, ID_BTN_CANCELFILE, D2D1::RectF(bx, dz.top + 106.0f, dz.right - 14.0f, dz.top + 138.0f),
+                                Tr(L"Abbrechen", L"Cancel"), s2p::d2d::ButtonKind::Danger);
             }
-            ss << L")";
+
+            float frac = 0.0f;
+            std::wstring progTxt = Tr(L"Bereit", L"Idle");
+            if (st.fileStats.transferring) {
+                uint64_t tot = std::max<uint64_t>(st.fileStats.batchTotalBytes, st.fileStats.currentFileTotal);
+                uint64_t done = (st.fileStats.batchTotalBytes > 0) ? st.fileStats.batchCompletedBytes : st.fileStats.currentFileBytes;
+                frac = tot > 0 ? static_cast<float>(done) / static_cast<float>(tot) : 0.0f;
+                int pct = static_cast<int>(std::clamp(frac * 100.0f, 0.0f, 100.0f));
+                std::wostringstream ps;
+                ps << (st.fileStats.isSending ? Tr(L"Sende: ", L"Sending: ") : Tr(L"Empfange: ", L"Receiving: "))
+                   << st.fileStats.currentFileName << L" · " << pct << L"% · "
+                   << std::fixed << std::setprecision(1) << st.fileStats.currentSpeedMBps << L" MB/s";
+                progTxt = ps.str();
+            } else if (!st.fileStats.lastEvent.empty()) {
+                progTxt = st.fileStats.lastEvent;
+                if (st.fileStats.batchCompleted) frac = 1.0f;
+            }
+            g_ui.DrawTextBox(g_surface, progTxt,
+                             D2D1::RectF(dz.left + 14.0f, dz.top + 146.0f, dz.right - 14.0f, dz.top + 164.0f),
+                             g_surface.FontCaption(), pal.textSecondary);
+            g_ui.DrawProgressBar(g_surface,
+                                 D2D1::RectF(dz.left + 14.0f, dz.top + 168.0f, dz.right - 14.0f, dz.top + 176.0f),
+                                 frac, frac >= 0.99f ? pal.success : pal.accent);
+            y += 200.0f;
         }
-        if (fs.queuedFiles > 0) {
-            ss << L"  [+" << fs.queuedFiles << L" in Warteschlange]";
+
+        auto hist = g_engine ? g_engine->GetFileTransferHistory() : std::vector<s2p::FileTransferHistoryItem>{};
+        const size_t showCount = std::min<size_t>(hist.size(), 15);
+        const float histH = 58.0f + (showCount > 0 ? static_cast<float>(showCount) * 34.0f : 36.0f);
+        {
+            D2D1_RECT_F hc{ left, y, left + cw, y + histH };
+            g_ui.DrawCard(g_surface, hc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Letzte Übertragungen", L"Recent Transfers"),
+                             D2D1::RectF(hc.left + 14.0f, hc.top + 10.0f, hc.right - 150.0f, hc.top + 34.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+            g_ui.DrawButton(g_surface, ID_BTN_CLEAR_HIST,
+                            D2D1::RectF(hc.right - 134.0f, hc.top + 10.0f, hc.right - 14.0f, hc.top + 36.0f),
+                            Tr(L"Verlauf leeren", L"Clear history"), s2p::d2d::ButtonKind::Secondary, !hist.empty());
+
+            float ry = hc.top + 46.0f;
+            if (showCount == 0) {
+                g_ui.DrawTextBox(g_surface, Tr(L"Noch keine Übertragungen in dieser Sitzung.", L"No transfers in this session yet."),
+                                 D2D1::RectF(hc.left + 14.0f, ry, hc.right - 14.0f, ry + 28.0f),
+                                 g_surface.FontBody(), pal.textSecondary);
+            } else {
+                for (size_t i = 0; i < showCount; ++i) {
+                    const auto& item = hist[i];
+                    g_ui.DrawIcon(g_surface, item.isSend ? s2p::d2d::IconKind::Upload : s2p::d2d::IconKind::Download,
+                                  D2D1::RectF(hc.left + 14.0f, ry + 6.0f, hc.left + 30.0f, ry + 22.0f),
+                                  item.isSend ? pal.accent : pal.success);
+                    std::wstring meta = item.name + L"  ·  " + FormatBytesHuman(item.bytes) +
+                                        (item.timestamp.empty() ? L"" : (L"  ·  " + item.timestamp));
+                    g_ui.DrawTextBox(g_surface, meta,
+                                     D2D1::RectF(hc.left + 36.0f, ry, hc.right - 146.0f, ry + 28.0f),
+                                     g_surface.FontBody(), pal.textPrimary);
+                    if (!item.fullPath.empty()) {
+                        g_ui.DrawButton(g_surface, ID_BTN_HIST_EXPL_BASE + static_cast<int>(i),
+                                        D2D1::RectF(hc.right - 136.0f, ry + 2.0f, hc.right - 14.0f, ry + 28.0f),
+                                        Tr(L"Im Explorer", L"Show file"), s2p::d2d::ButtonKind::Secondary);
+                    }
+                    ry += 34.0f;
+                }
+            }
+            y += histH + 12.0f;
         }
-        return ss.str();
-    }
-    if (!fs.lastEvent.empty()) {
-        return fs.lastEvent;
-    }
-    if (fs.active) {
-        return L"Dateitransfer bereit (Dateien/Ordner hierher ziehen)";
-    }
-    return L"Dateitransfer: Nur bei aktiver Session verfuegbar";
-}
+    } else if (g_activeTab == 3) {
+        // ==================== TAB 3: EINSTELLUNGEN ====================
+        g_ui.DrawTextBox(g_surface, Tr(L"KVM, Quick-HUD & Tastenkürzel", L"KVM, Quick-HUD & Hotkeys"),
+                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        y += 34.0f;
 
-void UpdateUi() {
-    if (!g_hwnd || !g_engine) return;
-    auto st = g_engine->GetStatus();
+        // Card: KVM & Quick-HUD
+        {
+            D2D1_RECT_F kc{ left, y, left + cw, y + 188.0f };
+            g_ui.DrawCard(g_surface, kc);
+            g_ui.DrawTextBox(g_surface, Tr(L"KVM & In-Stream Quick-HUD (100% Hook-Frei)", L"KVM & In-Stream Quick-HUD (100% Hook-Free)"),
+                             D2D1::RectF(kc.left + 14.0f, kc.top + 10.0f, kc.right - 14.0f, kc.top + 32.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
 
-    std::wostringstream hdr;
-    hdr << st.stateText << L"\r\nPC-IPs: ";
-    for (size_t i = 0; i < st.localIps.size(); ++i) {
-        if (i > 0) hdr << L", ";
-        hdr << s2p::Utf8ToWide(st.localIps[i]);
-    }
-    hdr << L"\r\nMonitore (" << st.localMonitors.size() << L"): ";
-    for (size_t i = 0; i < st.localMonitors.size(); ++i) {
-        if (i > 0) hdr << L"  |  ";
-        hdr << L"#" << (i + 1) << L" " << st.localMonitors[i].width << L"x" << st.localMonitors[i].height
-            << L"@" << st.localMonitors[i].refreshHz << L"Hz";
-        if (i < st.localMonitorHdr.size() && st.localMonitorHdr[i].isHdr) {
-            int nits = static_cast<int>(std::lround(st.localMonitorHdr[i].sdrWhiteScale * 80.0f));
-            hdr << L" [HDR " << nits << L" Nits]";
-        } else {
-            hdr << L" [SDR]";
+            const float half = (cw - 36.0f) * 0.5f;
+            const wchar_t* edgeLbls[5] = {
+                Tr(L"Edge-KVM: Aus (Klick / Strg+Alt+K)", L"Edge KVM: Off (Click / Hotkey)"),
+                Tr(L"Edge-KVM: Linker Rand", L"Edge KVM: Left edge"),
+                Tr(L"Edge-KVM: Rechter Rand", L"Edge KVM: Right edge"),
+                Tr(L"Edge-KVM: Oberer Rand", L"Edge KVM: Top edge"),
+                Tr(L"Edge-KVM: Unterer Rand", L"Edge KVM: Bottom edge")
+            };
+            int edgeIdx = std::clamp<int>(static_cast<int>(g_edgeKvmMode), 0, 4);
+            g_rcDropEdgeKvm = D2D1::RectF(kc.left + 14.0f, kc.top + 40.0f, kc.left + 14.0f + half, kc.top + 72.0f);
+            g_ui.DrawDropdown(g_surface, ID_DROP_EDGE_KVM, g_rcDropEdgeKvm, edgeLbls[edgeIdx]);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_CLIPBOARD,
+                                  D2D1::RectF(kc.left + 22.0f + half, kc.top + 38.0f, kc.right - 12.0f, kc.top + 74.0f),
+                                  Tr(L"Zwischenablage sync", L"Clipboard sync"), L"", g_clipboardEnabled);
+
+            g_ui.DrawSlider(g_surface, ID_SLD_MOUSE_SPEED,
+                            D2D1::RectF(kc.left + 14.0f, kc.top + 84.0f, kc.left + 14.0f + half, kc.top + 122.0f),
+                            Tr(L"Maus-Tempo", L"Mouse speed"), std::to_wstring(g_mouseSpeedPct) + L" %",
+                            static_cast<float>(g_mouseSpeedPct), 50.0f, 300.0f);
+            g_ui.DrawSlider(g_surface, ID_SLD_SCROLL_SPEED,
+                            D2D1::RectF(kc.left + 22.0f + half, kc.top + 84.0f, kc.right - 14.0f, kc.top + 122.0f),
+                            Tr(L"Scroll-Tempo", L"Scroll speed"), std::to_wstring(g_scrollSpeedPct) + L" %",
+                            static_cast<float>(g_scrollSpeedPct), 50.0f, 400.0f);
+
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_HUD_VISIBLE,
+                                  D2D1::RectF(kc.left + 12.0f, kc.top + 134.0f, kc.left + 12.0f + half, kc.top + 172.0f),
+                                  Tr(L"Quick-HUD anzeigen", L"Show Quick-HUD"), L"", g_hudVisible);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_HUD_AUTOHIDE,
+                                  D2D1::RectF(kc.left + 22.0f + half, kc.top + 134.0f, kc.right - 12.0f, kc.top + 172.0f),
+                                  Tr(L"Quick-HUD Auto-Hide", L"Quick-HUD Auto-Hide"),
+                                  Tr(L"Am oberen Rand einklappen", L"Collapse at top edge"), g_hudAutoHide);
+            y += 200.0f;
         }
-        if (st.localMonitors[i].isPrimary) hdr << L" (Primary)";
-    }
 
-    s2p::ui::StatusTone newTone = st.sessionActive ? s2p::ui::StatusTone::Success : s2p::ui::StatusTone::Neutral;
-    std::wstring heroTitle = st.sessionActive
-                                 ? s2p::lang::Tr(L"Session aktiv", L"Session active")
-                                 : s2p::lang::Tr(L"Bereit \u2014 Warte auf Laptop", L"Ready \u2014 Waiting for Laptop");
-    if (st.sessionActive && !st.streams.empty()) {
-        double totalMbps = 0.0;
-        for (const auto& s : st.streams) totalMbps += s.mbps;
-        std::wostringstream hs;
-        hs << (st.senderName.empty() ? L"Laptop" : st.senderName)
-           << L"  \u2022  " << std::fixed << std::setprecision(1) << st.streams[0].fps << L" FPS"
-           << L"  \u2022  " << std::setprecision(1) << st.streams[0].avgDecodeMs << L" ms"
-           << L"  \u2022  " << std::setprecision(1) << totalMbps << L" Mbit/s";
-        heroTitle = hs.str();
-    }
-    if (newTone != g_heroTone) {
-        g_heroTone = newTone;
-        RECT dotRc{ 0, 0, DpiScale(60, g_currentDpi), DpiScale(132, g_currentDpi) };
-        InvalidateRect(g_hwnd, &dotRc, FALSE);
-    }
-    SetDlgItemTextW(g_hwnd, IDC_HERO_TITLE, heroTitle.c_str());
+        // Card: Configurable Hotkeys (Stream Window)
+        {
+            D2D1_RECT_F hkRc{ left, y, left + cw, y + 232.0f };
+            g_ui.DrawCard(g_surface, hkRc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Stream-Fenster Tastenkürzel", L"Stream Window Hotkeys"),
+                             D2D1::RectF(hkRc.left + 14.0f, hkRc.top + 10.0f, hkRc.right - 150.0f, hkRc.top + 32.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+            g_ui.DrawButton(g_surface, ID_BTN_HK_RESET,
+                            D2D1::RectF(hkRc.right - 134.0f, hkRc.top + 10.0f, hkRc.right - 14.0f, hkRc.top + 34.0f),
+                            Tr(L"Standard", L"Reset"), s2p::d2d::ButtonKind::Secondary);
 
-    SetDlgItemTextW(g_hwnd, IDC_INFO_LABEL, hdr.str().c_str());
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_DISCONN), (st.sessionActive && !g_disconnBusy.load()) ? TRUE : FALSE);
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_SHOW_STREAMS), st.hasHiddenStreams ? TRUE : FALSE);
-    InvalidateRect(GetDlgItem(g_hwnd, IDC_BTN_DISCONN), nullptr, FALSE);
-    InvalidateRect(GetDlgItem(g_hwnd, IDC_BTN_SHOW_STREAMS), nullptr, FALSE);
-
-    BOOL fileReady = st.fileStats.active ? TRUE : FALSE;
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_SENDFILE), fileReady);
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_SENDFOLDER), fileReady);
-    EnableWindow(GetDlgItem(g_hwnd, IDC_BTN_CANCELFILE), st.fileStats.transferring ? TRUE : FALSE);
-
-    int progVal = 0;
-    if (st.fileStats.transferring) {
-        if (st.fileStats.isSending && st.fileStats.batchTotalBytes > 0) {
-            uint64_t doneBytes = st.fileStats.batchCompletedBytes + st.fileStats.currentFileBytes;
-            progVal = static_cast<int>(std::clamp<uint64_t>(
-                (doneBytes * 1000ULL) / st.fileStats.batchTotalBytes, 0ULL, 1000ULL));
-        } else if (st.fileStats.isSending && st.fileStats.batchTotalFiles > 0) {
-            progVal = static_cast<int>(std::clamp<uint64_t>(
-                (static_cast<uint64_t>(st.fileStats.batchCompletedFiles) * 1000ULL) / st.fileStats.batchTotalFiles, 0ULL, 1000ULL));
-        } else if (st.fileStats.currentFileTotal > 0) {
-            progVal = static_cast<int>(std::clamp<uint64_t>(
-                (st.fileStats.currentFileBytes * 1000ULL) / st.fileStats.currentFileTotal, 0ULL, 1000ULL));
+            std::vector<s2p::HotkeyBinding> list = {
+                g_hotkeys.toggleKvm, g_hotkeys.toggleFullscreen, g_hotkeys.exitFullscreenKvm, g_hotkeys.toggleHud
+            };
+            auto conflicts = s2p::FindHotkeyConflicts(list);
+            const wchar_t* labels[4] = {
+                Tr(L"KVM (Maus/Tastatur) umschalten", L"Toggle KVM capture"),
+                Tr(L"Vollbild / Fenster wechseln", L"Toggle Fullscreen"),
+                Tr(L"Vollbild & KVM verlassen", L"Exit Fullscreen & KVM"),
+                Tr(L"Quick-HUD ein-/ausblenden", L"Toggle Quick-HUD")
+            };
+            float hy = hkRc.top + 42.0f;
+            for (int i = 0; i < 4; ++i) {
+                bool rec = (g_recordingHotkeyIdx == i);
+                std::wstring keyTxt = rec ? Tr(L"Taste drücken...", L"Press key...") : s2p::FormatHotkey(list[i]);
+                g_ui.DrawHotkeyRow(g_surface, ID_HOTKEY_ROW_BASE + i,
+                                   D2D1::RectF(hkRc.left + 14.0f, hy, hkRc.right - 14.0f, hy + 34.0f),
+                                   labels[i], keyTxt, rec, !rec && conflicts[i]);
+                hy += 38.0f;
+            }
+            g_ui.DrawTextBox(g_surface,
+                             Tr(L"Klicken und Kombination drücken (ESC bricht Aufnahme ab).",
+                                L"Click a pill and press a key combination (ESC cancels)."),
+                             D2D1::RectF(hkRc.left + 14.0f, hkRc.bottom - 28.0f, hkRc.right - 14.0f, hkRc.bottom - 8.0f),
+                             g_surface.FontCaption(), pal.textSecondary);
+            y += 244.0f;
         }
-    } else if (st.fileStats.batchCompleted) {
-        progVal = 1000;
-    }
-    SendDlgItemMessageW(g_hwnd, IDC_FILE_PROGRESS, PBM_SETPOS, progVal, 0);
-    SetDlgItemTextW(g_hwnd, IDC_FILE_STATUS, FormatFileProgressText(st.fileStats).c_str());
 
-    if (!st.fileStats.active) {
-        g_lastNotifiedBatchId = 0;
-    } else if (st.fileStats.batchCompleted && st.fileStats.batchId != 0 &&
-               st.fileStats.batchId != g_lastNotifiedBatchId && !g_closing.load()) {
-        g_lastNotifiedBatchId = st.fileStats.batchId;
-        if (IsWindowVisible(g_hwnd)) {
-            MessageBoxW(g_hwnd, st.fileStats.lastEvent.c_str(), L"Dateitransfer abgeschlossen", MB_OK | MB_ICONINFORMATION);
-        } else {
-            g_nid.uFlags = NIF_INFO;
-            g_nid.dwInfoFlags = NIIF_INFO;
-            wcscpy_s(g_nid.szInfoTitle, L"Dateitransfer abgeschlossen");
-            wcsncpy_s(g_nid.szInfo, st.fileStats.lastEvent.c_str(), _TRUNCATE);
-            Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-            g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        // Card: Darstellung, System, Firewall & Trusted Laptops
+        {
+            D2D1_RECT_F sc{ left, y, left + cw, y + 186.0f };
+            g_ui.DrawCard(g_surface, sc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Darstellung, System & Sicherheit", L"Appearance, System & Security"),
+                             D2D1::RectF(sc.left + 14.0f, sc.top + 10.0f, sc.right - 14.0f, sc.top + 32.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+
+            const wchar_t* themeLbls[3] = {
+                Tr(L"Design: System (Auto)", L"Theme: System (Auto)"),
+                Tr(L"Design: Dunkel (Mica)", L"Theme: Dark (Mica)"),
+                Tr(L"Design: Hell (Mica)", L"Theme: Light (Mica)")
+            };
+            const wchar_t* langLbls[3] = { L"Sprache / Language: Auto", L"Sprache: Deutsch", L"Language: English" };
+            const float half = (cw - 36.0f) * 0.5f;
+            g_rcDropTheme = D2D1::RectF(sc.left + 14.0f, sc.top + 42.0f, sc.left + 14.0f + half, sc.top + 74.0f);
+            g_rcDropLang  = D2D1::RectF(sc.left + 22.0f + half, sc.top + 42.0f, sc.right - 14.0f, sc.top + 74.0f);
+            g_ui.DrawDropdown(g_surface, ID_DROP_THEME, g_rcDropTheme, themeLbls[std::clamp(g_themeMode, 0, 2)]);
+            g_ui.DrawDropdown(g_surface, ID_DROP_LANG, g_rcDropLang, langLbls[std::clamp(g_langMode, 0, 2)]);
+
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUTOSTART,
+                                  D2D1::RectF(sc.left + 12.0f, sc.top + 86.0f, sc.left + 12.0f + half, sc.top + 122.0f),
+                                  Tr(L"Mit Windows starten", L"Start with Windows"), L"", g_autostart);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUTOUPDATE,
+                                  D2D1::RectF(sc.left + 22.0f + half, sc.top + 86.0f, sc.right - 12.0f, sc.top + 122.0f),
+                                  Tr(L"Automatisch auf Updates prüfen", L"Auto-check for updates"), L"", g_autoUpdate);
+
+            const float bw3 = (cw - 28.0f - 16.0f) / 3.0f;
+            float bx = sc.left + 14.0f;
+            const bool updAvail = g_pendingUpdate.valid && g_pendingUpdate.updateAvailable;
+            std::wstring updLbl = g_updateBusy.load() ? Tr(L"Prüfe...", L"Checking...")
+                : (updAvail ? (L"Update: v" + s2p::FormatAppVersion(g_pendingUpdate.version))
+                            : Tr(L"Updates prüfen", L"Check updates"));
+            g_ui.DrawButton(g_surface, ID_BTN_UPDATE, D2D1::RectF(bx, sc.top + 134.0f, bx + bw3, sc.top + 168.0f),
+                            updLbl, updAvail ? s2p::d2d::ButtonKind::Primary : s2p::d2d::ButtonKind::Secondary, !g_updateBusy.load());
+            bx += bw3 + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, sc.top + 134.0f, bx + bw3, sc.top + 168.0f),
+                            Tr(L"Firewall-Ports", L"Firewall Ports"), s2p::d2d::ButtonKind::Secondary);
+            bx += bw3 + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_TRUSTED, D2D1::RectF(bx, sc.top + 134.0f, sc.right - 14.0f, sc.top + 168.0f),
+                            Tr(L"Vertraute Laptops", L"Trusted Laptops"), s2p::d2d::ButtonKind::Secondary, true, s2p::d2d::IconKind::Shield);
+            y += 198.0f;
         }
-    }
-
-    bool kvmOn = g_engine->IsKvmEnabled();
-    if (IsToggleChecked(g_hwnd, IDC_CHK_KVM) != kvmOn) {
-        SetToggleChecked(g_hwnd, IDC_CHK_KVM, kvmOn);
-    }
-
-    if (st.sessionActive != g_lastSessionActiveUi) {
-        g_lastSessionActiveUi = st.sessionActive;
-        RefreshRemoteLaptopCombo(g_hwnd);
-    }
-    const bool canRemoteConnect = (!st.sessionActive && !g_remoteLaptops.empty() && !g_remoteConnectBusy.load());
-    s2p::ui::EnableDlgItemIfChanged(g_hwnd, IDC_BTN_REMOTE_CONNECT, canRemoteConnect ? TRUE : FALSE);
-
-    std::wostringstream body;
-    if (!st.sessionActive) {
-        if (!g_remoteStatusBanner.empty() && GetTickCount64() < g_remoteStatusUntilMs) {
-            body << L"[Remote-Verbindung] " << g_remoteStatusBanner << L"\r\n\r\n";
-        }
-        body << L"Keine aktive Session. Waehle oben einen Laptop oder starte Screen2PC.Sender.exe.\r\n"
-             << L"Hinweis: 100 % User-Mode (kein Treiber, kein Test-Signing, Anti-Cheat-sicher).\r\n\r\n"
-             << L"Letzte Log-Meldungen:\r\n";
-        auto logs = s2p::Logger::Instance().GetRecentLines(5);
-        for (const auto& l : logs) body << l << L"\r\n";
     } else {
-        g_remoteStatusBanner.clear();
-        for (const auto& s : st.streams) {
-            body << L"Display " << (s.monitorIndex + 1) << L" [" << s.width << L"x" << s.height << L"]  "
-                 << s.codecName << L"  |  "
-                 << std::fixed << std::setprecision(1) << s.fps << L" FPS  |  "
-                 << std::setprecision(1) << s.mbps << L" Mbit/s  |  "
-                 << L"Dec: " << std::setprecision(1) << s.avgDecodeMs << L" ms  |  "
-                 << L"Frames: " << s.framesReceived;
-            if (s.hiddenByUser) body << L" [Versteckt]";
-            body << L"\r\n";
+        // ==================== TAB 4: DIAGNOSE ====================
+        g_ui.DrawTextBox(g_surface, Tr(L"Diagnose & Protokoll", L"Diagnostics & Log"),
+                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        y += 34.0f;
+
+        {
+            D2D1_RECT_F dc{ left, y, left + cw, y + 118.0f };
+            g_ui.DrawCard(g_surface, dc);
+            std::wostringstream sum;
+            sum << L"Version: v" << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"  |  " << st.stateText << L"\r\nPC-IPs: ";
+            for (size_t i = 0; i < st.localIps.size(); ++i) {
+                if (i > 0) sum << L", ";
+                sum << s2p::Utf8ToWide(st.localIps[i]);
+            }
+            if (!st.streams.empty()) {
+                const auto& s0 = st.streams[0];
+                sum << L"\r\nStream #0: " << s0.width << L"×" << s0.height << L" · " << s0.codecName
+                    << L" · " << std::fixed << std::setprecision(1) << s0.fps << L" FPS · Dec "
+                    << s0.avgDecodeMs << L" ms · Jitter " << s0.networkJitterMs << L" ms · FEC "
+                    << s0.fecPacketsRecovered << L" / " << s0.fecFramesDropped;
+            }
+            g_ui.DrawTextBox(g_surface, sum.str(),
+                             D2D1::RectF(dc.left + 14.0f, dc.top + 10.0f, dc.right - 14.0f, dc.top + 68.0f),
+                             g_surface.FontBody(), pal.textPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+            const float bw = (cw - 28.0f - 24.0f) * 0.25f;
+            float bx = dc.left + 14.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOGDIR, D2D1::RectF(bx, dc.top + 74.0f, bx + bw, dc.top + 106.0f),
+                            Tr(L"Log-Ordner", L"Log Folder"), s2p::d2d::ButtonKind::Secondary, true, s2p::d2d::IconKind::Folder);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOG, D2D1::RectF(bx, dc.top + 74.0f, bx + bw, dc.top + 106.0f),
+                            Tr(L"Log öffnen", L"Open Log"), s2p::d2d::ButtonKind::Secondary);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_COPY_LOG, D2D1::RectF(bx, dc.top + 74.0f, bx + bw, dc.top + 106.0f),
+                            Tr(L"Log kopieren", L"Copy Log"), s2p::d2d::ButtonKind::Secondary);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, dc.top + 74.0f, dc.right - 14.0f, dc.top + 106.0f),
+                            Tr(L"Firewall", L"Firewall"), s2p::d2d::ButtonKind::Secondary);
+            y += 130.0f;
         }
-        body << L"Dateien: Gesendet " << st.fileStats.filesSent
-             << L" | Empfangen " << st.fileStats.filesReceived << L"\r\n";
-    }
-    s2p::ui::SetDlgItemTextIfChanged(g_hwnd, IDC_STATS_TEXT, body.str().c_str());
-}
 
-void OpenFirewallPortsElevated() {
-    const wchar_t* cmdArgs =
-        L"/c netsh advfirewall firewall delete rule name=\"Screen2PC\" >nul 2>&1 & "
-        L"netsh advfirewall firewall delete rule name=\"Screen2PC Discovery\" >nul 2>&1 & "
-        L"netsh advfirewall firewall add rule name=\"Screen2PC\" dir=in action=allow protocol=TCP localport=48211-48215 & "
-        L"netsh advfirewall firewall add rule name=\"Screen2PC Discovery\" dir=in action=allow protocol=UDP localport=48210,48215,48216,48217,48219";
-    ShellExecuteW(g_hwnd, L"runas", L"cmd.exe", cmdArgs, nullptr, SW_HIDE);
-}
-
-void LayoutMainControls(HWND hwnd, UINT dpi) {
-    g_currentDpi = dpi;
-    if (g_font) DeleteObject(g_font);
-    if (g_boldFont) DeleteObject(g_boldFont);
-    if (g_titleFont) DeleteObject(g_titleFont);
-    if (g_monoFont) DeleteObject(g_monoFont);
-    g_font = CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_boldFont = CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_titleFont = CreateFontW(-DpiScale(16, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_monoFont = CreateFontW(-DpiScale(12, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-
-    auto mv = [&](int id, int x, int y, int w, int h, HFONT font = nullptr) {
-        HWND c = GetDlgItem(hwnd, id);
-        if (!c) return;
-        MoveWindow(c, DpiScale(x, dpi), DpiScale(y, dpi), DpiScale(w, dpi), DpiScale(h, dpi), TRUE);
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : g_font), TRUE);
-    };
-
-    // Hero Card (16, 12, 548, 158)
-    mv(IDC_HERO_TITLE,       46,  20, 504, 22, g_titleFont);
-    mv(IDC_INFO_LABEL,       46,  44, 504, 80);
-    mv(IDC_BTN_DISCONN,      28, 130, 258, 30, g_boldFont);
-    mv(IDC_BTN_SHOW_STREAMS, 294,130, 258, 30, g_boldFont);
-
-    // Segmented Tab Bar (16, 180, 548, 32)
-    mv(IDC_TAB_OVERVIEW,     16, 180, 178, 32, g_boldFont);
-    mv(IDC_TAB_TRANSFER,    201, 180, 178, 32, g_boldFont);
-    mv(IDC_TAB_SETTINGS,    386, 180, 178, 32, g_boldFont);
-
-    // Tab 0: Uebersicht
-    // Card 0: Laptop verbinden (16, 222, 548, 58)
-    mv(IDC_LBL_REMOTE_LAPTOP,   30, 240,  62, 22, g_boldFont);
-    mv(IDC_REMOTE_LAPTOP_COMBO, 96, 238, 250, 180);
-    mv(IDC_BTN_REMOTE_CONNECT, 354, 237, 114, 28, g_boldFont);
-    mv(IDC_BTN_REMOTE_SCAN,    474, 237,  76, 28);
-
-    // Card 1: Schnellsteuerung (16, 290, 548, 166)
-    mv(IDC_CHK_FULLSCR,      30, 300, 520, 26);
-    mv(IDC_CHK_CLIPBOARD,    30, 328, 520, 26);
-    mv(IDC_CHK_KVM,          30, 356, 520, 26);
-    mv(IDC_LBL_MOUSE_SPEED,  30, 389, 164, 22, g_boldFont);
-    mv(IDC_TB_MOUSE_SPEED,  198, 387, 290, 26);
-    mv(IDC_VAL_MOUSE_SPEED, 492, 389,  58, 22, g_boldFont);
-    mv(IDC_LBL_SCROLL_SPEED, 30, 420, 164, 22, g_boldFont);
-    mv(IDC_TB_SCROLL_SPEED, 198, 418, 290, 26);
-    mv(IDC_VAL_SCROLL_SPEED,492, 420,  58, 22, g_boldFont);
-
-    // Card 2: Live-Stream-Daten (16, 466, 548, 216)
-    mv(IDC_LBL_TELEMETRY,    30, 478, 520, 20, g_boldFont);
-    mv(IDC_STATS_TEXT,       28, 502, 524, 168, g_monoFont);
-
-    // Tab 1: Dateitransfer
-    // Drop Zone Card (16, 222, 548, 146)
-    mv(IDC_DROP_TITLE,       32, 272, 516, 24, g_titleFont);
-    mv(IDC_DROP_SUB,         32, 300, 516, 20);
-    // Transfer Action Card (16, 380, 548, 134)
-    mv(IDC_BTN_SENDFILE,     30, 396, 168, 32);
-    mv(IDC_BTN_SENDFOLDER,  206, 396, 168, 32);
-    mv(IDC_BTN_OPEN_DL,     382, 396, 168, 32);
-    mv(IDC_FILE_PROGRESS,    30, 442, 412, 22);
-    mv(IDC_BTN_CANCELFILE,  450, 440, 100, 26);
-    mv(IDC_FILE_STATUS,      30, 474, 520, 20);
-
-    // Tab 2: Einstellungen
-    // Card 1: App & Autostart (16, 222, 548, 240)
-    mv(IDC_CHK_AUTOSTART,    30, 232, 520, 26);
-    mv(IDC_CHK_AUTOUPDATE,   30, 260, 520, 26);
-    mv(IDC_CHK_STREAM_HUD,   30, 288, 520, 26);
-    mv(IDC_CHK_SMOOTH_VSYNC, 30, 316, 520, 26);
-    mv(IDC_CHK_AUDIO,        30, 344, 520, 26);
-    mv(IDC_LBL_EDGE_KVM,     30, 378, 164, 22, g_boldFont);
-    mv(IDC_EDGE_KVM_COMBO,  198, 375, 352, 160);
-    mv(IDC_LBL_LANG,         30, 418, 164, 22, g_boldFont);
-    mv(IDC_LANG_COMBO,      198, 415, 352, 140);
-
-    // Card 2: Werkzeuge & Sicherheit (16, 474, 548, 106)
-    mv(IDC_BTN_COLORS,       30, 490, 256, 34);
-    mv(IDC_BTN_TRUSTED,     294, 490, 256, 34);
-    mv(IDC_BTN_FIREWALL,     30, 532, 168, 34);
-    mv(IDC_BTN_OPEN_LOG,    206, 532, 168, 34);
-    mv(IDC_BTN_UPDATE,      382, 532, 168, 34);
-}
-
-void ApplyReceiverLanguage(HWND hwnd) {
-    using s2p::lang::Tr;
-    std::wstring title = L"Screen2PC Receiver v" + s2p::FormatAppVersion(s2p::CurrentAppVersion()) +
-                         Tr(L" (PC - Treiberfrei)", L" (PC - Driver-free)");
-    SetWindowTextW(hwnd, title.c_str());
-
-    SetDlgItemTextW(hwnd, IDC_BTN_DISCONN,      Tr(L"Aktive Session trennen", L"Disconnect Session"));
-    SetDlgItemTextW(hwnd, IDC_BTN_SHOW_STREAMS, Tr(L"Streamfenster einblenden", L"Show Stream Windows"));
-
-    SetDlgItemTextW(hwnd, IDC_TAB_OVERVIEW,     Tr(L"Uebersicht", L"Overview"));
-    SetDlgItemTextW(hwnd, IDC_TAB_TRANSFER,     Tr(L"Dateitransfer", L"File Transfer"));
-    SetDlgItemTextW(hwnd, IDC_TAB_SETTINGS,     Tr(L"Einstellungen", L"Settings"));
-
-    SetDlgItemTextW(hwnd, IDC_LBL_REMOTE_LAPTOP,  Tr(L"Laptop:", L"Laptop:"));
-    SetDlgItemTextW(hwnd, IDC_BTN_REMOTE_CONNECT, g_remoteConnectBusy.load()
-                                                      ? Tr(L"Anfrage...", L"Connecting...")
-                                                      : Tr(L"Verbinden", L"Connect"));
-    SetDlgItemTextW(hwnd, IDC_BTN_REMOTE_SCAN,    Tr(L"Pruefen", L"Check"));
-    RefreshRemoteLaptopCombo(hwnd);
-
-    SetDlgItemTextW(hwnd, IDC_CHK_FULLSCR,      Tr(L"Streams im randlosen Vollbild starten (F11)", L"Start streams in borderless fullscreen (F11)"));
-    SetDlgItemTextW(hwnd, IDC_CHK_CLIPBOARD,    Tr(L"Geteilte Zwischenablage (Text & Bilder)", L"Shared Clipboard (Text & Images)"));
-    SetDlgItemTextW(hwnd, IDC_CHK_KVM,          Tr(L"KVM: Maus & Tastatur an Laptop (Strg+Alt+K)", L"KVM: Mouse & Keyboard to Laptop (Ctrl+Alt+K)"));
-    SetDlgItemTextW(hwnd, IDC_LBL_MOUSE_SPEED,  Tr(L"Maus-Tempo (KVM):", L"Mouse Speed (KVM):"));
-    SetDlgItemTextW(hwnd, IDC_LBL_SCROLL_SPEED, Tr(L"Scroll-Tempo (KVM):", L"Scroll Speed (KVM):"));
-    SetDlgItemTextW(hwnd, IDC_LBL_TELEMETRY,    Tr(L"Live-Stream-Daten (FPS, Decode-Latenz, Mbit/s)", L"Live Stream Telemetry (FPS, Decode Latency, Mbps)"));
-
-    SetDlgItemTextW(hwnd, IDC_DROP_TITLE,       Tr(L"Dateien oder Ordner hierher ziehen", L"Drop files or folders here"));
-    SetDlgItemTextW(hwnd, IDC_DROP_SUB,         Tr(L"Werden direkt an den verbundenen Laptop gesendet", L"Sent directly to the connected Laptop"));
-    SetDlgItemTextW(hwnd, IDC_BTN_SENDFILE,     Tr(L"Datei(en) senden...", L"Send file(s)..."));
-    SetDlgItemTextW(hwnd, IDC_BTN_SENDFOLDER,   Tr(L"Ordner senden...", L"Send folder..."));
-    SetDlgItemTextW(hwnd, IDC_BTN_OPEN_DL,      Tr(L"Downloads oeffnen", L"Open Downloads"));
-    SetDlgItemTextW(hwnd, IDC_BTN_CANCELFILE,   Tr(L"Abbrechen", L"Cancel"));
-
-    SetDlgItemTextW(hwnd, IDC_CHK_AUTOSTART,    Tr(L"Mit Windows starten (System-Tray)", L"Start with Windows (System Tray)"));
-    SetDlgItemTextW(hwnd, IDC_CHK_AUTOUPDATE,   Tr(L"Beim Start auf GitHub-Updates pruefen", L"Check GitHub updates on startup"));
-    SetDlgItemTextW(hwnd, IDC_CHK_STREAM_HUD,   Tr(L"In-Stream-Overlay (FPS / Latenz / Mbit/s) anzeigen", L"Show In-Stream Overlay (FPS / Latency / Mbps)"));
-    SetDlgItemTextW(hwnd, IDC_CHK_SMOOTH_VSYNC, Tr(L"Smooth-Modus (VSync / G-Sync, kein Tearing)", L"Smooth Mode (VSync / G-Sync, Tear-Free)"));
-    SetDlgItemTextW(hwnd, IDC_CHK_AUDIO,        Tr(L"Laptop-Ton am PC wiedergeben (WASAPI Audio)", L"Play laptop audio on PC (WASAPI Audio)"));
-    SetDlgItemTextW(hwnd, IDC_LBL_EDGE_KVM,     Tr(L"Edge-KVM Kante:", L"Edge KVM Border:"));
-    SetDlgItemTextW(hwnd, IDC_LBL_LANG,         Tr(L"Sprache / Language:", L"Language / Sprache:"));
-    SetDlgItemTextW(hwnd, IDC_BTN_COLORS,       Tr(L"Farbe & HDR pro Monitor...", L"Color & HDR per Monitor..."));
-    SetDlgItemTextW(hwnd, IDC_BTN_TRUSTED,      Tr(L"Vertraute Geraete...", L"Trusted Devices..."));
-    SetDlgItemTextW(hwnd, IDC_BTN_FIREWALL,     Tr(L"Firewall (Admin)", L"Firewall (Admin)"));
-    SetDlgItemTextW(hwnd, IDC_BTN_OPEN_LOG,     Tr(L"Diagnose-Log oeffnen", L"Open Diagnostic Log"));
-    SetDlgItemTextW(hwnd, IDC_BTN_UPDATE,       DefaultUpdateButtonText().c_str());
-
-    if (g_tooltip) {
-        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_BTN_REMOTE_CONNECT),
-            Tr(L"Fordert den ausgewaehlten Laptop auf, sich sofort mit diesem PC zu verbinden.",
-               L"Requests the selected laptop to immediately connect to this PC."));
-        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_CHK_FULLSCR),
-            Tr(L"Oeffnet Streamfenster direkt im randlosen Vollbild (F11 zum Umschalten).",
-               L"Opens stream windows directly in borderless fullscreen (F11 to toggle)."));
-        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_CHK_KVM),
-            Tr(L"Aktiviert Maus- und Tastatursteuerung des Laptops direkt im Streamfenster (Strg+Alt+K).",
-               L"Enables Laptop mouse and keyboard control inside the stream window (Ctrl+Alt+K)."));
-        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_CHK_AUTOSTART),
-            Tr(L"Startet Screen2PC Receiver minimiert im System-Tray (Task-Manager Autostart).",
-               L"Starts Screen2PC Receiver minimized in the system tray (Task Manager Startup)."));
-        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_CHK_STREAM_HUD),
-            Tr(L"Zeigt FPS, Latenz, Bitrate und KVM-Status oben im Streamfenster an (Shortcut: Strg+Alt+H).",
-               L"Shows FPS, latency, bitrate, and KVM status at the top of the stream window (Shortcut: Ctrl+Alt+H)."));
-        s2p::ui::SetControlTooltip(g_tooltip, hwnd, GetDlgItem(hwnd, IDC_CHK_SMOOTH_VSYNC),
-            Tr(L"Aktiviert VSync / G-Sync-kompatible Ausgabe fuer fluessigeres Scrollen & Video ohne Tearing (AUS = minimale Roh-Latenz).",
-               L"Enables VSync / G-Sync-compatible presentation for smoother scrolling & video without tearing (OFF = lowest raw latency)."));
-    }
-    InvalidateRect(hwnd, nullptr, TRUE);
-}
-
-void CreateUiControls(HWND hwnd) {
-    auto addCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
-        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                               0, 0, 10, 10, hwnd,
-                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                               GetModuleHandleW(nullptr), nullptr);
-    };
-
-    s2p::lang::SetLangMode(static_cast<int>(LoadUintPref(L"LangMode", 0)));
-
-    // Hero
-    addCtrl(L"STATIC", L"Bereit \u2014 Warte auf Laptop", SS_ENDELLIPSIS, IDC_HERO_TITLE);
-    addCtrl(L"STATIC", L"Initialisiere...", 0, IDC_INFO_LABEL);
-    addCtrl(L"BUTTON", L"Aktive Session trennen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_DISCONN);
-    addCtrl(L"BUTTON", L"Streamfenster einblenden", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_SHOW_STREAMS);
-
-    // Tabs
-    addCtrl(L"BUTTON", L"Uebersicht", BS_OWNERDRAW | WS_TABSTOP, IDC_TAB_OVERVIEW);
-    addCtrl(L"BUTTON", L"Dateitransfer", BS_OWNERDRAW | WS_TABSTOP, IDC_TAB_TRANSFER);
-    addCtrl(L"BUTTON", L"Einstellungen", BS_OWNERDRAW | WS_TABSTOP, IDC_TAB_SETTINGS);
-
-    // Tab 0: Uebersicht - Remote Laptop Connect
-    addCtrl(L"STATIC", L"Laptop:", SS_CENTERIMAGE, IDC_LBL_REMOTE_LAPTOP);
-    addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_REMOTE_LAPTOP_COMBO);
-    addCtrl(L"BUTTON", L"Verbinden", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_REMOTE_CONNECT);
-    addCtrl(L"BUTTON", L"Pruefen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_REMOTE_SCAN);
-
-    // Tab 0: Uebersicht
-    HWND chk = addCtrl(L"BUTTON", L"Streams im randlosen Vollbild starten (F11)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_FULLSCR);
-    SetToggleChecked(hwnd, IDC_CHK_FULLSCR, LoadBoolPref(L"StartFullscreen", 1));
-
-    HWND chkClip = addCtrl(L"BUTTON", L"Geteilte Zwischenablage (Text & Bilder)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_CLIPBOARD);
-    bool clipPref = LoadBoolPref(L"ClipboardSync", 1);
-    SetToggleChecked(hwnd, IDC_CHK_CLIPBOARD, clipPref);
-    if (g_engine) g_engine->SetClipboardEnabled(clipPref);
-
-    HWND chkKvm = addCtrl(L"BUTTON", L"KVM: Maus & Tastatur an Laptop (Strg+Alt+K)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_KVM);
-    bool kvmPref = LoadBoolPref(L"KvmEnabled", 1);
-    SetToggleChecked(hwnd, IDC_CHK_KVM, kvmPref);
-    if (g_engine) g_engine->SetKvmEnabled(kvmPref);
-
-    addCtrl(L"STATIC", L"Maus-Tempo (KVM):", SS_CENTERIMAGE, IDC_LBL_MOUSE_SPEED);
-    HWND tbMouse = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, IDC_TB_MOUSE_SPEED);
-    SendMessageW(tbMouse, TBM_SETRANGE, TRUE, MAKELONG(s2p::KvmInput::kMinSpeedPct, s2p::KvmInput::kMaxSpeedPct));
-    SendMessageW(tbMouse, TBM_SETTICFREQ, 50, 0);
-    SendMessageW(tbMouse, TBM_SETPAGESIZE, 0, 25);
-    uint32_t mousePct = s2p::KvmInput::ClampSpeedPct(LoadUintPref(L"KvmMouseSpeedPct", s2p::KvmInput::kDefaultMouseSpeedPct));
-    SendMessageW(tbMouse, TBM_SETPOS, TRUE, static_cast<LPARAM>(mousePct));
-    addCtrl(L"STATIC", (std::to_wstring(mousePct) + L" %").c_str(), SS_RIGHT | SS_CENTERIMAGE, IDC_VAL_MOUSE_SPEED);
-    if (g_engine) g_engine->SetKvmMouseSpeedPct(mousePct);
-
-    addCtrl(L"STATIC", L"Scroll-Tempo (KVM):", SS_CENTERIMAGE, IDC_LBL_SCROLL_SPEED);
-    HWND tbScroll = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, IDC_TB_SCROLL_SPEED);
-    SendMessageW(tbScroll, TBM_SETRANGE, TRUE, MAKELONG(s2p::KvmInput::kMinSpeedPct, s2p::KvmInput::kMaxSpeedPct));
-    SendMessageW(tbScroll, TBM_SETTICFREQ, 50, 0);
-    SendMessageW(tbScroll, TBM_SETPAGESIZE, 0, 25);
-    uint32_t scrollPct = s2p::KvmInput::ClampSpeedPct(LoadUintPref(L"KvmScrollSpeedPct", s2p::KvmInput::kDefaultScrollSpeedPct));
-    SendMessageW(tbScroll, TBM_SETPOS, TRUE, static_cast<LPARAM>(scrollPct));
-    addCtrl(L"STATIC", (std::to_wstring(scrollPct) + L" %").c_str(), SS_RIGHT | SS_CENTERIMAGE, IDC_VAL_SCROLL_SPEED);
-    if (g_engine) g_engine->SetKvmScrollSpeedPct(scrollPct);
-
-    addCtrl(L"STATIC", L"Live-Stream-Daten (FPS, Decode-Latenz, Mbit/s)", SS_NOPREFIX, IDC_LBL_TELEMETRY);
-    addCtrl(L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, IDC_STATS_TEXT);
-
-    // Tab 1: Dateitransfer
-    addCtrl(L"STATIC", L"Dateien oder Ordner hierher ziehen", SS_CENTER, IDC_DROP_TITLE);
-    addCtrl(L"STATIC", L"Werden direkt an den verbundenen Laptop gesendet", SS_CENTER, IDC_DROP_SUB);
-    addCtrl(L"BUTTON", L"Datei(en) senden...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_SENDFILE);
-    addCtrl(L"BUTTON", L"Ordner senden...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_SENDFOLDER);
-    addCtrl(L"BUTTON", L"Downloads oeffnen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_OPEN_DL);
-    HWND prog = addCtrl(PROGRESS_CLASSW, L"", PBS_SMOOTH, IDC_FILE_PROGRESS);
-    SendMessageW(prog, PBM_SETRANGE32, 0, 1000);
-    addCtrl(L"BUTTON", L"Abbrechen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_CANCELFILE);
-    addCtrl(L"STATIC", L"Dateitransfer: Bereit", SS_ENDELLIPSIS, IDC_FILE_STATUS);
-
-    // Tab 2: Einstellungen
-    HWND chkAuto = addCtrl(L"BUTTON", L"Mit Windows starten (System-Tray)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOSTART);
-    SetToggleChecked(hwnd, IDC_CHK_AUTOSTART, s2p::IsAutostartEnabled());
-
-    HWND chkUpd = addCtrl(L"BUTTON", L"Beim Start auf GitHub-Updates pruefen", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUTOUPDATE);
-    SetToggleChecked(hwnd, IDC_CHK_AUTOUPDATE, LoadBoolPref(L"AutoUpdateCheck", 1));
-
-    HWND chkHud = addCtrl(L"BUTTON", L"In-Stream-Overlay (FPS / Latenz / Mbit/s) anzeigen", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_STREAM_HUD);
-    bool hudPref = LoadBoolPref(L"StreamHudEnabled", 1);
-    SetToggleChecked(hwnd, IDC_CHK_STREAM_HUD, hudPref);
-    if (g_engine) g_engine->SetStreamHudEnabled(hudPref);
-
-    HWND chkSmooth = addCtrl(L"BUTTON", L"Smooth-Modus (VSync / G-Sync, kein Tearing)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_SMOOTH_VSYNC);
-    bool smoothPref = LoadBoolPref(L"SmoothVSync", 0);
-    SetToggleChecked(hwnd, IDC_CHK_SMOOTH_VSYNC, smoothPref);
-    if (g_engine) g_engine->SetSmoothVSync(smoothPref);
-    (void)chkSmooth;
-
-    addCtrl(L"BUTTON", L"Laptop-Ton am PC wiedergeben (WASAPI Audio)", BS_OWNERDRAW | WS_TABSTOP, IDC_CHK_AUDIO);
-    bool audioPref = LoadBoolPref(L"AudioEnabled", 1);
-    SetToggleChecked(hwnd, IDC_CHK_AUDIO, audioPref);
-    if (g_engine) g_engine->SetAudioEnabled(audioPref);
-
-    addCtrl(L"STATIC", L"Edge-KVM Kante:", SS_CENTERIMAGE, IDC_LBL_EDGE_KVM);
-    HWND edgeCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_EDGE_KVM_COMBO);
-    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Aus (Manuell / ESC)"));
-    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Linke Kante"));
-    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Rechte Kante"));
-    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Obere Kante"));
-    SendMessageW(edgeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Untere Kante"));
-    int savedEdge = std::clamp(static_cast<int>(LoadUintPref(L"EdgeKvmMode", 0)), 0, 4);
-    SendMessageW(edgeCb, CB_SETCURSEL, savedEdge, 0);
-    if (g_engine) g_engine->SetEdgeKvmMode(static_cast<s2p::EdgeKvmMode>(savedEdge));
-
-    addCtrl(L"STATIC", L"Sprache / Language:", SS_CENTERIMAGE, IDC_LBL_LANG);
-    HWND langCb = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_LANG_COMBO);
-    SendMessageW(langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Auto (Windows)"));
-    SendMessageW(langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Deutsch"));
-    SendMessageW(langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
-    SendMessageW(langCb, CB_SETCURSEL, s2p::lang::GetLangMode(), 0);
-
-    addCtrl(L"BUTTON", L"Farbe & HDR pro Monitor...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_COLORS);
-    addCtrl(L"BUTTON", L"Vertraute Geraete...", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_TRUSTED);
-    addCtrl(L"BUTTON", L"Firewall (Admin)", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_FIREWALL);
-    addCtrl(L"BUTTON", L"Diagnose-Log oeffnen", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_OPEN_LOG);
-    addCtrl(L"BUTTON", DefaultUpdateButtonText().c_str(), BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_UPDATE);
-
-    g_tooltip = s2p::ui::CreateTooltipWindow(hwnd);
-
-    LayoutMainControls(hwnd, GetWindowDpiSafe(hwnd));
-    ApplyReceiverTheme(hwnd, s2p::ui::IsSystemDarkMode());
-    ApplyReceiverLanguage(hwnd);
-    ApplyReceiverTabVisibility(hwnd);
-}
-
-void ShowTrayMenu(HWND hwnd) {
-    using s2p::lang::Tr;
-    POINT pt{};
-    GetCursorPos(&pt);
-    HMENU menu = CreatePopupMenu();
-
-    if (g_engine && !g_engine->GetStatus().sessionActive) {
-        g_remoteLaptops = g_engine->GetTrustedDevices();
-        const int maxItems = static_cast<int>(std::min<size_t>(g_remoteLaptops.size(), kMaxTrayRemoteLaptops));
-        for (int i = 0; i < maxItems; ++i) {
-            std::wstring name = g_remoteLaptops[i].name.empty() ? L"Laptop" : g_remoteLaptops[i].name;
-            std::wstring label = Tr(L"Mit ", L"Connect to ") + name + Tr(L" verbinden", L"");
-            AppendMenuW(menu, MF_STRING | (g_remoteConnectBusy.load() ? MF_GRAYED : MF_ENABLED),
-                        static_cast<UINT_PTR>(IDM_REMOTE_CONNECT_BASE + i), label.c_str());
-        }
-        if (maxItems > 0) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        {
+            auto lines = s2p::Logger::Instance().GetRecentLines(32);
+            const float lh = std::max(280.0f, 36.0f + static_cast<float>(lines.size()) * 16.0f);
+            D2D1_RECT_F lc{ left, y, left + cw, y + lh };
+            g_ui.DrawCard(g_surface, lc);
+            float ly = lc.top + 12.0f;
+            for (const auto& ln : lines) {
+                g_ui.DrawTextBox(g_surface, ln,
+                                 D2D1::RectF(lc.left + 12.0f, ly, lc.right - 12.0f, ly + 16.0f),
+                                 g_surface.FontMono(), pal.textSecondary);
+                ly += 16.0f;
+            }
+            y += lh + 12.0f;
         }
     }
 
-    AppendMenuW(menu, MF_STRING, IDM_SHOW, Tr(L"Statusfenster oeffnen", L"Open Status Window"));
-    bool hasHidden = g_engine && g_engine->HasHiddenStreamWindows();
-    AppendMenuW(menu, MF_STRING | (hasHidden ? MF_ENABLED : MF_GRAYED),
-                IDM_SHOW_STREAMS, Tr(L"Streamfenster wieder einblenden", L"Show Stream Windows"));
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log oeffnen", L"Open Diagnostic Log"));
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner oeffnen", L"Open Log Folder"));
-    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, Tr(L"Nach Updates suchen", L"Check for Updates"));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr(L"Beenden", L"Exit"));
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
-    DestroyMenu(menu);
+    const float totalContentH = std::max(0.0f, y - contentTopOrigin + 10.0f);
+    rt->PopAxisAlignedClip();
+    g_ui.DrawScrollBar(g_surface, vpRc, totalContentH);
+
+    // 3. Inline Modal: Vertraute Laptops
+    if (g_trustedModalOpen) {
+        g_ui.AddHit({ ID_MODAL_BACKDROP, 0, s2p::d2d::HitKind::ModalBackdrop,
+                      D2D1::RectF(0, 0, vpW, vpH), 0, 0, true });
+        rt->FillRectangle(D2D1::RectF(0, 0, vpW, vpH), g_surface.Brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.52f)));
+
+        const float mw = std::min(620.0f, vpW - 60.0f);
+        const float mh = std::min(430.0f, vpH - 60.0f);
+        D2D1_RECT_F mrc{ (vpW - mw) * 0.5f, (vpH - mh) * 0.5f, (vpW + mw) * 0.5f, (vpH + mh) * 0.5f };
+        rt->FillRoundedRectangle(D2D1::RoundedRect(mrc, 12.0f, 12.0f), g_surface.Brush(pal.bgPopup));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(mrc, 12.0f, 12.0f), g_surface.Brush(pal.borderStrong), 1.4f);
+
+        g_ui.DrawTextBox(g_surface, Tr(L"Vertraute Laptops (PIN-Kopplung & MAC)", L"Trusted Laptops (PIN Pairing & MAC)"),
+                         D2D1::RectF(mrc.left + 18.0f, mrc.top + 14.0f, mrc.right - 110.0f, mrc.top + 38.0f),
+                         g_surface.FontTitle(), pal.textPrimary);
+        g_ui.DrawButton(g_surface, ID_MODAL_CLOSE,
+                        D2D1::RectF(mrc.right - 98.0f, mrc.top + 14.0f, mrc.right - 16.0f, mrc.top + 42.0f),
+                        Tr(L"Schließen", L"Close"), s2p::d2d::ButtonKind::Secondary);
+
+        float ry = mrc.top + 56.0f;
+        if (g_trustedCache.empty()) {
+            g_ui.DrawTextBox(g_surface,
+                             Tr(L"Noch keine vertrauten Laptops gespeichert.", L"No trusted laptops saved yet."),
+                             D2D1::RectF(mrc.left + 18.0f, ry, mrc.right - 18.0f, ry + 32.0f),
+                             g_surface.FontBody(), pal.textSecondary);
+        } else {
+            const size_t maxRows = std::min<size_t>(g_trustedCache.size(), 8);
+            for (size_t i = 0; i < maxRows; ++i) {
+                const auto& e = g_trustedCache[i];
+                D2D1_RECT_F rowRc{ mrc.left + 16.0f, ry, mrc.right - 16.0f, ry + 36.0f };
+                g_ui.DrawCard(g_surface, rowRc, false, false, false, 6.0f);
+                std::wstring macTxt = !e.macStr.empty() ? e.macStr : L"LAN";
+                std::wstring line = (e.name.empty() ? L"Laptop" : e.name) + L" · " + e.lastIp + L" · " + macTxt;
+                g_ui.DrawTextBox(g_surface, line, D2D1::RectF(rowRc.left + 10.0f, rowRc.top, rowRc.right - 178.0f, rowRc.bottom),
+                                 g_surface.FontBody(), pal.textPrimary);
+                g_ui.DrawButton(g_surface, ID_MODAL_WOL_BASE + static_cast<int>(i),
+                                D2D1::RectF(rowRc.right - 170.0f, rowRc.top + 4.0f, rowRc.right - 96.0f, rowRc.bottom - 4.0f),
+                                L"WoL", s2p::d2d::ButtonKind::AccentSoft, !e.macStr.empty());
+                g_ui.DrawButton(g_surface, ID_MODAL_DEL_BASE + static_cast<int>(i),
+                                D2D1::RectF(rowRc.right - 88.0f, rowRc.top + 4.0f, rowRc.right - 8.0f, rowRc.bottom - 4.0f),
+                                Tr(L"Entf.", L"Remove"), s2p::d2d::ButtonKind::Danger);
+                ry += 42.0f;
+            }
+        }
+        g_ui.DrawButton(g_surface, ID_MODAL_CLEAR_ALL,
+                        D2D1::RectF(mrc.left + 16.0f, mrc.bottom - 48.0f, mrc.left + 170.0f, mrc.bottom - 14.0f),
+                        Tr(L"Alle entfernen", L"Clear all"), s2p::d2d::ButtonKind::Danger, !g_trustedCache.empty());
+    }
+
+    // 4. Floating Popups & Toast
+    g_ui.DrawOpenDropdownPopup(g_surface);
+
+    if (!g_toastMsg.empty()) {
+        if (GetTickCount64() >= g_toastUntilMs) {
+            g_toastMsg.clear();
+        } else {
+            g_ui.DrawToast(g_surface, g_toastMsg, g_toastError ? pal.danger : pal.success);
+        }
+    } else if (!g_remoteStatusBanner.empty()) {
+        if (GetTickCount64() >= g_remoteStatusUntilMs) {
+            g_remoteStatusBanner.clear();
+        } else {
+            g_ui.DrawToast(g_surface, g_remoteStatusBanner, pal.accent);
+        }
+    }
+
+    g_ui.EndFrame(totalContentH, vpRc.bottom - vpRc.top);
+    g_surface.EndPaint(targetDc);
+}
+
+void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
+    if (res.sliderId != 0 && g_engine) {
+        const float v = res.sliderValue;
+        switch (res.sliderId) {
+        case ID_SLD_AUDIO_VOL:
+            g_audioVolumePct = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(v)), 0, 100));
+            g_engine->SetAudioVolumePct(g_audioVolumePct);
+            g_audioVolIniDirty = true;
+            break;
+        case ID_SLD_MOUSE_SPEED:
+            g_mouseSpeedPct = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(v)), 50, 300));
+            g_engine->SetKvmMouseSpeedPct(g_mouseSpeedPct);
+            g_kvmSpeedIniDirty = true;
+            break;
+        case ID_SLD_SCROLL_SPEED:
+            g_scrollSpeedPct = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(v)), 50, 400));
+            g_engine->SetKvmScrollSpeedPct(g_scrollSpeedPct);
+            g_kvmSpeedIniDirty = true;
+            break;
+        case ID_SLD_CLR_BRIGHT:
+        case ID_SLD_CLR_CONTRAST:
+        case ID_SLD_CLR_GAMMA:
+        case ID_SLD_CLR_SAT:
+        case ID_SLD_CLR_RED:
+        case ID_SLD_CLR_GREEN:
+        case ID_SLD_CLR_BLUE: {
+            auto cfg = g_engine->GetMonitorColorConfig(g_selectedColorMon);
+            if (res.sliderId == ID_SLD_CLR_BRIGHT) cfg.brightnessPct = v;
+            else if (res.sliderId == ID_SLD_CLR_CONTRAST) cfg.contrastPct = v;
+            else if (res.sliderId == ID_SLD_CLR_GAMMA) cfg.gamma = v / 100.0f;
+            else if (res.sliderId == ID_SLD_CLR_SAT) cfg.saturationPct = v;
+            else if (res.sliderId == ID_SLD_CLR_RED) cfg.redGainPct = v;
+            else if (res.sliderId == ID_SLD_CLR_GREEN) cfg.greenGainPct = v;
+            else if (res.sliderId == ID_SLD_CLR_BLUE) cfg.blueGainPct = v;
+            s2p::ClampColorConfig(cfg);
+            g_engine->SetMonitorColorConfig(g_selectedColorMon, cfg);
+            g_colorIniDirty = true;
+            break;
+        }
+        default: break;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (res.dropdownId != 0 && res.dropdownIndex >= 0) {
+        const int idx = res.dropdownIndex;
+        if (res.dropdownId == ID_DROP_LAPTOPS) {
+            if (idx >= 0 && idx < static_cast<int>(g_remoteLaptops.size())) {
+                g_selectedLaptopIdx = idx;
+            }
+        } else if (res.dropdownId == ID_DROP_AUDIO_DEV) {
+            if (idx == 0) {
+                g_audioOutputDeviceId.clear();
+            } else if (idx - 1 < static_cast<int>(g_audioDevices.size())) {
+                g_audioOutputDeviceId = g_audioDevices[static_cast<size_t>(idx - 1)].id;
+            }
+            SaveStrPref(L"AudioOutputDevice", g_audioOutputDeviceId);
+            if (g_engine) g_engine->SetAudioOutputDeviceId(g_audioOutputDeviceId);
+        } else if (res.dropdownId == ID_DROP_EDGE_KVM) {
+            g_edgeKvmMode = static_cast<s2p::EdgeKvmMode>(std::clamp(idx, 0, 4));
+            SaveUintPref(L"EdgeKvmMode", static_cast<uint32_t>(g_edgeKvmMode));
+            if (g_engine) g_engine->SetEdgeKvmMode(g_edgeKvmMode);
+        } else if (res.dropdownId == ID_DROP_THEME) {
+            g_themeMode = std::clamp(idx, 0, 2);
+            SaveUintPref(L"ThemeMode", static_cast<uint32_t>(g_themeMode));
+            g_surface.ApplyTheme(hwnd, ResolveDarkTheme());
+        } else if (res.dropdownId == ID_DROP_LANG) {
+            g_langMode = std::clamp(idx, 0, 2);
+            s2p::lang::SetLangMode(g_langMode);
+            SaveUintPref(L"Language", static_cast<uint32_t>(g_langMode));
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    const int id = res.clickedId;
+    if (id == 0) return;
+
+    if (id >= ID_NAV_BASE && id <= ID_NAV_BASE + 4) {
+        g_activeTab = id - ID_NAV_BASE;
+        g_recordingHotkeyIdx = -1;
+        g_ui.SetScrollY(0.0f);
+        g_ui.CloseDropdown();
+        if (g_activeTab == 0) RefreshAudioDeviceList();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (id >= ID_PROFILE_BASE + 1 && id <= ID_PROFILE_BASE + 3) {
+        auto profId = static_cast<s2p::DesktopProfileId>(id - ID_PROFILE_BASE);
+        if (g_engine) g_engine->ApplyDesktopProfile(profId);
+        ShowToast(std::wstring(Tr(L"Profil aktiviert: ", L"Profile active: ")) +
+                  s2p::DesktopProfileShortLabel(profId, s2p::lang::IsEnglish()));
+        return;
+    }
+
+    if (id == ID_DROP_LAPTOPS) {
+        std::vector<std::wstring> items;
+        for (const auto& e : g_remoteLaptops) {
+            items.push_back((e.name.empty() ? L"Laptop" : e.name) + L" (" + e.lastIp + L")");
+        }
+        g_ui.OpenDropdown(ID_DROP_LAPTOPS, g_rcDropLaptops, items, g_selectedLaptopIdx);
+        return;
+    }
+    if (id == ID_DROP_AUDIO_DEV) {
+        RefreshAudioDeviceList();
+        std::vector<std::wstring> items = { Tr(L"Systemstandard (Standardgerät)", L"System Default Device") };
+        int sel = 0;
+        for (size_t i = 0; i < g_audioDevices.size(); ++i) {
+            items.push_back(g_audioDevices[i].name);
+            if (!g_audioOutputDeviceId.empty() && g_audioDevices[i].id == g_audioOutputDeviceId) {
+                sel = static_cast<int>(i + 1);
+            }
+        }
+        g_ui.OpenDropdown(ID_DROP_AUDIO_DEV, g_rcDropAudioDev, items, sel);
+        return;
+    }
+    if (id == ID_DROP_EDGE_KVM) {
+        g_ui.OpenDropdown(ID_DROP_EDGE_KVM, g_rcDropEdgeKvm,
+                          { Tr(L"Aus", L"Off"), Tr(L"Linker Rand", L"Left edge"), Tr(L"Rechter Rand", L"Right edge"),
+                            Tr(L"Oberer Rand", L"Top edge"), Tr(L"Unterer Rand", L"Bottom edge") },
+                          static_cast<int>(g_edgeKvmMode));
+        return;
+    }
+    if (id == ID_DROP_THEME) {
+        g_ui.OpenDropdown(ID_DROP_THEME, g_rcDropTheme,
+                          { Tr(L"System (Auto)", L"System (Auto)"), Tr(L"Dunkel (Mica)", L"Dark (Mica)"), Tr(L"Hell (Mica)", L"Light (Mica)") },
+                          g_themeMode);
+        return;
+    }
+    if (id == ID_DROP_LANG) {
+        g_ui.OpenDropdown(ID_DROP_LANG, g_rcDropLang,
+                          { L"Auto (OS)", L"Deutsch", L"English" }, g_langMode);
+        return;
+    }
+
+    if (id >= ID_MON_CARD_BASE && id < ID_MON_CARD_BASE + 8) {
+        g_selectedColorMon = static_cast<uint32_t>(id - ID_MON_CARD_BASE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    switch (id) {
+    case ID_BTN_PROBE:        StartAsyncRemoteProbe(); break;
+    case ID_BTN_REMOTE_CONN:
+        if (g_selectedLaptopIdx >= 0 && g_selectedLaptopIdx < static_cast<int>(g_remoteLaptops.size())) {
+            StartAsyncRemoteConnect(g_remoteLaptops[g_selectedLaptopIdx], false);
+        }
+        break;
+    case ID_BTN_WOL:
+        if (g_engine && g_selectedLaptopIdx >= 0 && g_selectedLaptopIdx < static_cast<int>(g_remoteLaptops.size())) {
+            if (g_engine->SendWakeOnLanToLaptop(g_remoteLaptops[g_selectedLaptopIdx])) {
+                ShowToast(Tr(L"Wake-on-LAN Paket gesendet", L"Wake-on-LAN packet sent"));
+            } else {
+                ShowToast(Tr(L"Wake-on-LAN fehlgeschlagen", L"Wake-on-LAN failed"), true);
+            }
+        }
+        break;
+    case ID_BTN_SHOW_STREAMS:
+        if (g_engine) g_engine->ShowHiddenStreamWindows();
+        break;
+    case ID_BTN_DISCONN:
+        if (g_engine && !g_disconnBusy.exchange(true)) {
+            if (g_disconnThread.joinable()) g_disconnThread.join();
+            g_disconnThread = std::thread([]() {
+                if (g_engine && !g_closing.load()) g_engine->DisconnectSession();
+                g_disconnBusy = false;
+                if (!g_closing.load() && g_hwnd) PostMessageW(g_hwnd, WM_DISCONNECT_DONE, 0, 0);
+            });
+        }
+        break;
+
+    case ID_TOG_AUDIO:
+        g_audioEnabled = !g_audioEnabled;
+        SaveBoolPref(L"AudioEnabled", g_audioEnabled);
+        if (g_engine) {
+            g_engine->SetActiveProfile(s2p::DesktopProfileId::Custom);
+            g_activeProfile = s2p::DesktopProfileId::Custom;
+            SaveUintPref(L"ActiveProfile", 0);
+            g_engine->SetAudioEnabled(g_audioEnabled);
+        }
+        break;
+    case ID_TOG_AUDIO_MUTE:
+        g_audioMuted = !g_audioMuted;
+        SaveBoolPref(L"AudioMuted", g_audioMuted);
+        if (g_engine) g_engine->SetAudioMuted(g_audioMuted);
+        break;
+    case ID_TOG_SMOOTH:
+        g_smoothVSync = !g_smoothVSync;
+        SaveBoolPref(L"SmoothVSync", g_smoothVSync);
+        if (g_engine) {
+            g_engine->SetActiveProfile(s2p::DesktopProfileId::Custom);
+            g_activeProfile = s2p::DesktopProfileId::Custom;
+            SaveUintPref(L"ActiveProfile", 0);
+            g_engine->SetSmoothVSync(g_smoothVSync);
+        }
+        break;
+    case ID_TOG_KVM:
+        g_kvmEnabled = !g_kvmEnabled;
+        SaveBoolPref(L"KvmEnabled", g_kvmEnabled);
+        if (g_engine) g_engine->SetKvmEnabled(g_kvmEnabled);
+        break;
+    case ID_TOG_FULLSCR:
+        g_startFullscreen = !g_startFullscreen;
+        SaveBoolPref(L"StartFullscreen", g_startFullscreen);
+        if (g_engine) g_engine->SetStartFullscreen(g_startFullscreen);
+        break;
+    case ID_TOG_HUD_VISIBLE:
+        g_hudVisible = !g_hudVisible;
+        SaveBoolPref(L"StreamHudEnabled", g_hudVisible);
+        if (g_engine) g_engine->SetStreamHudEnabled(g_hudVisible);
+        break;
+    case ID_TOG_HUD_AUTOHIDE:
+        g_hudAutoHide = !g_hudAutoHide;
+        SaveBoolPref(L"HudAutoHide", g_hudAutoHide);
+        if (g_engine) g_engine->SetHudAutoHide(g_hudAutoHide);
+        break;
+    case ID_TOG_CLIPBOARD:
+        g_clipboardEnabled = !g_clipboardEnabled;
+        SaveBoolPref(L"ClipboardSync", g_clipboardEnabled);
+        if (g_engine) g_engine->SetClipboardEnabled(g_clipboardEnabled);
+        break;
+
+    case ID_TOG_CLR_HDR:
+        if (g_engine) {
+            auto cfg = g_engine->GetMonitorColorConfig(g_selectedColorMon);
+            cfg.hdrOutputEnabled = !cfg.hdrOutputEnabled;
+            g_engine->SetMonitorColorConfig(g_selectedColorMon, cfg);
+            s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMon, cfg);
+        }
+        break;
+    case ID_BTN_CLR_RESET:
+        if (g_engine) {
+            s2p::MonitorColorConfig def{};
+            g_engine->SetMonitorColorConfig(g_selectedColorMon, def);
+            s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMon, def);
+            ShowToast(Tr(L"Farbkalibrierung zurückgesetzt", L"Color calibration reset"));
+        }
+        break;
+
+    case ID_DROP_ZONE:
+    case ID_BTN_SENDFILES:
+        if (g_engine) {
+            auto files = PickFilesDialog(hwnd);
+            if (!files.empty()) {
+                size_t n = g_engine->SendFiles(files);
+                if (n > 0) ShowToast(std::to_wstring(n) + Tr(L" Datei(en) eingereiht", L" file(s) queued"));
+            }
+        }
+        break;
+    case ID_BTN_SENDFOLDERS:
+        if (g_engine) {
+            auto folders = PickFoldersDialog(hwnd);
+            if (!folders.empty()) {
+                size_t n = g_engine->SendFiles(folders);
+                if (n > 0) ShowToast(std::to_wstring(n) + Tr(L" Datei(en) aus Ordner(n) eingereiht", L" file(s) queued from folder(s)"));
+            }
+        }
+        break;
+    case ID_BTN_OPENDL: {
+        std::wstring dlDir = s2p::FileTransfer::DefaultDownloadDir();
+        if (g_engine) {
+            auto st = g_engine->GetStatus();
+            if (!st.fileStats.downloadDir.empty()) dlDir = st.fileStats.downloadDir;
+        }
+        CreateDirectoryW(dlDir.c_str(), nullptr);
+        ShellExecuteW(hwnd, L"open", dlDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    }
+    case ID_BTN_CANCELFILE:
+        if (g_engine) g_engine->CancelFileTransfer();
+        break;
+    case ID_BTN_CLEAR_HIST:
+        if (g_engine) g_engine->ClearFileTransferHistory();
+        ShowToast(Tr(L"Verlauf geleert", L"History cleared"));
+        break;
+
+    case ID_BTN_HK_RESET:
+        g_hotkeys = s2p::ReceiverHotkeys{};
+        g_recordingHotkeyIdx = -1;
+        s2p::SaveReceiverHotkeys(GetReceiverIniPath(), g_hotkeys);
+        if (g_engine) g_engine->SetReceiverHotkeys(g_hotkeys);
+        ShowToast(Tr(L"Standard-Tastenkürzel wiederhergestellt", L"Default hotkeys restored"));
+        break;
+
+    case ID_TOG_AUTOSTART: {
+        bool want = !g_autostart;
+        if (s2p::SetAutostartEnabled(want)) g_autostart = want;
+        else ShowToast(Tr(L"Autostart konnte nicht geändert werden", L"Could not update autostart"), true);
+        break;
+    }
+    case ID_TOG_AUTOUPDATE:
+        g_autoUpdate = !g_autoUpdate;
+        SaveBoolPref(L"AutoUpdateCheck", g_autoUpdate);
+        break;
+    case ID_BTN_UPDATE:
+        if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) PromptAndApplyUpdate(hwnd, g_pendingUpdate);
+        else StartAsyncUpdateCheck(true);
+        break;
+    case ID_BTN_FIREWALL:
+        OpenFirewallPortsElevated();
+        break;
+    case ID_BTN_TRUSTED:
+        if (g_engine) g_trustedCache = g_engine->GetTrustedDevices();
+        g_trustedModalOpen = true;
+        g_ui.CloseDropdown();
+        break;
+
+    case ID_BTN_OPEN_LOGDIR:
+        ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogDirectory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case ID_BTN_OPEN_LOG:
+        ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case ID_BTN_COPY_LOG: {
+        auto lines = s2p::Logger::Instance().GetRecentLines(80);
+        std::wostringstream out;
+        for (const auto& l : lines) out << l << L"\r\n";
+        std::wstring text = out.str();
+        if (OpenClipboard(hwnd)) {
+            EmptyClipboard();
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+            if (hMem) {
+                void* p = GlobalLock(hMem);
+                if (p) {
+                    memcpy(p, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(hMem);
+                    SetClipboardData(CF_UNICODETEXT, hMem);
+                } else {
+                    GlobalFree(hMem);
+                }
+            }
+            CloseClipboard();
+            ShowToast(Tr(L"Diagnose-Protokoll kopiert", L"Diagnostics log copied"));
+        }
+        break;
+    }
+
+    case ID_MODAL_BACKDROP:
+    case ID_MODAL_CLOSE:
+        g_trustedModalOpen = false;
+        break;
+    case ID_MODAL_CLEAR_ALL:
+        if (g_engine && g_engine->ClearAllTrustedDevices()) {
+            g_trustedCache.clear();
+            RefreshRemoteLaptopList();
+            ShowToast(Tr(L"Alle vertrauten Laptops entfernt", L"Cleared all trusted laptops"));
+        }
+        break;
+
+    default:
+        if (id >= ID_HOTKEY_ROW_BASE && id <= ID_HOTKEY_ROW_BASE + 3) {
+            int slot = id - ID_HOTKEY_ROW_BASE;
+            g_recordingHotkeyIdx = (g_recordingHotkeyIdx == slot) ? -1 : slot;
+        } else if (id >= ID_BTN_HIST_EXPL_BASE && id < ID_BTN_HIST_EXPL_BASE + 20) {
+            int idx = id - ID_BTN_HIST_EXPL_BASE;
+            if (g_engine) {
+                auto hist = g_engine->GetFileTransferHistory();
+                if (idx >= 0 && idx < static_cast<int>(hist.size()) && !hist[idx].fullPath.empty()) {
+                    std::wstring arg = L"/select,\"" + hist[idx].fullPath + L"\"";
+                    ShellExecuteW(hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+            }
+        } else if (id >= ID_MODAL_WOL_BASE && id < ID_MODAL_WOL_BASE + 30) {
+            int idx = id - ID_MODAL_WOL_BASE;
+            if (g_engine && idx >= 0 && idx < static_cast<int>(g_trustedCache.size())) {
+                if (g_engine->SendWakeOnLanToLaptop(g_trustedCache[idx])) {
+                    ShowToast(Tr(L"Wake-on-LAN Paket gesendet", L"Wake-on-LAN packet sent"));
+                } else {
+                    ShowToast(Tr(L"Wake-on-LAN fehlgeschlagen", L"Wake-on-LAN failed"), true);
+                }
+            }
+        } else if (id >= ID_MODAL_DEL_BASE && id < ID_MODAL_DEL_BASE + 30) {
+            int idx = id - ID_MODAL_DEL_BASE;
+            if (g_engine && idx >= 0 && idx < static_cast<int>(g_trustedCache.size())) {
+                if (g_engine->RemoveTrustedDeviceByKey(g_trustedCache[idx].key)) {
+                    g_trustedCache = g_engine->GetTrustedDevices();
+                    RefreshRemoteLaptopList();
+                }
+            }
+        }
+        break;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1908,53 +1939,60 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    if (g_recordingHotkeyIdx >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
+        const uint32_t vk = static_cast<uint32_t>(wp);
+        if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+            vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+            vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+            vk == VK_LWIN || vk == VK_RWIN) {
+            return 0;
+        }
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool win = ((GetKeyState(VK_LWIN) & 0x8000) != 0) || ((GetKeyState(VK_RWIN) & 0x8000) != 0);
+        if (vk == VK_ESCAPE && !ctrl && !alt && !shift && !win) {
+            g_recordingHotkeyIdx = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        s2p::HotkeyBinding nb{};
+        nb.vk = vk;
+        if (ctrl) nb.modifiers |= MOD_CONTROL;
+        if (alt) nb.modifiers |= MOD_ALT;
+        if (shift) nb.modifiers |= MOD_SHIFT;
+        if (win) nb.modifiers |= MOD_WIN;
+
+        if (g_recordingHotkeyIdx == 0) g_hotkeys.toggleKvm = nb;
+        else if (g_recordingHotkeyIdx == 1) g_hotkeys.toggleFullscreen = nb;
+        else if (g_recordingHotkeyIdx == 2) g_hotkeys.exitFullscreenKvm = nb;
+        else if (g_recordingHotkeyIdx == 3) g_hotkeys.toggleHud = nb;
+
+        g_recordingHotkeyIdx = -1;
+        s2p::SaveReceiverHotkeys(GetReceiverIniPath(), g_hotkeys);
+        if (g_engine) g_engine->SetReceiverHotkeys(g_hotkeys);
+        ShowToast(Tr(L"Tastenkürzel gespeichert: ", L"Hotkey saved: ") + s2p::FormatHotkey(nb));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
     switch (msg) {
     case WM_CREATE:
-        if (g_wmTaskbarCreated != 0) {
-            ChangeWindowMessageFilterEx(hwnd, g_wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
-        }
-        if (g_wmShowExisting != 0) {
-            ChangeWindowMessageFilterEx(hwnd, g_wmShowExisting, MSGFLT_ALLOW, nullptr);
-        }
-        CreateUiControls(hwnd);
+        if (g_wmTaskbarCreated != 0) ChangeWindowMessageFilterEx(hwnd, g_wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
+        if (g_wmShowExisting != 0) ChangeWindowMessageFilterEx(hwnd, g_wmShowExisting, MSGFLT_ALLOW, nullptr);
+
+        g_surface.Init(hwnd, ResolveDarkTheme());
+        RefreshAudioDeviceList();
+        RefreshRemoteLaptopList();
         DragAcceptFiles(hwnd, TRUE);
-        SetTimer(hwnd, TIMER_TELEMETRY, 250, nullptr);
+        SetTimer(hwnd, TIMER_TELEMETRY, 300, nullptr);
         if (!AddTrayIcon(hwnd)) {
             g_trayRetryCount = 0;
             SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, nullptr);
         }
-
-        UpdateUi();
         StartAsyncRemoteProbe();
-        if (LoadBoolPref(L"AutoUpdateCheck", 1)) {
-            StartAsyncUpdateCheck(false);
-        }
+        if (g_autoUpdate) StartAsyncUpdateCheck(false);
         return 0;
-
-    case WM_DPICHANGED: {
-        RECT* suggested = reinterpret_cast<RECT*>(lp);
-        if (suggested) {
-            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left,
-                         suggested->bottom - suggested->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        LayoutMainControls(hwnd, HIWORD(wp));
-        return 0;
-    }
-
-    case WM_ACTIVATE:
-        if (LOWORD(wp) != WA_INACTIVE) {
-            SetToggleChecked(hwnd, IDC_CHK_AUTOSTART, s2p::IsAutostartEnabled());
-            RefreshRemoteLaptopCombo(hwnd);
-        }
-        break;
-
-    case WM_SETTINGCHANGE:
-        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
-            ApplyReceiverTheme(hwnd, s2p::ui::IsSystemDarkMode());
-        }
-        break;
 
     case WM_ERASEBKGND:
         return 1;
@@ -1962,371 +2000,230 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        RECT clientRc{};
-        GetClientRect(hwnd, &clientRc);
-        if (g_theme.brushWindow) {
-            FillRect(hdc, &clientRc, g_theme.brushWindow);
-        }
-        auto scRect = [&](int x, int y, int w, int h) -> RECT {
-            return RECT{ DpiScale(x, g_currentDpi), DpiScale(y, g_currentDpi),
-                         DpiScale(x + w, g_currentDpi), DpiScale(y + h, g_currentDpi) };
-        };
-
-        // Hero Card
-        s2p::ui::DrawCard(hdc, scRect(16, 12, 548, 158), g_theme, g_currentDpi);
-        s2p::ui::DrawStatusDot(hdc, DpiScale(31, g_currentDpi), DpiScale(31, g_currentDpi),
-                               std::max(4, DpiScale(5, g_currentDpi)),
-                               g_theme.ToneColor(g_heroTone), g_theme.bgCard);
-
-        if (g_activeTab == 0) {
-            s2p::ui::DrawCard(hdc, scRect(16, 222, 548, 58), g_theme, g_currentDpi);
-            s2p::ui::DrawCard(hdc, scRect(16, 290, 548, 166), g_theme, g_currentDpi);
-            s2p::ui::DrawCard(hdc, scRect(16, 466, 548, 216), g_theme, g_currentDpi);
-        } else if (g_activeTab == 1) {
-            s2p::ui::DrawCard(hdc, scRect(16, 222, 548, 146), g_theme, g_currentDpi, true);
-            s2p::ui::DrawCard(hdc, scRect(16, 380, 548, 134), g_theme, g_currentDpi);
-        } else if (g_activeTab == 2) {
-            s2p::ui::DrawCard(hdc, scRect(16, 222, 548, 240), g_theme, g_currentDpi);
-            s2p::ui::DrawCard(hdc, scRect(16, 474, 548, 106), g_theme, g_currentDpi);
-        }
+        RenderReceiverUi(hwnd, hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
 
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORDLG: {
-        bool inCard = false;
-        if (msg == WM_CTLCOLORSTATIC && lp) {
-            int ctrlId = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-            if (ctrlId == IDC_DROP_TITLE || ctrlId == IDC_DROP_SUB) {
-                HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, (ctrlId == IDC_DROP_TITLE) ? g_theme.textPrimary : g_theme.textSecondary);
-                SetBkColor(hdc, g_theme.bgDropZone);
-                return reinterpret_cast<LRESULT>(g_theme.brushDropZone);
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        if (mmi) {
+            UINT dpi = GetWindowDpiSafe(hwnd);
+            RECT r{ 0, 0, DpiScale(static_cast<int>(kMinWinW), dpi), DpiScale(static_cast<int>(kMinWinH), dpi) };
+            AdjustWindowRectExForDpi(&r, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE, 0, dpi);
+            mmi->ptMinTrackSize.x = r.right - r.left;
+            mmi->ptMinTrackSize.y = r.bottom - r.top;
+        }
+        return 0;
+    }
+
+    case WM_SIZE:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_DPICHANGED: {
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        if (suggested) {
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE:
+        if (g_themeMode == 0) {
+            g_surface.ApplyTheme(hwnd, ResolveDarkTheme());
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+    case WM_CHAR: {
+        auto res = g_ui.HandleMessage(hwnd, msg, wp, lp, GetWindowDpiSafe(hwnd));
+        if (msg == WM_LBUTTONUP && g_ui.ActiveId() == 0) {
+            if (g_audioVolIniDirty) {
+                g_audioVolIniDirty = false;
+                SaveUintPref(L"AudioVolumePct", g_audioVolumePct);
             }
-            inCard = IsReceiverCardControlId(ctrlId);
+            if (g_kvmSpeedIniDirty) {
+                g_kvmSpeedIniDirty = false;
+                SaveUintPref(L"KvmMouseSpeedPct", g_mouseSpeedPct);
+                SaveUintPref(L"KvmScrollSpeedPct", g_scrollSpeedPct);
+            }
+            if (g_colorIniDirty && g_engine) {
+                g_colorIniDirty = false;
+                s2p::SaveMonitorColorConfigIni(GetReceiverIniPath(), g_selectedColorMon,
+                                               g_engine->GetMonitorColorConfig(g_selectedColorMon));
+            }
         }
-        return s2p::ui::HandleCtlColor(msg, wp, g_theme, inCard);
+        if (res.sliderId != 0 || res.clickedId != 0 || (res.dropdownId != 0 && res.dropdownIndex >= 0)) {
+            HandleUiInteraction(hwnd, res);
+        } else if (res.needRepaint) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (res.handled) return 0;
+        break;
     }
 
-    case WM_DRAWITEM: {
-        const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-        if (!dis || dis->CtlType != ODT_BUTTON) break;
-        const int id = static_cast<int>(dis->CtlID);
-        if (id == IDC_TAB_OVERVIEW || id == IDC_TAB_TRANSFER || id == IDC_TAB_SETTINGS) {
-            bool active = (id == IDC_TAB_OVERVIEW && g_activeTab == 0) ||
-                          (id == IDC_TAB_TRANSFER && g_activeTab == 1) ||
-                          (id == IDC_TAB_SETTINGS && g_activeTab == 2);
-            s2p::ui::DrawModernButton(dis, g_theme,
-                                      active ? s2p::ui::ButtonStyle::TabActive : s2p::ui::ButtonStyle::TabInactive,
-                                      g_currentDpi);
-            return TRUE;
+    case WM_DROPFILES: {
+        HDROP hDrop = reinterpret_cast<HDROP>(wp);
+        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::wstring> files;
+        files.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            if (len > 0 && len < 32768) {
+                std::wstring path(len, L'\0');
+                DragQueryFileW(hDrop, i, path.data(), len + 1);
+                files.push_back(std::move(path));
+            }
         }
-        if (id == IDC_BTN_REMOTE_CONNECT) {
-            s2p::ui::DrawModernButton(dis, g_theme, s2p::ui::ButtonStyle::Primary, g_currentDpi);
-            return TRUE;
+        DragFinish(hDrop);
+        if (!files.empty() && g_engine) {
+            if (!g_engine->GetStatus().sessionActive) {
+                ShowToast(Tr(L"Aktive Session erforderlich", L"Active session required"), true);
+            } else {
+                size_t n = g_engine->SendFiles(files);
+                if (n > 0) ShowToast(std::to_wstring(n) + Tr(L" Datei(en) eingereiht", L" file(s) queued"));
+            }
         }
-        if (id == IDC_BTN_DISCONN) {
-            s2p::ui::DrawModernButton(dis, g_theme, s2p::ui::ButtonStyle::Danger, g_currentDpi);
-            return TRUE;
-        }
-        if (id == IDC_BTN_SHOW_STREAMS) {
-            bool hidden = g_engine && g_engine->HasHiddenStreamWindows();
-            s2p::ui::DrawModernButton(dis, g_theme,
-                                      hidden ? s2p::ui::ButtonStyle::Primary : s2p::ui::ButtonStyle::Secondary,
-                                      g_currentDpi);
-            return TRUE;
-        }
-        if (id == IDC_CHK_FULLSCR || id == IDC_CHK_CLIPBOARD || id == IDC_CHK_KVM ||
-            id == IDC_CHK_AUTOSTART || id == IDC_CHK_AUTOUPDATE ||
-            id == IDC_CHK_STREAM_HUD || id == IDC_CHK_SMOOTH_VSYNC || id == IDC_CHK_AUDIO) {
-            s2p::ui::DrawToggleSwitch(dis, g_theme, IsToggleChecked(hwnd, id), g_currentDpi);
-            return TRUE;
-        }
-        s2p::ui::DrawModernButton(dis, g_theme, s2p::ui::ButtonStyle::Secondary, g_currentDpi);
-        return TRUE;
+        return 0;
     }
 
-    case WM_DISPLAYCHANGE:
+    case WM_APP_HUD_SYNC:
         if (g_engine) {
-            g_engine->RefreshLocalMonitorInfo();
-            UpdateUi();
-            if (g_colorWnd && IsWindow(g_colorWnd)) {
-                PopulateColorDialog();
+            g_activeProfile = g_engine->GetActiveProfile();
+            g_smoothVSync = g_engine->IsSmoothVSync();
+            g_audioEnabled = g_engine->IsAudioEnabled();
+            g_audioMuted = g_engine->IsAudioMuted();
+            g_audioVolumePct = g_engine->GetAudioVolumePct();
+            g_hudVisible = g_engine->IsStreamHudEnabled();
+            g_hudAutoHide = g_engine->IsHudAutoHide();
+            g_kvmEnabled = g_engine->IsKvmEnabled();
+
+            SaveUintPref(L"ActiveProfile", static_cast<uint32_t>(g_activeProfile));
+            SaveBoolPref(L"SmoothVSync", g_smoothVSync);
+            SaveBoolPref(L"AudioEnabled", g_audioEnabled);
+            SaveBoolPref(L"AudioMuted", g_audioMuted);
+            SaveUintPref(L"AudioVolumePct", g_audioVolumePct);
+            SaveBoolPref(L"StreamHudEnabled", g_hudVisible);
+            SaveBoolPref(L"HudAutoHide", g_hudAutoHide);
+            SaveBoolPref(L"KvmEnabled", g_kvmEnabled);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
+    case WM_TIMER:
+        s2p::Logger::Instance().TouchUiHeartbeat();
+        if (wp == TIMER_TRAY_RETRY) {
+            ++g_trayRetryCount;
+            if (AddTrayIcon(hwnd) || g_trayRetryCount >= 60) KillTimer(hwnd, TIMER_TRAY_RETRY);
+            return 0;
+        }
+        if (wp == TIMER_TELEMETRY && g_engine) {
+            auto st = g_engine->GetStatus();
+            if (st.sessionActive != g_lastSessionActiveUi) {
+                g_lastSessionActiveUi = st.sessionActive;
+                RefreshRemoteLaptopList();
+            }
+            if (st.fileStats.batchCompleted && st.fileStats.batchId != 0 &&
+                st.fileStats.batchId != g_lastNotifiedBatchId) {
+                g_lastNotifiedBatchId = st.fileStats.batchId;
+                if (!IsWindowVisible(hwnd) && g_trayIconAdded && !st.fileStats.lastEvent.empty()) {
+                    g_nid.uFlags = NIF_INFO;
+                    g_nid.dwInfoFlags = NIIF_INFO;
+                    wcscpy_s(g_nid.szInfoTitle, L"Screen2PC Dateitransfer");
+                    wcsncpy_s(g_nid.szInfo, st.fileStats.lastEvent.c_str(), _TRUNCATE);
+                    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+                    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                }
+            }
+
+            std::wstring tip = st.sessionActive
+                ? (L"Screen2PC: " + (st.senderName.empty() ? L"Laptop" : st.senderName))
+                : L"Screen2PC Receiver (Gaming PC)";
+            if (g_trayIconAdded && tip != g_lastTrayTip) {
+                g_lastTrayTip = tip;
+                wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
+                Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+            }
+
+            const uint64_t nowMs = GetTickCount64();
+            if (nowMs - g_lastSparkSampleMs >= 320) {
+                g_lastSparkSampleMs = nowMs;
+                float fps = 0.0f, mbps = 0.0f, dec = 0.0f, jit = 0.0f;
+                if (!st.streams.empty()) {
+                    for (const auto& s : st.streams) {
+                        fps = std::max(fps, static_cast<float>(s.fps));
+                        mbps += static_cast<float>(s.mbps);
+                        dec += static_cast<float>(s.avgDecodeMs);
+                    }
+                    dec /= static_cast<float>(st.streams.size());
+                    jit = static_cast<float>(st.streams[0].networkJitterMs);
+                }
+                PushSample(g_histFps, fps);
+                PushSample(g_histMbps, mbps);
+                PushSample(g_histDecMs, dec);
+                PushSample(g_histJitterMs, jit);
+            }
+
+            if (IsWindowVisible(hwnd)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;
 
-    case WM_HSCROLL: {
-        HWND tb = reinterpret_cast<HWND>(lp);
-        if (tb) {
-            int id = GetDlgCtrlID(tb);
-            if (id == IDC_TB_MOUSE_SPEED || id == IDC_TB_SCROLL_SPEED) {
-                uint32_t pct = s2p::KvmInput::ClampSpeedPct(
-                    static_cast<uint32_t>(SendMessageW(tb, TBM_GETPOS, 0, 0)));
-                std::wstring label = std::to_wstring(pct) + L" %";
-                if (id == IDC_TB_MOUSE_SPEED) {
-                    SetDlgItemTextW(hwnd, IDC_VAL_MOUSE_SPEED, label.c_str());
-                    if (g_engine) g_engine->SetKvmMouseSpeedPct(pct);
-                    SaveUintPref(L"KvmMouseSpeedPct", pct);
-                } else {
-                    SetDlgItemTextW(hwnd, IDC_VAL_SCROLL_SPEED, label.c_str());
-                    if (g_engine) g_engine->SetKvmScrollSpeedPct(pct);
-                    SaveUintPref(L"KvmScrollSpeedPct", pct);
-                }
-                return 0;
-            }
-        }
-        break;
-    }
-
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case IDC_TAB_OVERVIEW:
-            g_activeTab = 0;
-            ApplyReceiverTabVisibility(hwnd);
-            return 0;
-        case IDC_TAB_TRANSFER:
-            g_activeTab = 1;
-            ApplyReceiverTabVisibility(hwnd);
-            return 0;
-        case IDC_TAB_SETTINGS:
-            g_activeTab = 2;
-            ApplyReceiverTabVisibility(hwnd);
-            return 0;
-        case IDC_CHK_FULLSCR: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_FULLSCR);
-            if (g_engine) g_engine->SetStartFullscreen(checked);
-            SaveBoolPref(L"StartFullscreen", checked);
-            return 0;
-        }
-        case IDC_CHK_CLIPBOARD: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_CLIPBOARD);
-            if (g_engine) g_engine->SetClipboardEnabled(checked);
-            SaveBoolPref(L"ClipboardSync", checked);
-            return 0;
-        }
-        case IDC_CHK_KVM: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_KVM);
-            if (g_engine) g_engine->SetKvmEnabled(checked);
-            SaveBoolPref(L"KvmEnabled", checked);
-            return 0;
-        }
-        case IDC_CHK_AUTOSTART: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_AUTOSTART);
-            if (!s2p::SetAutostartEnabled(checked)) {
-                SetToggleChecked(hwnd, IDC_CHK_AUTOSTART, s2p::IsAutostartEnabled());
-                MessageBoxW(hwnd, L"Autostart-Eintrag in der Registry konnte nicht geschrieben werden.",
-                            L"Screen2PC Receiver", MB_ICONWARNING);
-            }
-            return 0;
-        }
-        case IDC_CHK_AUTOUPDATE: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_AUTOUPDATE);
-            SaveBoolPref(L"AutoUpdateCheck", checked);
-            return 0;
-        }
-        case IDC_CHK_STREAM_HUD: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_STREAM_HUD);
-            if (g_engine) g_engine->SetStreamHudEnabled(checked);
-            SaveBoolPref(L"StreamHudEnabled", checked);
-            return 0;
-        }
-        case IDC_CHK_SMOOTH_VSYNC: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_SMOOTH_VSYNC);
-            if (g_engine) g_engine->SetSmoothVSync(checked);
-            SaveBoolPref(L"SmoothVSync", checked);
-            return 0;
-        }
-        case IDC_CHK_AUDIO: {
-            bool checked = ToggleSwitch(hwnd, IDC_CHK_AUDIO);
-            if (g_engine) g_engine->SetAudioEnabled(checked);
-            SaveBoolPref(L"AudioEnabled", checked);
-            return 0;
-        }
-        case IDC_EDGE_KVM_COMBO:
-            if (HIWORD(wp) == CBN_SELCHANGE) {
-                int em = std::clamp(static_cast<int>(SendDlgItemMessageW(hwnd, IDC_EDGE_KVM_COMBO, CB_GETCURSEL, 0, 0)), 0, 4);
-                SaveUintPref(L"EdgeKvmMode", static_cast<uint32_t>(em));
-                if (g_engine) g_engine->SetEdgeKvmMode(static_cast<s2p::EdgeKvmMode>(em));
-            }
-            return 0;
-        case IDC_LANG_COMBO:
-            if (HIWORD(wp) == CBN_SELCHANGE) {
-                int lm = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_LANG_COMBO, CB_GETCURSEL, 0, 0));
-                s2p::lang::SetLangMode(lm);
-                SaveUintPref(L"LangMode", static_cast<uint32_t>(lm));
-                ApplyReceiverLanguage(hwnd);
-                UpdateUi();
-            }
-            return 0;
-        case IDC_BTN_DISCONN:
-            if (g_engine && !g_disconnBusy.exchange(true)) {
-                EnableWindow(GetDlgItem(hwnd, IDC_BTN_DISCONN), FALSE);
-                if (g_disconnThread.joinable()) g_disconnThread.join();
-                g_disconnThread = std::thread([]() {
-                    if (g_engine && !g_closing.load()) {
-                        g_engine->DisconnectSession();
-                    }
-                    g_disconnBusy = false;
-                    if (!g_closing.load() && g_hwnd) {
-                        PostMessageW(g_hwnd, WM_DISCONNECT_DONE, 0, 0);
-                    }
-                });
-            }
-            return 0;
-        case IDC_BTN_SHOW_STREAMS:
-        case IDM_SHOW_STREAMS:
-            if (g_engine) {
-                g_engine->ShowHiddenStreamWindows();
-                UpdateUi();
-            }
-            return 0;
-        case IDC_BTN_REMOTE_CONNECT: {
-            HWND cb = GetDlgItem(hwnd, IDC_REMOTE_LAPTOP_COMBO);
-            LRESULT sel = cb ? SendMessageW(cb, CB_GETCURSEL, 0, 0) : CB_ERR;
-            if (sel >= 0 && static_cast<size_t>(sel) < g_remoteLaptops.size()) {
-                StartAsyncRemoteConnect(g_remoteLaptops[sel], false);
-            }
-            return 0;
-        }
-        case IDC_BTN_REMOTE_SCAN:
-            StartAsyncRemoteProbe();
-            return 0;
-        case IDC_BTN_FIREWALL:
-            OpenFirewallPortsElevated();
-            return 0;
-        case IDC_BTN_SENDFILE:
-            if (g_engine) {
-                auto files = PickFilesDialog(hwnd);
-                if (!files.empty()) g_engine->SendFiles(files);
-            }
-            return 0;
-        case IDC_BTN_SENDFOLDER:
-            if (g_engine) {
-                auto folders = PickFoldersDialog(hwnd);
-                if (!folders.empty()) g_engine->SendFiles(folders);
-            }
-            return 0;
-        case IDC_BTN_CANCELFILE:
-            if (g_engine) {
-                g_engine->CancelFileTransfer();
-            }
-            return 0;
-        case IDC_BTN_OPEN_DL:
-            ShellExecuteW(hwnd, L"open", s2p::FileTransfer::DefaultDownloadDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return 0;
-        case IDC_BTN_COLORS:
-            OpenColorSettingsWindow(hwnd);
-            return 0;
-        case IDC_BTN_TRUSTED:
-            OpenTrustedDevicesWindow(hwnd);
-            return 0;
-        case IDC_BTN_OPEN_LOG:
-        case IDM_OPEN_LOG: {
-            s2p::Logger::Instance().Flush();
-            std::wstring p = s2p::Logger::Instance().GetLogPath();
-            if (!p.empty()) {
-                ShellExecuteW(hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            return 0;
-        }
-        case IDM_OPEN_LOGDIR: {
-            s2p::Logger::Instance().Flush();
-            std::wstring d = s2p::Logger::Instance().GetLogDirectory();
-            if (!d.empty()) {
-                ShellExecuteW(hwnd, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            return 0;
-        }
-        case IDC_BTN_UPDATE:
-            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
-                PromptAndApplyUpdate(hwnd, g_pendingUpdate);
-            } else {
-                StartAsyncUpdateCheck(true);
-            }
-            return 0;
-        case IDM_SHOW:
-            ShowMainWindow(hwnd);
-            return 0;
-        case IDM_CHECK_UPDATE:
-            ShowMainWindow(hwnd);
-            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
-                PromptAndApplyUpdate(hwnd, g_pendingUpdate);
-            } else {
-                StartAsyncUpdateCheck(true);
-            }
-            return 0;
-        case IDM_EXIT:
-            DestroyWindow(hwnd);
-            return 0;
-        default: {
-            const int cmdId = LOWORD(wp);
-            if (cmdId >= IDM_REMOTE_CONNECT_BASE && cmdId < IDM_REMOTE_CONNECT_BASE + kMaxTrayRemoteLaptops) {
-                size_t idx = static_cast<size_t>(cmdId - IDM_REMOTE_CONNECT_BASE);
-                if (idx < g_remoteLaptops.size()) {
-                    StartAsyncRemoteConnect(g_remoteLaptops[idx], true);
-                }
-                return 0;
-            }
-            break;
-        }
-        }
-        break;
-
     case WM_REMOTE_PROBE_DONE: {
-        auto* found = reinterpret_cast<std::vector<s2p::RemoteLaptopProbeResult>*>(lp);
         g_remoteProbeBusy = false;
-        s2p::ui::EnableDlgItemIfChanged(hwnd, IDC_BTN_REMOTE_SCAN, TRUE);
+        auto* found = reinterpret_cast<std::vector<s2p::RemoteLaptopProbeResult>*>(lp);
         if (found) {
             if (!g_closing.load()) {
                 g_remoteProbeCache = *found;
-                RefreshRemoteLaptopCombo(hwnd);
+                RefreshRemoteLaptopList();
             }
             delete found;
         }
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
     case WM_REMOTE_CONNECT_DONE: {
         auto* msg = reinterpret_cast<RemoteConnectDoneMsg*>(lp);
         g_remoteConnectBusy = false;
-        s2p::ui::SetDlgItemTextIfChanged(hwnd, IDC_BTN_REMOTE_CONNECT,
-                                         s2p::lang::Tr(L"Verbinden", L"Connect"));
         if (msg && !g_closing.load()) {
             g_remoteStatusBanner = msg->result.message;
-            g_remoteStatusUntilMs = GetTickCount64() + 12000;
+            g_remoteStatusUntilMs = GetTickCount64() + 10000;
             if (msg->fromTray && !msg->result.accepted && !IsWindowVisible(hwnd)) {
                 g_nid.uFlags = NIF_INFO;
                 g_nid.dwInfoFlags = NIIF_WARNING;
-                wcscpy_s(g_nid.szInfoTitle, L"Screen2PC Remote-Verbindung");
+                wcscpy_s(g_nid.szInfoTitle, L"Screen2PC Remote Connect");
                 wcsncpy_s(g_nid.szInfo, msg->result.message.c_str(), _TRUNCATE);
                 Shell_NotifyIconW(NIM_MODIFY, &g_nid);
                 g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             }
-            RefreshRemoteLaptopCombo(hwnd);
-            UpdateUi();
+            RefreshRemoteLaptopList();
         }
         delete msg;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
     case WM_DISCONNECT_DONE:
-        UpdateUi();
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
 
     case WM_PIN_SHOW: {
         auto* holder = reinterpret_cast<std::shared_ptr<s2p::PinPopupSession>*>(lp);
         std::shared_ptr<s2p::PinPopupSession> session;
-        if (holder) {
-            session = *holder;
-            delete holder;
-        }
-        if (session && !g_closing.load()) {
-            ShowOrUpdatePinPopupWindow(session);
-        }
+        if (holder) { session = *holder; delete holder; }
+        if (session && !g_closing.load()) ShowOrUpdatePinPopupWindow(session);
         return 0;
     }
 
@@ -2337,21 +2234,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_VERSION_MISMATCH: {
         auto* notice = reinterpret_cast<VersionMismatchNotice*>(lp);
         if (notice) {
-            ULONGLONG now = GetTickCount64();
-            if (!g_closing.load() && !g_verPromptOpen &&
-                (g_lastVerPromptTick == 0 || (now - g_lastVerPromptTick) > 8000)) {
+            uint64_t now = GetTickCount64();
+            if (!g_closing.load() && !g_verPromptOpen && (g_lastVerPromptTick == 0 || (now - g_lastVerPromptTick) > 8000)) {
                 g_verPromptOpen = true;
                 g_lastVerPromptTick = now;
                 ShowMainWindow(hwnd);
                 std::wostringstream msg;
                 msg << notice->message << L"\r\n\r\n"
-                    << L"Moechtest du jetzt auf GitHub nach der aktuellen Version suchen?";
+                    << Tr(L"Möchtest du jetzt auf GitHub nach der aktuellen Version suchen?",
+                          L"Check GitHub for the latest version now?");
                 int ans = MessageBoxW(hwnd, msg.str().c_str(),
-                                      L"Screen2PC Versionskonflikt", MB_YESNO | MB_ICONWARNING);
+                                      Tr(L"Screen2PC Versionskonflikt", L"Screen2PC Version Mismatch"),
+                                      MB_YESNO | MB_ICONWARNING);
                 g_verPromptOpen = false;
-                if (ans == IDYES) {
-                    StartAsyncUpdateCheck(true);
-                }
+                if (ans == IDYES) StartAsyncUpdateCheck(true);
             }
             delete notice;
         }
@@ -2361,40 +2257,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_UPDATE_CHECK_DONE: {
         auto* res = reinterpret_cast<UpdateCheckResult*>(lp);
         g_updateBusy = false;
-        EnableWindow(GetDlgItem(hwnd, IDC_BTN_UPDATE), TRUE);
-
         if (res && !g_closing.load()) {
             if (res->info.valid && res->info.updateAvailable) {
                 g_pendingUpdate = res->info;
-                SetDlgItemTextW(hwnd, IDC_BTN_UPDATE, DefaultUpdateButtonText().c_str());
-
                 if (!res->userInitiated && !IsWindowVisible(hwnd)) {
                     g_nid.uFlags = NIF_INFO;
                     g_nid.dwInfoFlags = NIIF_INFO;
-                    wcscpy_s(g_nid.szInfoTitle, L"Screen2PC Update verfuegbar");
-                    std::wstring tip = L"Neue Version v" + s2p::FormatAppVersion(res->info.version) +
-                                       L" auf GitHub verfuegbar. Hier klicken zum Aktualisieren.";
+                    wcscpy_s(g_nid.szInfoTitle, Tr(L"Screen2PC Update verfügbar", L"Screen2PC Update Available"));
+                    std::wstring tip = Tr(L"Neue Version v", L"New version v") + s2p::FormatAppVersion(res->info.version) +
+                                       Tr(L" verfügbar.", L" available.");
                     wcsncpy_s(g_nid.szInfo, tip.c_str(), _TRUNCATE);
                     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
                     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                 } else {
                     PromptAndApplyUpdate(hwnd, res->info);
                 }
-            } else {
-                SetDlgItemTextW(hwnd, IDC_BTN_UPDATE, DefaultUpdateButtonText().c_str());
-                if (res->userInitiated) {
-                    if (!res->info.valid) {
-                        std::wstring errMsg = L"Update-Pruefung auf GitHub fehlgeschlagen:\r\n" + res->info.error;
-                        MessageBoxW(hwnd, errMsg.c_str(), L"Screen2PC Update", MB_ICONWARNING);
-                    } else {
-                        std::wstring okMsg = L"Screen2PC Receiver ist auf dem neuesten Stand (v" +
-                                             s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L").";
-                        MessageBoxW(hwnd, okMsg.c_str(), L"Screen2PC Update", MB_ICONINFORMATION);
-                    }
-                }
+            } else if (res->userInitiated) {
+                if (!res->info.valid) ShowToast(Tr(L"Update-Prüfung fehlgeschlagen", L"Update check failed"), true);
+                else ShowToast(Tr(L"Screen2PC ist aktuell (v", L"Screen2PC is up to date (v") + s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L")");
             }
         }
         delete res;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
@@ -2406,59 +2290,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         }
-        EnableWindow(GetDlgItem(hwnd, IDC_BTN_UPDATE), TRUE);
-        SetDlgItemTextW(hwnd, IDC_BTN_UPDATE, DefaultUpdateButtonText().c_str());
         if (dlRes && !g_closing.load()) {
-            std::wstring msg = L"Update konnte nicht gestartet werden:\r\n" + dlRes->error;
-            MessageBoxW(hwnd, msg.c_str(), L"Screen2PC Update", MB_ICONERROR);
+            MessageBoxW(hwnd, (Tr(L"Update konnte nicht gestartet werden:\r\n", L"Failed to start update:\r\n") + dlRes->error).c_str(),
+                        L"Screen2PC Update", MB_ICONERROR);
         }
         delete dlRes;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
-    case WM_DROPFILES:
-        if (g_engine) {
-            HDROP hDrop = reinterpret_cast<HDROP>(wp);
-            UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
-            std::vector<std::wstring> files;
-            files.reserve(count);
-            for (UINT i = 0; i < count; ++i) {
-                UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-                if (len > 0 && len < 32768) {
-                    std::wstring path(len, L'\0');
-                    DragQueryFileW(hDrop, i, path.data(), len + 1);
-                    files.push_back(std::move(path));
-                }
+    case WM_COMMAND: {
+        const int cmd = LOWORD(wp);
+        if (cmd >= IDM_REMOTE_CONNECT_BASE && cmd < IDM_REMOTE_CONNECT_BASE + kMaxTrayRemoteLaptops) {
+            int idx = cmd - IDM_REMOTE_CONNECT_BASE;
+            if (idx >= 0 && idx < static_cast<int>(g_remoteLaptops.size())) {
+                StartAsyncRemoteConnect(g_remoteLaptops[idx], true);
             }
-            DragFinish(hDrop);
-            if (!files.empty()) {
-                g_engine->SendFiles(files);
-            }
-        }
+        } else if (cmd == IDM_SHOW) ShowMainWindow(hwnd);
+        else if (cmd == IDM_SHOW_STREAMS && g_engine) g_engine->ShowHiddenStreamWindows();
+        else if (cmd == IDM_OPEN_LOG) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else if (cmd == IDM_OPEN_LOGDIR) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogDirectory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else if (cmd == IDM_CHECK_UPDATE) StartAsyncUpdateCheck(true);
+        else if (cmd == IDM_EXIT) DestroyWindow(hwnd);
         return 0;
-
-    case WM_TIMER:
-        s2p::Logger::Instance().TouchUiHeartbeat();
-        if (wp == TIMER_TRAY_RETRY) {
-            ++g_trayRetryCount;
-            if (AddTrayIcon(hwnd) || g_trayRetryCount >= 60) {
-                KillTimer(hwnd, TIMER_TRAY_RETRY);
-            }
-            return 0;
-        }
-        if (wp == TIMER_TELEMETRY) UpdateUi();
-        return 0;
+    }
 
     case WM_TRAYICON:
-        if (lp == WM_LBUTTONDBLCLK) {
+        if (lp == WM_LBUTTONDBLCLK) ShowMainWindow(hwnd);
+        else if (lp == WM_RBUTTONUP) ShowTrayMenu(hwnd);
+        else if (lp == NIN_BALLOONUSERCLICK) {
             ShowMainWindow(hwnd);
-        } else if (lp == WM_RBUTTONUP) {
-            ShowTrayMenu(hwnd);
-        } else if (lp == NIN_BALLOONUSERCLICK) {
-            ShowMainWindow(hwnd);
-            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
-                PromptAndApplyUpdate(hwnd, g_pendingUpdate);
-            }
+            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) PromptAndApplyUpdate(hwnd, g_pendingUpdate);
         }
         return 0;
 
@@ -2470,26 +2332,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
 
     case WM_ENDSESSION:
-        if (wp) {
-            DestroyWindow(hwnd);
-        }
+        if (wp) DestroyWindow(hwnd);
         return 0;
 
     case WM_DESTROY:
-        s2p::Logger::Instance().Trace("UI", L"WM_DESTROY begin");
         s2p::Logger::Instance().StopUiWatchdog();
         g_closing = true;
         KillTimer(hwnd, TIMER_TELEMETRY);
         KillTimer(hwnd, TIMER_TRAY_RETRY);
-        if (g_colorWnd && IsWindow(g_colorWnd)) {
-            DestroyWindow(g_colorWnd);
-            g_colorWnd = nullptr;
-        }
         DismissPinPopupWindow();
-        if (g_trustedWnd && IsWindow(g_trustedWnd)) {
-            DestroyWindow(g_trustedWnd);
-            g_trustedWnd = nullptr;
-        }
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_trayIconAdded = false;
         if (g_engine) g_engine->Stop();
@@ -2497,13 +2348,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_updateThread.joinable()) g_updateThread.join();
         if (g_remoteProbeThread.joinable()) g_remoteProbeThread.join();
         if (g_remoteConnectThread.joinable()) g_remoteConnectThread.join();
-        s2p::Logger::Instance().Trace("UI", L"WM_DESTROY complete");
+        g_surface.Shutdown();
         s2p::Logger::Instance().Flush();
-        if (g_font) { DeleteObject(g_font); g_font = nullptr; }
-        if (g_boldFont) { DeleteObject(g_boldFont); g_boldFont = nullptr; }
-        if (g_titleFont) { DeleteObject(g_titleFont); g_titleFont = nullptr; }
-        if (g_monoFont) { DeleteObject(g_monoFont); g_monoFont = nullptr; }
-        g_theme.Destroy();
         PostQuitMessage(0);
         return 0;
     }
@@ -2537,9 +2383,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
                 if (existing) break;
                 Sleep(50);
             }
-            if (existing && g_wmShowExisting != 0) {
-                PostMessageW(existing, g_wmShowExisting, 0, 0);
-            }
+            if (existing && g_wmShowExisting != 0) PostMessageW(existing, g_wmShowExisting, 0, 0);
         }
         CloseHandle(hSingleMutex);
         CoUninitialize();
@@ -2548,17 +2392,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     }
 
     s2p::RefreshAutostartPathIfNeeded();
-
-    INITCOMMONCONTROLSEX icc{
-        sizeof(icc),
-        ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES
-    };
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
     s2p::Logger::Instance().Init(L"Screen2PC_Receiver.log");
     s2p::Logger::Instance().InstallCrashHandler();
     s2p::Logger::Instance().TouchUiHeartbeat();
     s2p::Logger::Instance().StartUiWatchdog(2000);
+
     s2p::WinsockGuard wsa;
     if (!wsa.Ok()) {
         if (!startInTray) {
@@ -2570,26 +2411,62 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
         return 1;
     }
 
+    const std::wstring iniPath = GetReceiverIniPath();
+    g_themeMode = std::clamp<int>(static_cast<int>(LoadUintPref(L"ThemeMode", 0)), 0, 2);
+    g_langMode = std::clamp<int>(static_cast<int>(LoadUintPref(L"Language", 0)), 0, 2);
+    s2p::lang::SetLangMode(g_langMode);
+    g_activeProfile = static_cast<s2p::DesktopProfileId>(std::clamp<int>(static_cast<int>(LoadUintPref(L"ActiveProfile", 0)), 0, 3));
+
+    g_startFullscreen = LoadBoolPref(L"StartFullscreen", 1);
+    g_clipboardEnabled = LoadBoolPref(L"ClipboardSync", 1);
+    g_kvmEnabled = LoadBoolPref(L"KvmEnabled", 1);
+    g_hudVisible = LoadBoolPref(L"StreamHudEnabled", 1);
+    g_hudAutoHide = LoadBoolPref(L"HudAutoHide", 0);
+    g_smoothVSync = LoadBoolPref(L"SmoothVSync", 0);
+    g_audioEnabled = LoadBoolPref(L"AudioEnabled", 1);
+    g_audioMuted = LoadBoolPref(L"AudioMuted", 0);
+    g_audioVolumePct = std::clamp<uint32_t>(LoadUintPref(L"AudioVolumePct", 100), 0u, 100u);
+    g_audioOutputDeviceId = LoadStrPref(L"AudioOutputDevice", L"");
+    g_edgeKvmMode = static_cast<s2p::EdgeKvmMode>(std::clamp<int>(static_cast<int>(LoadUintPref(L"EdgeKvmMode", 0)), 0, 4));
+    g_mouseSpeedPct = std::clamp<uint32_t>(LoadUintPref(L"KvmMouseSpeedPct", 150), 50u, 300u);
+    g_scrollSpeedPct = std::clamp<uint32_t>(LoadUintPref(L"KvmScrollSpeedPct", 200), 50u, 400u);
+    g_autoUpdate = LoadBoolPref(L"AutoUpdateCheck", 1);
+    g_autostart = s2p::IsAutostartEnabled();
+    g_hotkeys = s2p::LoadReceiverHotkeys(iniPath);
+
     s2p::ReceiverEngine engine;
     g_engine = &engine;
-    const std::wstring iniPath = GetReceiverIniPath();
     engine.SetConfigIniPath(iniPath);
-    engine.SetClipboardEnabled(LoadBoolPref(L"ClipboardSync", 1));
-    engine.SetKvmEnabled(LoadBoolPref(L"KvmEnabled", 1));
-    engine.SetStreamHudEnabled(LoadBoolPref(L"StreamHudEnabled", 1));
-    engine.SetSmoothVSync(LoadBoolPref(L"SmoothVSync", 0));
+    engine.SetClipboardEnabled(g_clipboardEnabled);
+    engine.SetKvmEnabled(g_kvmEnabled);
+    engine.SetStreamHudEnabled(g_hudVisible);
+    engine.SetHudAutoHide(g_hudAutoHide);
+    engine.SetSmoothVSync(g_smoothVSync);
+    engine.SetAudioEnabled(g_audioEnabled);
+    engine.SetAudioMuted(g_audioMuted);
+    engine.SetAudioVolumePct(g_audioVolumePct);
+    engine.SetAudioOutputDeviceId(g_audioOutputDeviceId);
+    engine.SetEdgeKvmMode(g_edgeKvmMode);
+    engine.SetKvmMouseSpeedPct(g_mouseSpeedPct);
+    engine.SetKvmScrollSpeedPct(g_scrollSpeedPct);
+    engine.SetReceiverHotkeys(g_hotkeys);
+    engine.SetActiveProfile(g_activeProfile);
 
     for (uint32_t i = 0; i < s2p::kMaxMonitors; ++i) {
         engine.SetMonitorColorConfig(i, s2p::LoadMonitorColorConfigIni(iniPath, i));
     }
 
+    engine.SetHudSyncCallback([]() {
+        if (!g_closing.load() && g_hwnd && IsWindow(g_hwnd)) {
+            PostMessageW(g_hwnd, WM_APP_HUD_SYNC, 0, 0);
+        }
+    });
+
     engine.SetPinCallbacks(
         [](std::shared_ptr<s2p::PinPopupSession> session) {
             if (g_closing.load() || !g_hwnd || !IsWindow(g_hwnd) || !session) return;
             auto* holder = new std::shared_ptr<s2p::PinPopupSession>(std::move(session));
-            if (!PostMessageW(g_hwnd, WM_PIN_SHOW, 0, reinterpret_cast<LPARAM>(holder))) {
-                delete holder;
-            }
+            if (!PostMessageW(g_hwnd, WM_PIN_SHOW, 0, reinterpret_cast<LPARAM>(holder))) delete holder;
         },
         []() {
             if (!g_closing.load() && g_hwnd && IsWindow(g_hwnd)) {
@@ -2601,14 +2478,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
         [](uint16_t remoteProtoVer, const s2p::AppVersionTuple& remoteAppVer, const std::wstring& message) {
             if (g_closing.load() || !g_hwnd || !IsWindow(g_hwnd)) return;
             auto* notice = new VersionMismatchNotice{ remoteProtoVer, remoteAppVer, message };
-            if (!PostMessageW(g_hwnd, WM_VERSION_MISMATCH, 0, reinterpret_cast<LPARAM>(notice))) {
-                delete notice;
-            }
+            if (!PostMessageW(g_hwnd, WM_VERSION_MISMATCH, 0, reinterpret_cast<LPARAM>(notice))) delete notice;
         });
 
-    if (!engine.Start(LoadBoolPref(L"StartFullscreen", 1))) {
+    if (!engine.Start(g_startFullscreen)) {
         if (!startInTray) {
-            MessageBoxW(nullptr, L"Konnte Receiver-Port 48211 nicht oeffnen (evtl. blockiert ein anderer Prozess diesen Port).",
+            MessageBoxW(nullptr,
+                        L"Konnte Receiver-Port 48211 nicht öffnen (evtl. blockiert ein anderer Prozess diesen Port).",
                         L"Screen2PC Receiver", MB_ICONERROR);
         }
         if (hSingleMutex) CloseHandle(hSingleMutex);
@@ -2628,28 +2504,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     wc.lpszClassName = L"Screen2PCReceiverWnd";
     RegisterClassExW(&wc);
 
-    std::wstring title = L"Screen2PC Receiver v" + s2p::FormatAppVersion(s2p::CurrentAppVersion()) +
-                         L" (PC - Treiberfrei)";
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    std::wstring title = L"Screen2PC v" + s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L" · Gaming PC";
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     UINT sysDpi = GetDpiForSystem();
     if (sysDpi < 72) sysDpi = 96;
-    RECT wr{ 0, 0, DpiScale(kMainBaseW, sysDpi), DpiScale(kMainBaseH, sysDpi) };
+    RECT wr{ 0, 0, DpiScale(static_cast<int>(kDefaultWinW), sysDpi), DpiScale(static_cast<int>(kDefaultWinH), sysDpi) };
     AdjustWindowRectExForDpi(&wr, style, FALSE, 0, sysDpi);
 
+    // IMPORTANT: Never use WS_EX_COMPOSITED on Mica/Direct2D windows.
     g_hwnd = CreateWindowExW(
-        WS_EX_COMPOSITED, wc.lpszClassName, title.c_str(),
-        style,
+        0, wc.lpszClassName, title.c_str(), style,
         CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr);
 
     if (g_hwnd) {
         UINT realDpi = GetWindowDpiSafe(g_hwnd);
         if (realDpi != sysDpi) {
-            RECT r2{ 0, 0, DpiScale(kMainBaseW, realDpi), DpiScale(kMainBaseH, realDpi) };
+            RECT r2{ 0, 0, DpiScale(static_cast<int>(kDefaultWinW), realDpi), DpiScale(static_cast<int>(kDefaultWinH), realDpi) };
             AdjustWindowRectExForDpi(&r2, style, FALSE, 0, realDpi);
             SetWindowPos(g_hwnd, nullptr, 0, 0, r2.right - r2.left, r2.bottom - r2.top,
                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            LayoutMainControls(g_hwnd, realDpi);
         }
     }
 
@@ -2660,19 +2534,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (g_colorWnd && IsWindow(g_colorWnd) && IsDialogMessageW(g_colorWnd, &msg)) {
-            continue;
-        }
         if (g_pinPopupWnd && IsWindow(g_pinPopupWnd) && IsDialogMessageW(g_pinPopupWnd, &msg)) {
             continue;
         }
-        if (g_trustedWnd && IsWindow(g_trustedWnd) && IsDialogMessageW(g_trustedWnd, &msg)) {
-            continue;
-        }
-        if (!IsDialogMessageW(g_hwnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
     engine.Stop();

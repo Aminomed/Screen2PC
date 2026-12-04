@@ -174,6 +174,14 @@ bool SenderEngine::ClearAllTrustedPcs() {
     return ClearTrustedDevices(ini);
 }
 
+bool SenderEngine::SendWakeOnLanToTrustedPc(const TrustedDeviceEntry& pc) const {
+    uint8_t mac[6]{};
+    if (!ParseMacAddress(pc.macStr, mac)) {
+        return false;
+    }
+    return SendWakeOnLan(mac, WideToUtf8(pc.lastIp));
+}
+
 bool SenderEngine::StartRemoteConnectListener() {
     std::lock_guard<std::mutex> lk(m_remoteListenerMutex);
     if (m_remoteConnectThread.joinable()) {
@@ -1341,7 +1349,7 @@ void SenderEngine::ControlLoop() {
                         curBitrate = m_cfg.bitrateMbps;
                         nextFps = m_cfg.targetFps;
                     }
-                    if (ctrl.codec != 0) {
+                    if (ctrl.codec != 0 && ctrl.codec != 0xFF) {
                         CodecType reqC = static_cast<CodecType>(ctrl.codec);
                         if (reqC == CodecType::H264 || reqC == CodecType::HEVC ||
                             reqC == CodecType::HEVC10 || reqC == CodecType::DeltaLossless) {
@@ -1351,8 +1359,14 @@ void SenderEngine::ControlLoop() {
                     if (ctrl.targetFps != 0xFFFFFFFFu && ctrl.targetFps <= 240u) {
                         nextFps = ctrl.targetFps;
                     }
+                    if (ctrl.audioControl == 1) {
+                        SetAudioEnabled(true);
+                    } else if (ctrl.audioControl == 2) {
+                        SetAudioEnabled(false);
+                    }
                     Logger::Instance().Info("SND-HUD", L"PC Quick-HUD requested stream update: codec=" +
-                        std::to_wstring(static_cast<uint32_t>(nextCodec)) + L", fps=" + std::to_wstring(nextFps));
+                        std::to_wstring(static_cast<uint32_t>(nextCodec)) + L", fps=" + std::to_wstring(nextFps) +
+                        L", profile=" + std::to_wstring(ctrl.profileId));
                     ReconfigureStream(nextCodec, curBitrate, nextFps);
                     HudStreamControlCallback cbCopy;
                     {
@@ -1360,7 +1374,7 @@ void SenderEngine::ControlLoop() {
                         cbCopy = m_hudControlCb;
                     }
                     if (cbCopy) {
-                        cbCopy(nextCodec, nextFps);
+                        cbCopy(nextCodec, nextFps, ctrl.profileId, ctrl.audioControl, ctrl.dimControl);
                     }
                 }
             } else {
@@ -1573,7 +1587,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                                             L" resolvedCodec=" + std::to_wstring(static_cast<int>(resolvedCodec)));
         w->desiredCodec.store(static_cast<uint8_t>(resolvedCodec));
         if (w->streamIndex == 0 && m_hudControlCb) {
-            m_hudControlCb(resolvedCodec, w->desiredTargetFps.load());
+            m_hudControlCb(resolvedCodec, w->desiredTargetFps.load(), 0, 0, 0);
         }
         ReconfigureStreamPayload req{};
         req.streamIndex = w->streamIndex;
@@ -1872,6 +1886,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     int64_t nextEncodeQpc = 0;
     double smoothedEncMs = 0.0;
     double smoothedSendMs = 0.0;
+    JitterEstimator sendJitter;
+    uint32_t windowRemoteKeyReqs = 0;
 
     ID3D11Device* activeD3dDevice = capture.Device();
     auto handleDynamicResizeIfNeeded = [&]() {
@@ -2222,8 +2238,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         }
 
         // Check async ABR / Auto-Bitrate feedback from latest completed SendPacket
+        const uint32_t remoteKeyReqs = w->remoteKeyframeReqCount.exchange(0, std::memory_order_relaxed);
+        windowRemoteKeyReqs += remoteKeyReqs;
         if (sendMsUpdated.exchange(false, std::memory_order_acquire)) {
             const double sendMs = latestSendMs.load(std::memory_order_relaxed);
+            sendJitter.Update(static_cast<double>(NowUs()) / 1000.0, 0.0);
             windowSendMsSum += sendMs;
             ++windowSendCount;
             smoothedSendMs = (smoothedSendMs <= 0.0) ? sendMs : (smoothedSendMs * 0.75 + sendMs * 0.25);
@@ -2236,7 +2255,6 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 const double upSendThreshMs = autoBitrate
                     ? std::max<double>(6.0, dynBudgetMs * 0.45)
                     : 8.0;
-                const uint32_t remoteKeyReqs = w->remoteKeyframeReqCount.exchange(0, std::memory_order_relaxed);
                 const bool pastGrace = (nowQpc >= autoBitrateGraceUntilQpc);
 
                 if (autoBitrate && pastGrace && remoteKeyReqs > 0 && liveBitrateMbps > minBitrateMbps) {
@@ -2536,12 +2554,18 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             w->stats.avgEncodeMs = windowEncodeCount > 0 ? (windowEncodeMsSum / static_cast<double>(windowEncodeCount)) : 0.0;
             w->stats.avgSendMs = windowSendCount > 0 ? (windowSendMsSum / static_cast<double>(windowSendCount)) : 0.0;
             w->stats.losslessSettleActive = losslessSettleActive;
+            w->stats.networkJitterMs = sendJitter.JitterMs();
+            w->stats.networkQuality = static_cast<uint8_t>(ComputeNetworkQuality(
+                sendJitter.JitterMs(),
+                static_cast<uint64_t>(windowRemoteKeyReqs) * 4ULL,
+                (windowRemoteKeyReqs >= 2) ? 1ULL : 0ULL));
             windowStart = now;
             windowFrames = 0;
             windowEncodeMsSum = 0.0;
             windowEncodeCount = 0;
             windowSendMsSum = 0.0;
             windowSendCount = 0;
+            windowRemoteKeyReqs = 0;
         }
     }
 

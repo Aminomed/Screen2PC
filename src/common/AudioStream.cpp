@@ -5,6 +5,7 @@
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <propsys.h>
 #include <avrt.h>
 #include <wrl/client.h>
 
@@ -330,8 +331,71 @@ void AudioSender::WorkerLoop() {
 }
 
 // ============================================================================
-// AudioReceiver (PC UDP 48219 -> WASAPI Shared Render)
+// Audio Output Device Enumeration & AudioReceiver (PC UDP 48219 -> WASAPI)
 // ============================================================================
+
+std::vector<AudioOutputDevice> EnumerateAudioOutputDevices() {
+    std::vector<AudioOutputDevice> result;
+
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInited = SUCCEEDED(hrCom);
+
+    constexpr PROPERTYKEY kPkeyDeviceFriendlyName = {
+        { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+    };
+
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    if (SUCCEEDED(hr) && enumerator) {
+        std::wstring defaultId;
+        Microsoft::WRL::ComPtr<IMMDevice> defDev;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+            LPWSTR defIdW = nullptr;
+            if (SUCCEEDED(defDev->GetId(&defIdW)) && defIdW) {
+                defaultId = defIdW;
+                CoTaskMemFree(defIdW);
+            }
+        }
+
+        Microsoft::WRL::ComPtr<IMMDeviceCollection> coll;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &coll)) && coll) {
+            UINT count = 0;
+            if (SUCCEEDED(coll->GetCount(&count))) {
+                for (UINT i = 0; i < count; ++i) {
+                    Microsoft::WRL::ComPtr<IMMDevice> dev;
+                    if (FAILED(coll->Item(i, &dev)) || !dev) continue;
+
+                    LPWSTR idW = nullptr;
+                    if (FAILED(dev->GetId(&idW)) || !idW) continue;
+                    std::wstring devId = idW;
+                    CoTaskMemFree(idW);
+
+                    std::wstring devName = devId;
+                    Microsoft::WRL::ComPtr<IPropertyStore> props;
+                    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+                        PROPVARIANT var{};
+                        PropVariantInit(&var);
+                        if (SUCCEEDED(props->GetValue(kPkeyDeviceFriendlyName, &var))) {
+                            if (var.vt == VT_LPWSTR && var.pwszVal && var.pwszVal[0] != L'\0') {
+                                devName = var.pwszVal;
+                            }
+                        }
+                        PropVariantClear(&var);
+                    }
+
+                    AudioOutputDevice entry;
+                    entry.id = std::move(devId);
+                    entry.name = std::move(devName);
+                    entry.isDefault = (!defaultId.empty() && entry.id == defaultId);
+                    result.push_back(std::move(entry));
+                }
+            }
+        }
+    }
+
+    if (comInited) CoUninitialize();
+    return result;
+}
 
 AudioReceiver::~AudioReceiver() {
     Stop();
@@ -339,6 +403,19 @@ AudioReceiver::~AudioReceiver() {
 
 void AudioReceiver::SetVolumePct(uint32_t pct) {
     m_volumePct.store(std::clamp<uint32_t>(pct, 0u, 100u));
+}
+
+void AudioReceiver::SetOutputDeviceId(const std::wstring& deviceId) {
+    std::lock_guard<std::mutex> lk(m_deviceMutex);
+    if (m_outputDeviceId != deviceId) {
+        m_outputDeviceId = deviceId;
+        m_deviceChangeGen.fetch_add(1, std::memory_order_release);
+    }
+}
+
+std::wstring AudioReceiver::GetOutputDeviceId() const {
+    std::lock_guard<std::mutex> lk(m_deviceMutex);
+    return m_outputDeviceId;
 }
 
 bool AudioReceiver::Start(uint16_t listenPort) {
@@ -431,6 +508,9 @@ void AudioReceiver::RenderLoop() {
             continue;
         }
 
+        const uint64_t devGen = m_deviceChangeGen.load(std::memory_order_acquire);
+        const std::wstring targetDevId = GetOutputDeviceId();
+
         Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
         Microsoft::WRL::ComPtr<IMMDevice> device;
         Microsoft::WRL::ComPtr<IAudioClient> client;
@@ -438,7 +518,14 @@ void AudioReceiver::RenderLoop() {
 
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
         if (SUCCEEDED(hr) && enumerator) {
-            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+            if (!targetDevId.empty()) {
+                hr = enumerator->GetDevice(targetDevId.c_str(), &device);
+                if (FAILED(hr) || !device) {
+                    hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+                }
+            } else {
+                hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+            }
         }
         if (SUCCEEDED(hr) && device) {
             hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
@@ -461,7 +548,8 @@ void AudioReceiver::RenderLoop() {
 
         if (SUCCEEDED(client->Start())) {
             Logger::Instance().Info("AUDIO_RECV", L"WASAPI audio playback active (48000 Hz Stereo)");
-            while (m_running.load() && m_enabled.load()) {
+            while (m_running.load() && m_enabled.load() &&
+                   m_deviceChangeGen.load(std::memory_order_acquire) == devGen) {
                 UINT32 padding = 0;
                 hr = client->GetCurrentPadding(&padding);
                 if (FAILED(hr)) break;
@@ -513,7 +601,8 @@ void AudioReceiver::RenderLoop() {
             client->Stop();
         }
 
-        if (m_running.load() && m_enabled.load()) {
+        if (m_running.load() && m_enabled.load() &&
+            m_deviceChangeGen.load(std::memory_order_acquire) == devGen) {
             Sleep(250);
         }
     }

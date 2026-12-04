@@ -24,6 +24,11 @@
 #include "../common/ColorProfile.h"
 #include "../common/NvdecDecoder.h"
 #include "../common/AudioStream.h"
+#include "../common/DesktopProfiles.h"
+#include "../common/WakeOnLan.h"
+#include "../common/Hotkeys.h"
+#include "../common/NetworkQuality.h"
+#include "../common/D2DUi.h"
 #include "../common/Pairing.h"
 #include "../common/Updater.h"
 #include "../common/Protocol.h"
@@ -2110,6 +2115,189 @@ void TestPhase4AudioHudHevc10AndEdgeKvm() {
     std::cout << "[PASS] TestPhase4AudioHudHevc10AndEdgeKvm\n";
 }
 
+void TestV2ProfilesWolHotkeysQualityAndHistory() {
+    // 1. HudStreamControlPayload size & backwards-compatible zero defaults
+    static_assert(sizeof(s2p::HudStreamControlPayload) == 8, "HudStreamControlPayload size mismatch");
+    s2p::HudStreamControlPayload hud{};
+    CHECK(hud.codec == 0 && hud.profileId == 0 && hud.audioControl == 0 &&
+          hud.dimControl == 0 && hud.targetFps == 0,
+          "Default HudStreamControlPayload fields must be zero");
+
+    // 2. Desktop Profiles
+    auto pWork = s2p::GetDesktopProfileSpec(s2p::DesktopProfileId::WorkText);
+    CHECK(pWork.codec == s2p::CodecType::DeltaLossless && pWork.kvmEnabled && !pWork.audioEnabled &&
+          !pWork.smoothVSync && !pWork.dimLaptop && pWork.displayModeOverride == -1,
+          "WorkText profile spec mismatch");
+
+    auto pVideo = s2p::GetDesktopProfileSpec(s2p::DesktopProfileId::VideoCinema);
+    CHECK(pVideo.codec == s2p::CodecType::HEVC && pVideo.kvmEnabled && pVideo.audioEnabled &&
+          pVideo.smoothVSync && !pVideo.dimLaptop,
+          "VideoCinema profile spec mismatch");
+
+    auto pBat = s2p::GetDesktopProfileSpec(s2p::DesktopProfileId::BatteryMobile);
+    CHECK(pBat.codec == s2p::CodecType::HEVC && pBat.targetFps == 30 && pBat.streamAdvanced &&
+          pBat.displayModeOverride == 1 && !pBat.audioEnabled && pBat.dimLaptop,
+          "BatteryMobile profile spec mismatch");
+
+    // 3. Wake-on-LAN MAC parsing & 102-byte Magic Packet
+    uint8_t macColon[6]{}, macDash[6]{}, macRaw[6]{}, macBad[6]{};
+    CHECK(s2p::ParseMacAddress(L"A8:A1:59:3C:11:04", macColon), "ParseMacAddress colon failed");
+    CHECK(s2p::ParseMacAddress(L"a8-a1-59-3c-11-04", macDash), "ParseMacAddress dash failed");
+    CHECK(s2p::ParseMacAddress(L"A8A1593C1104", macRaw), "ParseMacAddress raw failed");
+    CHECK(std::memcmp(macColon, macDash, 6) == 0 && std::memcmp(macColon, macRaw, 6) == 0,
+          "Parsed MAC formats must match");
+    CHECK(!s2p::ParseMacAddress(L"00:00:00:00:00:00", macBad), "Zero MAC must be rejected");
+    CHECK(!s2p::ParseMacAddress(L"ZZ:11:22:33:44:55", macBad), "Invalid hex MAC must be rejected");
+
+    auto wolPkt = s2p::BuildWolMagicPacket(macColon);
+    CHECK(wolPkt.size() == 102, "WoL Magic Packet must be exactly 102 bytes");
+    for (int i = 0; i < 6; ++i) CHECK(wolPkt[i] == 0xFF, "WoL header must be 6x 0xFF");
+    for (int i = 0; i < 16; ++i) {
+        CHECK(std::memcmp(wolPkt.data() + 6 + i * 6, macColon, 6) == 0, "WoL MAC repeat mismatch");
+    }
+
+    // 4. Configurable Hotkeys: Format/Parse, Match, Conflict Detection, INI Round-Trip
+    s2p::HotkeyBinding hkParsed{};
+    CHECK(s2p::ParseHotkey(L"Ctrl+Shift+K", hkParsed) &&
+          hkParsed.modifiers == (MOD_CONTROL | MOD_SHIFT) && hkParsed.vk == 'K' &&
+          s2p::FormatHotkey(hkParsed) == L"Ctrl+Shift+K",
+          "Hotkey round-trip Ctrl+Shift+K failed");
+    CHECK(s2p::ParseHotkey(L"F11", hkParsed) && hkParsed.modifiers == 0 && hkParsed.vk == VK_F11 &&
+          s2p::FormatHotkey(hkParsed) == L"F11",
+          "Hotkey round-trip F11 failed");
+    CHECK(s2p::ParseHotkey(L"ESC", hkParsed) && hkParsed.vk == VK_ESCAPE &&
+          s2p::FormatHotkey(hkParsed) == L"ESC",
+          "Hotkey round-trip ESC failed");
+
+    s2p::HotkeyBinding hkAltK{ MOD_CONTROL | MOD_ALT, 'K' };
+    CHECK(s2p::MatchesKeyEvent(hkAltK, 'K', true, true, false, false), "MatchesKeyEvent should match");
+    CHECK(!s2p::MatchesKeyEvent(hkAltK, 'K', true, false, false, false), "MatchesKeyEvent must require Alt");
+
+    auto conflicts = s2p::FindHotkeyConflicts({
+        { MOD_CONTROL | MOD_SHIFT, 'K' },
+        { 0, VK_F11 },
+        { MOD_CONTROL | MOD_SHIFT, 'K' }
+    });
+    CHECK(conflicts.size() == 3 && conflicts[0] && !conflicts[1] && conflicts[2],
+          "FindHotkeyConflicts failed to detect duplicate binding");
+
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring hkIni = std::wstring(tmpDir) + L"s2p_hk_test_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+    DeleteFileW(hkIni.c_str());
+
+    s2p::SenderHotkeys shk;
+    shk.toggleKvm = { MOD_CONTROL | MOD_ALT, 'M' };
+    shk.toggleConnect = { MOD_CONTROL | MOD_SHIFT, 'J' };
+    shk.toggleDim = { MOD_CONTROL | MOD_SHIFT, 'B' };
+    s2p::SaveSenderHotkeys(hkIni, shk);
+    auto shk2 = s2p::LoadSenderHotkeys(hkIni);
+    CHECK(shk2.toggleKvm == shk.toggleKvm && shk2.toggleConnect == shk.toggleConnect &&
+          shk2.toggleDim == shk.toggleDim,
+          "SenderHotkeys INI roundtrip failed");
+
+    s2p::ReceiverHotkeys rhk;
+    rhk.toggleKvm = { MOD_CONTROL | MOD_ALT, 'Q' };
+    rhk.toggleFullscreen = { 0, VK_F10 };
+    rhk.exitFullscreenKvm = { 0, VK_ESCAPE };
+    rhk.toggleHud = { MOD_CONTROL | MOD_ALT, 'O' };
+    s2p::SaveReceiverHotkeys(hkIni, rhk);
+    auto rhk2 = s2p::LoadReceiverHotkeys(hkIni);
+    CHECK(rhk2.toggleKvm == rhk.toggleKvm && rhk2.toggleFullscreen == rhk.toggleFullscreen &&
+          rhk2.exitFullscreenKvm == rhk.exitFullscreenKvm && rhk2.toggleHud == rhk.toggleHud,
+          "ReceiverHotkeys INI roundtrip failed");
+    DeleteFileW(hkIni.c_str());
+
+    // 5. Network Quality & Jitter Estimator
+    CHECK(s2p::ComputeNetworkQuality(0.8, 2, 0) == s2p::NetworkQualityLevel::Good, "Expected Good network quality");
+    CHECK(s2p::ComputeNetworkQuality(6.5, 0, 0) == s2p::NetworkQualityLevel::Warning, "Expected Warning on high jitter");
+    CHECK(s2p::ComputeNetworkQuality(1.0, 12, 0) == s2p::NetworkQualityLevel::Warning, "Expected Warning on FEC burst");
+    CHECK(s2p::ComputeNetworkQuality(1.0, 0, 1) == s2p::NetworkQualityLevel::Poor, "Expected Poor on dropped frame");
+    CHECK(s2p::ComputeNetworkQuality(14.5, 0, 0) == s2p::NetworkQualityLevel::Poor, "Expected Poor on severe jitter");
+
+    s2p::JitterEstimator je;
+    for (int i = 0; i < 40; ++i) {
+        double tMs = static_cast<double>(i) * 16.67 + ((i % 2 == 0) ? 0.2 : -0.2);
+        je.Update(tMs, 16.67);
+    }
+    CHECK(je.JitterMs() > 0.0 && je.JitterMs() < 2.0, "JitterEstimator bounded convergence mismatch");
+
+    // 6. FileTransfer History over loopback
+    {
+        std::wstring srcDir = std::wstring(tmpDir) + L"s2p_hist_src_" + std::to_wstring(GetCurrentProcessId());
+        std::wstring dstDir = std::wstring(tmpDir) + L"s2p_hist_dst_" + std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(srcDir.c_str(), nullptr);
+        CreateDirectoryW(dstDir.c_str(), nullptr);
+        std::wstring sampleFile = srcDir + L"\\history_probe.txt";
+        {
+            HANDLE hf = CreateFileW(sampleFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(hf != INVALID_HANDLE_VALUE, "Failed creating history probe file");
+            const char data[] = "Screen2PC v2 history probe payload";
+            DWORD wr = 0;
+            WriteFile(hf, data, sizeof(data) - 1, &wr, nullptr);
+            CloseHandle(hf);
+        }
+
+        s2p::TcpSocket srv;
+        CHECK(srv.Listen(0), "History loopback listen failed");
+        sockaddr_in addr{};
+        int alen = sizeof(addr);
+        getsockname(srv.Handle(), reinterpret_cast<sockaddr*>(&addr), &alen);
+        uint16_t port = ntohs(addr.sin_port);
+
+        s2p::TcpSocket cli;
+        std::thread acc([&]() {
+            s2p::TcpSocket accepted = srv.Accept(nullptr, 3000);
+            srv.Close();
+            if (accepted.IsValid()) {
+                s2p::FileTransfer rx;
+                rx.Start(std::move(accepted), dstDir);
+                for (int i = 0; i < 60 && rx.GetHistory().empty(); ++i) Sleep(25);
+                CHECK(!rx.GetHistory().empty() && !rx.GetHistory()[0].isSend,
+                      "Receiver FileTransfer history did not record received file");
+                rx.ClearHistory();
+                CHECK(rx.GetHistory().empty(), "Receiver ClearHistory failed");
+                rx.Stop();
+            }
+        });
+        CHECK(cli.Connect("127.0.0.1", port, 3000), "History loopback connect failed");
+        s2p::FileTransfer tx;
+        tx.Start(std::move(cli), srcDir);
+        CHECK(tx.QueuePaths({ sampleFile }) == 1, "QueuePaths failed for history test");
+        for (int i = 0; i < 60 && tx.GetHistory().empty(); ++i) Sleep(25);
+        CHECK(!tx.GetHistory().empty() && tx.GetHistory()[0].isSend,
+              "Sender FileTransfer history did not record sent file");
+        tx.ClearHistory();
+        CHECK(tx.GetHistory().empty(), "Sender ClearHistory failed");
+        if (acc.joinable()) acc.join();
+        tx.Stop();
+
+        DeleteFileW(sampleFile.c_str());
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileW((dstDir + L"\\*").c_str(), &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+                    DeleteFileW((dstDir + L"\\" + fd.cFileName).c_str());
+                }
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        RemoveDirectoryW(srcDir.c_str());
+        RemoveDirectoryW(dstDir.c_str());
+    }
+
+    // 7. Audio endpoint enumeration & D2DPalette construction (safe on headless CI)
+    auto audioDevs = s2p::EnumerateAudioOutputDevices();
+    (void)audioDevs;
+    auto palDark = s2p::d2d::D2DPalette::Create(true, true);
+    auto palLight = s2p::d2d::D2DPalette::Create(false, false);
+    CHECK(palDark.dark && palDark.micaActive && !palLight.dark && !palLight.micaActive,
+          "D2DPalette creation mismatch");
+
+    std::cout << "[PASS] TestV2ProfilesWolHotkeysQualityAndHistory\n";
+}
+
 } // namespace
 
 int main() {
@@ -2142,6 +2330,7 @@ int main() {
     TestRemoteConnectProtocolAndIdentity();
     TestPhase123NvdecPacingAndNonBlockingUdp();
     TestPhase4AudioHudHevc10AndEdgeKvm();
+    TestV2ProfilesWolHotkeysQualityAndHistory();
 
     CoUninitialize();
 

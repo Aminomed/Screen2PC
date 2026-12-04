@@ -10,6 +10,14 @@ namespace s2p {
 
 namespace {
 
+std::wstring FormatLocalTimestampNow() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
 bool FileExistsW(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
@@ -435,6 +443,16 @@ FileTransferStats FileTransfer::GetStats() const {
     return m_stats;
 }
 
+std::vector<FileTransferHistoryItem> FileTransfer::GetHistory() const {
+    std::lock_guard<std::mutex> lock(m_statsMutex);
+    return std::vector<FileTransferHistoryItem>(m_history.begin(), m_history.end());
+}
+
+void FileTransfer::ClearHistory() {
+    std::lock_guard<std::mutex> lock(m_statsMutex);
+    m_history.clear();
+}
+
 void FileTransfer::SendWorker() {
     while (!m_stop && m_connected.load()) {
         SendQueueItem nextItem;
@@ -643,6 +661,16 @@ bool FileTransfer::SendSingleFile(const SendQueueItem& item) {
             m_stats.batchCompletedFiles++;
             m_stats.batchCompletedBytes += offset;
             m_stats.lastEvent = L"Gesendet: " + displayName;
+            FileTransferHistoryItem hi{};
+            hi.isSend = true;
+            hi.name = displayName;
+            hi.fullPath = item.fullPath;
+            hi.bytes = offset;
+            hi.timestamp = FormatLocalTimestampNow();
+            m_history.push_front(std::move(hi));
+            while (m_history.size() > 30) {
+                m_history.pop_back();
+            }
             Logger::Instance().Info("FILE-TX", L"Sent file '" + displayName + L"' (" + std::to_wstring(fileSize) + L" bytes)");
         } else if (canceled) {
             m_stats.lastEvent = L"Abgebrochen: " + displayName;
@@ -833,6 +861,16 @@ void FileTransfer::RecvWorker() {
                     m_stats.currentFileTotal = 0;
                     m_stats.currentFileName.clear();
                     m_stats.lastEvent = L"Empfangen: " + cur.displayName;
+                    FileTransferHistoryItem hi{};
+                    hi.isSend = false;
+                    hi.name = cur.displayName;
+                    hi.fullPath = destPath;
+                    hi.bytes = cur.expectedSize;
+                    hi.timestamp = FormatLocalTimestampNow();
+                    m_history.push_front(std::move(hi));
+                    while (m_history.size() > 30) {
+                        m_history.pop_back();
+                    }
                     Logger::Instance().Info("FILE-RX", L"Received file -> " + destPath);
                     continue;
                 }

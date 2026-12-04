@@ -35,6 +35,23 @@ COLORREF BlendColor(COLORREF a, COLORREF b, int num, int den) {
     return RGB(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(bl, 0, 255));
 }
 
+struct DwmMargins {
+    int cxLeftWidth;
+    int cxRightWidth;
+    int cyTopHeight;
+    int cyBottomHeight;
+};
+using FnDwmExtendFrame = HRESULT(WINAPI*)(HWND, const DwmMargins*);
+
+FnDwmExtendFrame GetDwmExtendFrame() {
+    static FnDwmExtendFrame fn = []() -> FnDwmExtendFrame {
+        HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+        if (!mod) return nullptr;
+        return reinterpret_cast<FnDwmExtendFrame>(GetProcAddress(mod, "DwmExtendFrameIntoClientArea"));
+    }();
+    return fn;
+}
+
 } // namespace
 
 int DpiScale(int px96, UINT dpi) {
@@ -140,6 +157,28 @@ void ApplyWindowTheme(HWND hwnd, bool dark) {
     // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (Win11)
     DWORD corner = 2;
     fnDwm(hwnd, 33, &corner, sizeof(corner));
+}
+
+bool EnableMicaBackdrop(HWND hwnd, bool dark) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    ApplyWindowTheme(hwnd, dark);
+
+    auto fnDwm = GetDwmSetWindowAttribute();
+    auto fnExtend = GetDwmExtendFrame();
+    if (!fnDwm || !fnExtend) return false;
+
+    // DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_MAINWINDOW = 2 (Win11 22H2+)
+    DWORD backdrop = 2;
+    HRESULT hr = fnDwm(hwnd, 38, &backdrop, sizeof(backdrop));
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    DwmMargins margins{ -1, -1, -1, -1 };
+    if (FAILED(fnExtend(hwnd, &margins))) {
+        return false;
+    }
+    return true;
 }
 
 void ApplyChildTheme(HWND ctrl, bool dark, const wchar_t* darkThemeName) {
