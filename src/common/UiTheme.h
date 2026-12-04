@@ -61,6 +61,7 @@ int DpiScale(int px96, UINT dpi);
 bool IsSystemDarkMode();
 
 void ApplyWindowTheme(HWND hwnd, bool dark);
+bool EnableMicaBackdrop(HWND hwnd, bool dark);
 void ApplyChildTheme(HWND ctrl, bool dark, const wchar_t* darkThemeName = L"DarkMode_Explorer");
 
 LRESULT HandleCtlColor(UINT msg, WPARAM wp, const ThemePalette& pal, bool insideCard = false);

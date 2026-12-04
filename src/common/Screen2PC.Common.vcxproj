@@ -82,6 +82,11 @@
     <ClInclude Include="NvdecDecoder.h" />
     <ClInclude Include="UdpVideoFec.h" />
     <ClInclude Include="AudioStream.h" />
+    <ClInclude Include="DesktopProfiles.h" />
+    <ClInclude Include="WakeOnLan.h" />
+    <ClInclude Include="Hotkeys.h" />
+    <ClInclude Include="NetworkQuality.h" />
+    <ClInclude Include="D2DUi.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Logger.cpp" />
@@ -100,6 +105,9 @@
     <ClCompile Include="NvdecDecoder.cpp" />
     <ClCompile Include="UdpVideoFec.cpp" />
     <ClCompile Include="AudioStream.cpp" />
+    <ClCompile Include="WakeOnLan.cpp" />
+    <ClCompile Include="Hotkeys.cpp" />
+    <ClCompile Include="D2DUi.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -64,8 +64,17 @@ private:
     std::thread m_thread;
 };
 
+struct AudioOutputDevice {
+    std::wstring id;
+    std::wstring name;
+    bool isDefault = false;
+};
+
+// Enumerates active Windows audio playback endpoints (safe to call from any thread).
+std::vector<AudioOutputDevice> EnumerateAudioOutputDevices();
+
 // Receives 48 kHz Stereo 16-bit PCM UDP packets on the PC (Receiver) and plays them
-// through the default Windows audio output via low-latency WASAPI Shared Render.
+// through the selected or default Windows audio output via low-latency WASAPI Shared Render.
 class AudioReceiver {
 public:
     AudioReceiver() = default;
@@ -86,6 +95,9 @@ public:
     void SetVolumePct(uint32_t pct);
     uint32_t GetVolumePct() const { return m_volumePct.load(); }
 
+    void SetOutputDeviceId(const std::wstring& deviceId);
+    std::wstring GetOutputDeviceId() const;
+
     bool IsRunning() const { return m_running.load(); }
 
 private:
@@ -98,11 +110,15 @@ private:
     std::atomic<uint32_t> m_volumePct{ 100 };
     uint16_t m_listenPort = kPortAudioUdp;
 
+    mutable std::mutex m_deviceMutex;
+    std::wstring m_outputDeviceId;
+    std::atomic<uint64_t> m_deviceChangeGen{ 0 };
+
     UdpSocket m_udp;
     std::thread m_recvThread;
     std::thread m_renderThread;
 
-    // Simple lock-protected stereo int16 ring buffer (capacity ~100 ms @ 48 kHz)
+    // Simple lock-protected stereo int16 ring buffer (capacity ~200 ms @ 48 kHz)
     static constexpr size_t kRingCapacitySamples = 4800 * 2 * 2; // 200 ms stereo samples
     std::mutex m_ringMutex;
     std::vector<int16_t> m_ring;

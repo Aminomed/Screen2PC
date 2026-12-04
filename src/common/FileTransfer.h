@@ -47,6 +47,14 @@ struct SendQueueItem {
     uint64_t fileSize = 0;
 };
 
+struct FileTransferHistoryItem {
+    bool isSend = false;
+    std::wstring name;
+    std::wstring fullPath;
+    uint64_t bytes = 0;
+    std::wstring timestamp;
+};
+
 class FileTransfer {
 public:
     FileTransfer() = default;
@@ -68,6 +76,8 @@ public:
     void CancelCurrent();
 
     FileTransferStats GetStats() const;
+    std::vector<FileTransferHistoryItem> GetHistory() const;
+    void ClearHistory();
 
     // Pure helpers (unit-testable)
     static std::wstring DefaultDownloadDir();
@@ -99,6 +109,7 @@ private:
 
     mutable std::mutex m_statsMutex;
     FileTransferStats m_stats;
+    std::deque<FileTransferHistoryItem> m_history;
 
     std::mutex m_lifecycleMutex;
     std::thread m_sendThread;
