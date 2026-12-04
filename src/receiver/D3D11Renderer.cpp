@@ -1677,7 +1677,7 @@ uint32_t D3D11Renderer::HudVolumeFromX(int mx) const {
     if (dpi < 72) dpi = 96;
     const int pad = MulDiv(6, static_cast<int>(dpi), 96);
     const int left = rc.left + pad;
-    const int right = std::max(left + 1, rc.right - pad);
+    const int right = std::max<int>(left + 1, static_cast<int>(rc.right) - pad);
     const int clampedX = std::clamp(mx, left, right);
     return static_cast<uint32_t>(MulDiv(clampedX - left, 100, right - left));
 }
@@ -1979,7 +1979,7 @@ void D3D11Renderer::UpdateHudTextureIfNeeded() {
 
                 const int pad = sc(6);
                 const int barL = brc.left + pad;
-                const int barR = std::max(barL + 2, brc.right - pad);
+                const int barR = std::max<int>(barL + 2, static_cast<int>(brc.right) - pad);
                 const int barY = (brc.top + brc.bottom) / 2;
                 const int trackH = std::max(2, sc(3));
                 const int knobX = barL + MulDiv(barR - barL, static_cast<int>(volPct), 100);
