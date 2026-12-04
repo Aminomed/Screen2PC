@@ -267,6 +267,63 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
     // Give AMF enough VBV burst room (~6 frames) so crisp text/UI keyframes & scroll jumps never crush QP to 45+
     const amf_int64 vbvBits = std::max<amf_int64>(targetBr / std::max<amf_int64>(fr / 6, 6), 1000000);
 
+    if (is10Bit) {
+        Logger::Instance().SetThreadBreadcrumb("AMF", L"GetCaps HEVC10 capability check");
+        AMFCaps* caps = nullptr;
+        AMF_RESULT capsRes = enc->pVtbl->GetCaps(enc, &caps);
+        amf_int64 maxProfile = 0;
+        bool hasP010Input = false;
+        int accelType = -1;
+        std::wstring fmtList;
+
+        if (capsRes == AMF_OK && caps) {
+            accelType = static_cast<int>(caps->pVtbl->GetAccelerationType(caps));
+            AMFVariantStruct profVar{};
+            if (caps->pVtbl->GetProperty(caps, L"HevcMaxProfile", &profVar) == AMF_OK) {
+                if (profVar.type == AMF_VARIANT_INT64) {
+                    maxProfile = profVar.int64Value;
+                }
+                ClearVariant(profVar);
+            }
+            AMFIOCaps* inCaps = nullptr;
+            if (caps->pVtbl->GetInputCaps(caps, &inCaps) == AMF_OK && inCaps) {
+                const amf_int32 numFmts = inCaps->pVtbl->GetNumOfFormats(inCaps);
+                for (amf_int32 fi = 0; fi < numFmts && fi < 64; ++fi) {
+                    AMF_SURFACE_FORMAT sf = AMF_SURFACE_UNKNOWN;
+                    amf_bool isNative = false;
+                    if (inCaps->pVtbl->GetFormatAt(inCaps, fi, &sf, &isNative) == AMF_OK) {
+                        if (!fmtList.empty()) fmtList += L",";
+                        fmtList += std::to_wstring(static_cast<int>(sf));
+                        if (isNative) fmtList += L"(N)";
+                        if (sf == AMF_SURFACE_P010) {
+                            hasP010Input = true;
+                        }
+                    }
+                }
+                inCaps->pVtbl->Release(inCaps);
+            }
+            caps->pVtbl->Release(caps);
+        }
+
+        Logger::Instance().Info("AMF-CAPS",
+            L"HEVC10 hardware caps: capsRes=" + std::to_wstring(static_cast<int>(capsRes)) +
+            L" accel=" + std::to_wstring(accelType) +
+            L" HevcMaxProfile=" + std::to_wstring(maxProfile) +
+            L" hasP010=" + (hasP010Input ? L"true" : L"false") +
+            L" inFormats=[" + fmtList + L"]");
+
+        if (capsRes != AMF_OK || accelType != static_cast<int>(AMF_ACCEL_HARDWARE) ||
+            maxProfile < kHevcProfileMain10 || !hasP010Input) {
+            Logger::Instance().Warn("AMF-INIT",
+                L"GPU hardware VCN does not support 10-bit HEVC Main10/P010 encoding (HevcMaxProfile=" +
+                std::to_wstring(maxProfile) + L", hasP010=" + (hasP010Input ? L"true" : L"false") +
+                L") — rejecting HEVC10 cleanly for 8-bit HEVC fallback.");
+            Logger::Instance().ClearThreadBreadcrumb("AMF");
+            Shutdown();
+            return false;
+        }
+    }
+
     if (isHevc) {
         setProp(L"HevcUsage", MakeInt64(kHevcUsageUltraLowLatency));
         setProp(L"HevcQualityPreset", MakeInt64(kHevcQualitySpeed));
@@ -295,14 +352,14 @@ bool AmfEncoder::Initialize(ID3D11Device* device,
         setProp(L"HevcGOPSPerIDR", MakeInt64(1));
         setProp(L"HevcSlicesPerFrame", MakeInt64(1));
         setProp(L"HevcEnableVBAQ", MakeBool(true));
-        // Embed BT.709 Studio colorimetry in HEVC VUI
-        setProp(L"HevcInColorProfile", MakeInt64(1));  // AMF_VIDEO_CONVERTER_COLOR_PROFILE_709
-        setProp(L"HevcOutColorProfile", MakeInt64(1)); // BT.709
-        setProp(L"HevcNominalRange", MakeInt64(0));    // Studio 16..235 (matches PSMainNv12)
-        setProp(L"HevcInputColorPrimaries", MakeInt64(1));  // BT.709
-        setProp(L"HevcOutputColorPrimaries", MakeInt64(1)); // BT.709
-        setProp(L"HevcInputTransferCharacteristic", MakeInt64(1));  // BT.709
-        setProp(L"HevcOutputTransferCharacteristic", MakeInt64(1)); // BT.709
+        // Embed BT.709 Studio colorimetry in HEVC VUI (exact names from AMD VideoEncoderHEVC.h)
+        setProp(L"HevcInColorProfile", MakeInt64(1));      // AMF_VIDEO_CONVERTER_COLOR_PROFILE_709
+        setProp(L"HevcOutColorProfile", MakeInt64(1));     // BT.709
+        setProp(L"HevcNominalRange", MakeInt64(0));        // Studio 16..235 (matches PSMainNv12)
+        setProp(L"HevcInColorPrimaries", MakeInt64(1));    // BT.709
+        setProp(L"HevcOutColorPrimaries", MakeInt64(1));   // BT.709
+        setProp(L"HevcInColorTransferChar", MakeInt64(1)); // BT.709
+        setProp(L"HevcOutColorTransferChar", MakeInt64(1));// BT.709
         setProp(L"HevcQueryTimeout", MakeInt64(8));
     } else {
         setProp(L"Usage", MakeInt64(kAvcUsageUltraLowLatency));
@@ -557,17 +614,21 @@ bool AmfEncoder::InitComputeColorConverter() {
     uvDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
     uvDesc.Texture2D.MipSlice = 0;
 
-    // First try direct UAVs on the AMF DX11 textures (zero copy!)
-    m_directCsWrite = true;
-    for (size_t i = 0; i < kRingSize; ++i) {
-        if (FAILED(m_device->CreateUnorderedAccessView(m_amfTextures[i], &yDesc, &m_amfCsYUavs[i])) ||
-            FAILED(m_device->CreateUnorderedAccessView(m_amfTextures[i], &uvDesc, &m_amfCsUvUavs[i]))) {
-            m_directCsWrite = false;
-            for (size_t j = 0; j < kRingSize; ++j) {
-                m_amfCsYUavs[j].Reset();
-                m_amfCsUvUavs[j].Reset();
+    // First try direct UAVs on the AMF DX11 textures (zero copy!) for 8-bit NV12.
+    // For 10-bit P010, always use intermediate UAV texture + CopyResource so AMD VCN sees
+    // cleanly transitioned/tiled P010 surfaces without UAV write hazards.
+    m_directCsWrite = !m_is10Bit;
+    if (m_directCsWrite) {
+        for (size_t i = 0; i < kRingSize; ++i) {
+            if (FAILED(m_device->CreateUnorderedAccessView(m_amfTextures[i], &yDesc, &m_amfCsYUavs[i])) ||
+                FAILED(m_device->CreateUnorderedAccessView(m_amfTextures[i], &uvDesc, &m_amfCsUvUavs[i]))) {
+                m_directCsWrite = false;
+                for (size_t j = 0; j < kRingSize; ++j) {
+                    m_amfCsYUavs[j].Reset();
+                    m_amfCsUvUavs[j].Reset();
+                }
+                break;
             }
-            break;
         }
     }
 
@@ -661,8 +722,16 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
     const size_t slot = m_ringIdx;
     m_ringIdx = (m_ringIdx + 1) % kRingSize;
 
+    const bool traceFrame = (m_frameCounter < 3);
+    if (traceFrame) {
+        Logger::Instance().Trace("AMF-ENC", L"EncodeTexture begin frame=" + std::to_wstring(m_frameCounter) +
+                                            L" codec=" + std::to_wstring(static_cast<int>(m_codec)) +
+                                            L" csColor=" + (m_useCsColor ? (m_directCsWrite ? L"direct" : L"copy") : L"vp"));
+    }
+
     if (m_useCsColor) {
         if (!ConvertBgraToYuvCompute(bgraTex, slot)) {
+            Logger::Instance().Warn("AMF-ENC", L"ConvertBgraToYuvCompute failed");
             return false;
         }
     } else {
@@ -709,8 +778,9 @@ bool AmfEncoder::EncodeTexture(ID3D11Texture2D* bgraTex,
         surf->pVtbl->SetProperty(surf, L"InsertPPS", MakeBool(forceKeyframe));
     }
 
-    const bool traceFrame = (pts == 0 || m_frameCounter <= 3);
     if (traceFrame) {
+        Logger::Instance().Trace("AMF-ENC", L"Calling SubmitInput codec=" + std::to_wstring(static_cast<int>(m_codec)) +
+                                            L" frame=" + std::to_wstring(m_frameCounter));
         Logger::Instance().SetThreadBreadcrumb("AMF-ENC", L"SubmitInput codec=" + std::to_wstring(static_cast<int>(m_codec)) +
                                                            L" frame=" + std::to_wstring(m_frameCounter));
     }

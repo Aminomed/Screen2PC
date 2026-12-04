@@ -328,14 +328,24 @@ void Logger::StartUiWatchdog(uint32_t stallThresholdMs) {
     g_watchdogThread = std::thread([]() {
         bool currentlyStalled = false;
         ULONGLONG lastDumpMs = 0;
+        ULONGLONG prevLoopMs = GetTickCount64();
         while (!g_watchdogStop.load()) {
             Sleep(250);
             if (g_watchdogStop.load()) break;
 
+            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG loopDelta = (now >= prevLoopMs) ? (now - prevLoopMs) : 0;
+            prevLoopMs = now;
+            if (loopDelta > 1500) {
+                // System resumed from Sleep / Modern Standby; reset heartbeat so we don't log a false UI stall.
+                g_lastUiHeartbeatMs.store(now, std::memory_order_relaxed);
+                currentlyStalled = false;
+                continue;
+            }
+
             const ULONGLONG lastBeat = g_lastUiHeartbeatMs.load(std::memory_order_relaxed);
             if (lastBeat == 0) continue;
 
-            const ULONGLONG now = GetTickCount64();
             const ULONGLONG diff = (now >= lastBeat) ? (now - lastBeat) : 0;
             const uint32_t threshold = g_watchdogThresholdMs.load();
 

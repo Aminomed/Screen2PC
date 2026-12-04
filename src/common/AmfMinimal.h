@@ -394,6 +394,48 @@ struct AMFComponentVtbl {
     AMF_RESULT  (S2P_AMF_STD_CALL *GetCaps)(AMFComponent* pThis, AMFCaps** ppCaps);
     AMF_RESULT  (S2P_AMF_STD_CALL *Optimize)(AMFComponent* pThis, AMFComponentOptimizationCallback* pCallback);
 };
+enum AMF_ACCELERATION_TYPE : int {
+    AMF_ACCEL_NOT_SUPPORTED = -1,
+    AMF_ACCEL_HARDWARE = 0,
+    AMF_ACCEL_GPU = 1,
+    AMF_ACCEL_SOFTWARE = 2
+};
+
+struct AMFIOCapsVtbl {
+    amf_long    (S2P_AMF_STD_CALL *Acquire)(AMFIOCaps* pThis);
+    amf_long    (S2P_AMF_STD_CALL *Release)(AMFIOCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *QueryInterface)(AMFIOCaps* pThis, const AMFGuid* interfaceID, void** ppInterface);
+    void        (S2P_AMF_STD_CALL *GetWidthRange)(AMFIOCaps* pThis, amf_int32* minWidth, amf_int32* maxWidth);
+    void        (S2P_AMF_STD_CALL *GetHeightRange)(AMFIOCaps* pThis, amf_int32* minHeight, amf_int32* maxHeight);
+    amf_int32   (S2P_AMF_STD_CALL *GetVertAlign)(AMFIOCaps* pThis);
+    amf_int32   (S2P_AMF_STD_CALL *GetNumOfFormats)(AMFIOCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *GetFormatAt)(AMFIOCaps* pThis, amf_int32 index, AMF_SURFACE_FORMAT* format, amf_bool* native);
+    amf_int32   (S2P_AMF_STD_CALL *GetNumOfMemoryTypes)(AMFIOCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *GetMemoryTypeAt)(AMFIOCaps* pThis, amf_int32 index, AMF_MEMORY_TYPE* memType, amf_bool* native);
+    amf_bool    (S2P_AMF_STD_CALL *IsInterlacedSupported)(AMFIOCaps* pThis);
+};
+struct AMFIOCaps { const AMFIOCapsVtbl* pVtbl; };
+
+struct AMFCapsVtbl {
+    amf_long    (S2P_AMF_STD_CALL *Acquire)(AMFCaps* pThis);
+    amf_long    (S2P_AMF_STD_CALL *Release)(AMFCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *QueryInterface)(AMFCaps* pThis, const AMFGuid* interfaceID, void** ppInterface);
+    AMF_RESULT  (S2P_AMF_STD_CALL *SetProperty)(AMFCaps* pThis, const wchar_t* name, AMFVariantStruct value);
+    AMF_RESULT  (S2P_AMF_STD_CALL *GetProperty)(AMFCaps* pThis, const wchar_t* name, AMFVariantStruct* pValue);
+    amf_bool    (S2P_AMF_STD_CALL *HasProperty)(AMFCaps* pThis, const wchar_t* name);
+    amf_size    (S2P_AMF_STD_CALL *GetPropertyCount)(AMFCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *GetPropertyAt)(AMFCaps* pThis, amf_size index, wchar_t* name, amf_size nameSize, AMFVariantStruct* pValue);
+    AMF_RESULT  (S2P_AMF_STD_CALL *Clear)(AMFCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *AddTo)(AMFCaps* pThis, AMFPropertyStorage* pDest, amf_bool overwrite, amf_bool deep);
+    AMF_RESULT  (S2P_AMF_STD_CALL *CopyTo)(AMFCaps* pThis, AMFPropertyStorage* pDest, amf_bool deep);
+    void        (S2P_AMF_STD_CALL *AddObserver)(AMFCaps* pThis, AMFPropertyStorageObserver* pObserver);
+    void        (S2P_AMF_STD_CALL *RemoveObserver)(AMFCaps* pThis, AMFPropertyStorageObserver* pObserver);
+    AMF_ACCELERATION_TYPE (S2P_AMF_STD_CALL *GetAccelerationType)(AMFCaps* pThis);
+    AMF_RESULT  (S2P_AMF_STD_CALL *GetInputCaps)(AMFCaps* pThis, AMFIOCaps** input);
+    AMF_RESULT  (S2P_AMF_STD_CALL *GetOutputCaps)(AMFCaps* pThis, AMFIOCaps** output);
+};
+struct AMFCaps { const AMFCapsVtbl* pVtbl; };
+
 struct AMFComponent { const AMFComponentVtbl* pVtbl; };
 
 struct AMFContextVtbl {
