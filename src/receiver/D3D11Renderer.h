@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <ole2.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -14,6 +15,7 @@
 #include <vector>
 #include "../common/Protocol.h"
 #include "../common/ColorProfile.h"
+#include "../common/Hotkeys.h"
 
 namespace s2p {
 
@@ -23,14 +25,17 @@ public:
         CycleCodec = 0,
         CycleFps = 1,
         ToggleSmooth = 2,
-        ToggleAudioMute = 3
+        ToggleAudioMute = 3,
+        CycleProfile = 4,
+        SetAudioVolume = 5,
+        ToggleAutoHide = 6
     };
 
     using FileDropCallback  = std::function<void(const std::vector<std::wstring>&)>;
     using KvmMouseCallback  = std::function<void(const KvmMouseEvent&)>;
     using KvmKeyCallback    = std::function<void(const KvmKeyEvent&)>;
     using KvmToggleCallback = std::function<void(bool)>;
-    using HudActionCallback = std::function<void(HudAction)>;
+    using HudActionCallback = std::function<void(HudAction, uint32_t)>;
 
     D3D11Renderer();
     ~D3D11Renderer();
@@ -147,7 +152,17 @@ public:
     void SetHudStats(double fps, double mbps, double latencyMs, const std::wstring& codecLabel);
     void SetHudVisible(bool visible);
     bool IsHudVisible() const { return m_hudVisible.load(std::memory_order_relaxed); }
+    void SetHudAutoHide(bool autoHide);
+    bool IsHudAutoHide() const { return m_hudAutoHide.load(std::memory_order_relaxed); }
     void SetHudAudioMuted(bool muted) { m_hudAudioMuted.store(muted, std::memory_order_relaxed); m_needRepaint.store(true); SignalWake(); }
+    void SetHudAudioVolumePct(uint32_t pct);
+    uint32_t GetHudAudioVolumePct() const { return m_hudAudioVolumePct.load(std::memory_order_relaxed); }
+    void SetHudNetworkQuality(uint8_t quality);
+    void SetHudProfileLabel(const std::wstring& profileLabel);
+    void SetHotkeys(const ReceiverHotkeys& hk);
+    void SetTransferToast(bool active, const std::wstring& fileName, int pct, double speedMBps);
+    void NotifyOleDragState(bool active);
+    void NotifyOleDropFiles(const std::vector<std::wstring>& files);
 
     void ToggleFullscreen();
     void SetFullscreen(bool fullscreen);
@@ -219,6 +234,9 @@ private:
                              const uint8_t* data,
                              size_t dataSize);
     void UpdateHudTextureIfNeeded();
+    void UpdateDragOverlayTextureIfNeeded();
+    void UpdateToastTextureIfNeeded();
+    uint32_t HudVolumeFromX(int mx) const;
 
     uint32_t m_monitorIndex = 0;
     RECT m_targetRect{};
@@ -237,6 +255,7 @@ private:
     bool m_escReleasedCapture = false;
     bool m_suppressEscUp = false;
     uint8_t m_suppressKeyUpMask = 0;
+    uint32_t m_suppressKeyUpVk = 0;
     std::atomic<uint32_t> m_kvmMouseSpeedPct{150};
     std::atomic<uint32_t> m_kvmScrollSpeedPct{200};
     std::atomic<uint8_t> m_edgeKvmMode{0};
@@ -314,7 +333,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_cursorSrv;
 
     // In-Stream Quick-HUD overlay (always-visible FPS/Latency/Bitrate + hover actions)
-    static constexpr int kHudBtnCount = 7;
+    static constexpr int kHudBtnCount = 10;
+    static constexpr int kHudVolBarIdx = 5;
     struct HudStats {
         double fps = 0.0;
         double mbps = 0.0;
@@ -324,8 +344,14 @@ private:
     std::mutex m_hudMutex;
     HudStats m_hudStats;
     std::atomic<bool> m_hudVisible{true};
+    std::atomic<bool> m_hudAutoHide{false};
     std::atomic<bool> m_hudAudioMuted{false};
+    std::atomic<uint32_t> m_hudAudioVolumePct{100};
+    std::atomic<uint8_t> m_hudNetQuality{0};
+    std::wstring m_hudProfileLabel{L"Custom"};
     bool m_hudHovered = false;
+    bool m_hudTopHover = false;
+    bool m_hudDraggingVol = false;
     int m_hudHoverBtn = -1;
     RECT m_hudRect{};
     RECT m_hudBtnRects[kHudBtnCount]{};
@@ -334,6 +360,33 @@ private:
     uint32_t m_hudTexH = 0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_hudTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_hudSrv;
+
+    // OLE Drag & Drop + frosted drop overlay + bottom-right transfer toast
+    IDropTarget* m_dropTarget = nullptr;
+    std::atomic<bool> m_dragHoverActive{false};
+    uint32_t m_dragOverlayW = 0;
+    uint32_t m_dragOverlayH = 0;
+    uint32_t m_dragOverlayDpi = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_dragOverlayTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_dragOverlaySrv;
+
+    struct ToastState {
+        bool active = false;
+        std::wstring fileName;
+        int pct = 0;
+        double speedMBps = 0.0;
+        uint64_t completedTick = 0;
+    };
+    std::mutex m_toastMutex;
+    ToastState m_toast;
+    std::wstring m_toastLastKey;
+    uint32_t m_toastTexW = 0;
+    uint32_t m_toastTexH = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_toastTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_toastSrv;
+
+    mutable std::mutex m_hotkeysMutex;
+    ReceiverHotkeys m_hotkeys;
 
     FileDropCallback m_fileDropCb;
     KvmMouseCallback m_kvmMouseCb;

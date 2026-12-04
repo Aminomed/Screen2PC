@@ -2804,7 +2804,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
             delete msg;
         }
     });
-    engine.SetHudStreamControlCallback([](s2p::CodecType codec, uint32_t targetFps) {
+    engine.SetHudStreamControlCallback([](s2p::CodecType codec, uint32_t targetFps, uint8_t, uint8_t, uint8_t) {
         if (g_closing.load() || !g_hwnd || !IsWindow(g_hwnd)) return;
         PostMessageW(g_hwnd, WM_APP_HUD_SYNC, static_cast<WPARAM>(codec), static_cast<LPARAM>(targetFps));
     });

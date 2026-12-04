@@ -19,6 +19,10 @@
 #include "../common/FileTransfer.h"
 #include "../common/ColorProfile.h"
 #include "../common/AudioStream.h"
+#include "../common/DesktopProfiles.h"
+#include "../common/Hotkeys.h"
+#include "../common/NetworkQuality.h"
+#include "../common/WakeOnLan.h"
 
 #include <functional>
 
@@ -53,6 +57,10 @@ struct ReceiverStreamStats {
     bool hiddenByUser = false;
     double avgDecodeMs = 0.0;
     bool directNv12Active = false;
+    uint64_t fecPacketsRecovered = 0;
+    uint64_t fecFramesDropped = 0;
+    double networkJitterMs = 0.0;
+    uint8_t networkQuality = 0;
 };
 
 struct ReceiverStatus {
@@ -95,6 +103,7 @@ public:
     using PinShowCallback = std::function<void(std::shared_ptr<PinPopupSession>)>;
     using PinDismissCallback = std::function<void()>;
     using VersionMismatchCallback = std::function<void(uint16_t remoteProtoVer, const AppVersionTuple& remoteAppVer, const std::wstring& message)>;
+    using HudSyncCallback = std::function<void()>;
 
     ReceiverEngine() = default;
     ~ReceiverEngine();
@@ -108,10 +117,12 @@ public:
     void SetConfigIniPath(const std::wstring& iniPath);
     void SetPinCallbacks(PinShowCallback onShow, PinDismissCallback onDismiss);
     void SetVersionMismatchCallback(VersionMismatchCallback cb);
+    void SetHudSyncCallback(HudSyncCallback cb);
 
     std::vector<TrustedDeviceEntry> GetTrustedDevices() const;
     bool RemoveTrustedDeviceByKey(const std::wstring& key);
     bool ClearAllTrustedDevices();
+    bool SendWakeOnLanToLaptop(const TrustedDeviceEntry& laptop) const;
 
     std::vector<RemoteLaptopProbeResult> ProbeRemoteLaptops(uint32_t timeoutMs = 650) const;
     RemoteConnectTriggerResult RequestLaptopConnect(const TrustedDeviceEntry& laptop, uint32_t timeoutMs = 1500) const;
@@ -126,12 +137,23 @@ public:
     bool IsKvmEnabled() const { return m_kvmEnabled.load(); }
     void SetStreamHudEnabled(bool enabled);
     bool IsStreamHudEnabled() const { return m_streamHudEnabled.load(); }
+    void SetHudAutoHide(bool autoHide);
+    bool IsHudAutoHide() const { return m_hudAutoHide.load(); }
     void SetSmoothVSync(bool enabled);
     bool IsSmoothVSync() const { return m_smoothVSync.load(); }
     void SetAudioEnabled(bool enabled);
     bool IsAudioEnabled() const { return m_audioEnabled.load(); }
     void SetAudioMuted(bool muted);
     bool IsAudioMuted() const { return m_audioMuted.load(); }
+    void SetAudioVolumePct(uint32_t pct);
+    uint32_t GetAudioVolumePct() const { return m_audioVolumePct.load(); }
+    void SetAudioOutputDeviceId(const std::wstring& deviceId);
+    std::wstring GetAudioOutputDeviceId() const { return m_audioReceiver.GetOutputDeviceId(); }
+    void ApplyDesktopProfile(DesktopProfileId id);
+    void SetActiveProfile(DesktopProfileId id);
+    DesktopProfileId GetActiveProfile() const { return static_cast<DesktopProfileId>(m_activeProfile.load()); }
+    void SetReceiverHotkeys(const ReceiverHotkeys& hk);
+    ReceiverHotkeys GetReceiverHotkeys() const;
     void SetEdgeKvmMode(EdgeKvmMode mode);
     EdgeKvmMode GetEdgeKvmMode() const { return static_cast<EdgeKvmMode>(m_edgeKvmMode.load()); }
     void SetKvmMouseSpeedPct(uint32_t pct);
@@ -142,6 +164,8 @@ public:
     MonitorColorConfig GetMonitorColorConfig(uint32_t monitorIndex) const;
     size_t SendFiles(const std::vector<std::wstring>& paths) { return m_fileTransfer.QueuePaths(paths); }
     void CancelFileTransfer() { m_fileTransfer.CancelCurrent(); }
+    std::vector<FileTransferHistoryItem> GetFileTransferHistory() const { return m_fileTransfer.GetHistory(); }
+    void ClearFileTransferHistory() { m_fileTransfer.ClearHistory(); }
 
     void ShowHiddenStreamWindows();
     bool HasHiddenStreamWindows() const;
@@ -149,10 +173,15 @@ public:
     ReceiverStatus GetStatus() const;
 
 private:
+    void NotifyHudSync();
     void SendClipboardData(uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data);
     void SendKvmMouse(const KvmMouseEvent& ev);
     void SendKvmKey(const KvmKeyEvent& ev);
-    void SendHudStreamControl(CodecType codec, uint32_t targetFps);
+    void SendHudStreamControl(CodecType codec,
+                              uint32_t targetFps,
+                              uint8_t profileId = 0,
+                              uint8_t audioControl = 0,
+                              uint8_t dimControl = 0);
     struct StreamReceiverWorker {
         uint32_t monitorIndex = 0;
         uint32_t targetMonitorIndex = 0;
@@ -193,20 +222,29 @@ private:
     std::atomic<bool> m_clipboardEnabled{true};
     std::atomic<bool> m_kvmEnabled{true};
     std::atomic<bool> m_streamHudEnabled{true};
+    std::atomic<bool> m_hudAutoHide{false};
     std::atomic<bool> m_smoothVSync{false};
     std::atomic<bool> m_audioEnabled{true};
     std::atomic<bool> m_audioMuted{false};
+    std::atomic<uint32_t> m_audioVolumePct{100};
+    std::atomic<uint8_t> m_activeProfile{static_cast<uint8_t>(DesktopProfileId::Custom)};
     std::atomic<uint8_t> m_edgeKvmMode{0};
     std::atomic<uint8_t> m_activeCodec{static_cast<uint8_t>(CodecType::H264)};
     std::atomic<uint32_t> m_activeTargetFps{0};
     std::atomic<uint32_t> m_kvmMouseSpeedPct{150};
     std::atomic<uint32_t> m_kvmScrollSpeedPct{200};
 
+    mutable std::mutex m_hotkeysMutex;
+    ReceiverHotkeys m_hotkeys;
+    std::atomic<uint64_t> m_hotkeysGen{0};
+
     mutable std::mutex m_cfgMutex;
     std::wstring m_configIniPath;
     PinShowCallback m_onPinShow;
     PinDismissCallback m_onPinDismiss;
     VersionMismatchCallback m_onVersionMismatch;
+    mutable std::mutex m_hudSyncMutex;
+    HudSyncCallback m_hudSyncCb;
 
     mutable std::mutex m_colorMutex;
     MonitorColorConfig m_colorConfigs[kMaxMonitors]{};

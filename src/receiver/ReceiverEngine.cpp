@@ -3,11 +3,13 @@
 #include "../common/CodecH264.h"
 #include "../common/CodecDelta.h"
 #include "../common/KvmInput.h"
+#include "../common/Lang.h"
 #include "../common/Logger.h"
 #include "../common/UdpVideoFec.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
+#include <ole2.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -21,6 +23,15 @@ struct ComScope {
     ~ComScope() {
         if (SUCCEEDED(hr)) {
             CoUninitialize();
+        }
+    }
+};
+
+struct OleScope {
+    HRESULT hr = OleInitialize(nullptr);
+    ~OleScope() {
+        if (SUCCEEDED(hr)) {
+            OleUninitialize();
         }
     }
 };
@@ -145,6 +156,22 @@ void ReceiverEngine::SetVersionMismatchCallback(VersionMismatchCallback cb) {
     m_onVersionMismatch = std::move(cb);
 }
 
+void ReceiverEngine::SetHudSyncCallback(HudSyncCallback cb) {
+    std::lock_guard<std::mutex> lock(m_hudSyncMutex);
+    m_hudSyncCb = std::move(cb);
+}
+
+void ReceiverEngine::NotifyHudSync() {
+    HudSyncCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(m_hudSyncMutex);
+        cb = m_hudSyncCb;
+    }
+    if (cb) {
+        cb();
+    }
+}
+
 std::vector<TrustedDeviceEntry> ReceiverEngine::GetTrustedDevices() const {
     std::wstring ini;
     {
@@ -170,6 +197,14 @@ bool ReceiverEngine::ClearAllTrustedDevices() {
         ini = m_configIniPath;
     }
     return ClearTrustedDevices(ini);
+}
+
+bool ReceiverEngine::SendWakeOnLanToLaptop(const TrustedDeviceEntry& laptop) const {
+    uint8_t mac[6]{};
+    if (!ParseMacAddress(laptop.macStr, mac)) {
+        return false;
+    }
+    return SendWakeOnLan(mac, WideToUtf8(laptop.lastIp));
 }
 
 namespace {
@@ -483,6 +518,17 @@ void ReceiverEngine::SetStreamHudEnabled(bool enabled) {
     }
 }
 
+void ReceiverEngine::SetHudAutoHide(bool autoHide) {
+    m_hudAutoHide.store(autoHide);
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetHudAutoHide(autoHide);
+        }
+    }
+}
+
 void ReceiverEngine::SetSmoothVSync(bool enabled) {
     m_smoothVSync.store(enabled);
     std::lock_guard<std::mutex> wl(m_workersMutex);
@@ -509,6 +555,84 @@ void ReceiverEngine::SetAudioMuted(bool muted) {
             w->activeRenderer->SetHudAudioMuted(muted);
         }
     }
+    NotifyHudSync();
+}
+
+void ReceiverEngine::SetAudioVolumePct(uint32_t pct) {
+    uint32_t clamped = std::clamp<uint32_t>(pct, 0u, 100u);
+    m_audioVolumePct.store(clamped);
+    m_audioReceiver.SetVolumePct(clamped);
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetHudAudioVolumePct(clamped);
+        }
+    }
+}
+
+void ReceiverEngine::SetAudioOutputDeviceId(const std::wstring& deviceId) {
+    m_audioReceiver.SetOutputDeviceId(deviceId);
+}
+
+void ReceiverEngine::SetActiveProfile(DesktopProfileId id) {
+    m_activeProfile.store(static_cast<uint8_t>(id));
+    const std::wstring lbl = DesktopProfileCompactTag(id, lang::IsEnglish());
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetHudProfileLabel(lbl);
+        }
+    }
+}
+
+void ReceiverEngine::ApplyDesktopProfile(DesktopProfileId id) {
+    m_activeProfile.store(static_cast<uint8_t>(id));
+    const std::wstring lbl = DesktopProfileCompactTag(id, lang::IsEnglish());
+    if (id != DesktopProfileId::Custom) {
+        const auto spec = GetDesktopProfileSpec(id);
+        SetSmoothVSync(spec.smoothVSync);
+        SetAudioEnabled(spec.audioEnabled);
+        SetKvmEnabled(spec.kvmEnabled);
+        m_activeCodec.store(static_cast<uint8_t>(spec.codec));
+        m_activeTargetFps.store(spec.targetFps);
+        SendHudStreamControl(spec.codec,
+                             spec.targetFps,
+                             static_cast<uint8_t>(id),
+                             spec.audioEnabled ? 1u : 2u,
+                             spec.dimLaptop ? 1u : 2u);
+    }
+    {
+        std::lock_guard<std::mutex> wl(m_workersMutex);
+        for (const auto& w : m_workers) {
+            std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+            if (w->activeRenderer) {
+                w->activeRenderer->SetHudProfileLabel(lbl);
+            }
+        }
+    }
+    NotifyHudSync();
+}
+
+void ReceiverEngine::SetReceiverHotkeys(const ReceiverHotkeys& hk) {
+    {
+        std::lock_guard<std::mutex> lock(m_hotkeysMutex);
+        m_hotkeys = hk;
+    }
+    m_hotkeysGen.fetch_add(1, std::memory_order_release);
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetHotkeys(hk);
+        }
+    }
+}
+
+ReceiverHotkeys ReceiverEngine::GetReceiverHotkeys() const {
+    std::lock_guard<std::mutex> lock(m_hotkeysMutex);
+    return m_hotkeys;
 }
 
 void ReceiverEngine::SetEdgeKvmMode(EdgeKvmMode mode) {
@@ -522,9 +646,16 @@ void ReceiverEngine::SetEdgeKvmMode(EdgeKvmMode mode) {
     }
 }
 
-void ReceiverEngine::SendHudStreamControl(CodecType codec, uint32_t targetFps) {
+void ReceiverEngine::SendHudStreamControl(CodecType codec,
+                                          uint32_t targetFps,
+                                          uint8_t profileId,
+                                          uint8_t audioControl,
+                                          uint8_t dimControl) {
     HudStreamControlPayload req{};
     req.codec = static_cast<uint8_t>(codec);
+    req.profileId = profileId;
+    req.audioControl = audioControl;
+    req.dimControl = dimControl;
     req.targetFps = targetFps;
     std::lock_guard<std::mutex> lock(m_ctrlSendMutex);
     if (m_activeCtrlSock.IsValid()) {
@@ -1080,6 +1211,7 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
     m_activeTargetFps.store(0); // 0 = Auto until user cycles FPS
     m_audioReceiver.SetEnabled(m_audioEnabled.load());
     m_audioReceiver.SetMuted(m_audioMuted.load());
+    m_audioReceiver.SetVolumePct(m_audioVolumePct.load());
     m_audioReceiver.Start(kPortAudioUdp);
 
     m_clipboard.SetEnabled(m_clipboardEnabled.load());
@@ -1213,7 +1345,7 @@ void ReceiverEngine::RequestKeyframe(uint32_t monitorIndex) {
 }
 
 void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
-    ComScope comScope;
+    OleScope oleScope;
 
     TcpSocket sock;
     for (int iter = 0; iter < 50 && !m_stop && !m_sessionStop && !w->stop && w->listenSock.IsValid(); ++iter) {
@@ -1242,6 +1374,7 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
 
     const uint32_t colorIdx = std::min<uint32_t>(w->targetMonitorIndex, kMaxMonitors - 1);
     uint64_t lastColorGen = m_colorGeneration[colorIdx].load(std::memory_order_acquire);
+    uint64_t lastHotkeysGen = m_hotkeysGen.load(std::memory_order_acquire);
 
     D3D11Renderer renderer;
     renderer.SetColorConfig(GetMonitorColorConfig(colorIdx));
@@ -1258,12 +1391,16 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
     bool lastGlobalKvm = m_kvmEnabled.load();
     renderer.SetKvmEnabled(lastGlobalKvm);
     renderer.SetHudVisible(m_streamHudEnabled.load());
+    renderer.SetHudAutoHide(m_hudAutoHide.load());
     renderer.SetSmoothVSync(m_smoothVSync.load());
     renderer.SetEdgeKvmMode(GetEdgeKvmMode());
     renderer.SetHudAudioMuted(m_audioMuted.load());
+    renderer.SetHudAudioVolumePct(m_audioVolumePct.load());
+    renderer.SetHudProfileLabel(DesktopProfileCompactTag(GetActiveProfile(), lang::IsEnglish()));
+    renderer.SetHotkeys(GetReceiverHotkeys());
     renderer.SetKvmMouseSpeedPct(m_kvmMouseSpeedPct.load());
     renderer.SetKvmScrollSpeedPct(m_kvmScrollSpeedPct.load());
-    renderer.SetHudActionCallback([this](D3D11Renderer::HudAction action) {
+    renderer.SetHudActionCallback([this](D3D11Renderer::HudAction action, uint32_t value) {
         if (action == D3D11Renderer::HudAction::CycleCodec) {
             CodecType cur = static_cast<CodecType>(m_activeCodec.load());
             CodecType next = CodecType::HEVC;
@@ -1272,7 +1409,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
             else if (cur == CodecType::HEVC10) next = CodecType::DeltaLossless;
             else next = CodecType::H264;
             m_activeCodec.store(static_cast<uint8_t>(next));
-            SendHudStreamControl(next, 0xFFFFFFFFu);
+            SetActiveProfile(DesktopProfileId::Custom);
+            SendHudStreamControl(next, 0xFFFFFFFFu, static_cast<uint8_t>(DesktopProfileId::Custom));
+            NotifyHudSync();
         } else if (action == D3D11Renderer::HudAction::CycleFps) {
             constexpr uint32_t kCycle[] = { 0u, 30u, 60u, 90u, 120u };
             uint32_t cur = m_activeTargetFps.load();
@@ -1284,11 +1423,31 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                 }
             }
             m_activeTargetFps.store(next);
-            SendHudStreamControl(CodecType::Auto, next);
+            SetActiveProfile(DesktopProfileId::Custom);
+            SendHudStreamControl(static_cast<CodecType>(0xFF), next, static_cast<uint8_t>(DesktopProfileId::Custom));
+            NotifyHudSync();
         } else if (action == D3D11Renderer::HudAction::ToggleSmooth) {
             SetSmoothVSync(!IsSmoothVSync());
+            NotifyHudSync();
         } else if (action == D3D11Renderer::HudAction::ToggleAudioMute) {
             SetAudioMuted(!IsAudioMuted());
+        } else if (action == D3D11Renderer::HudAction::CycleProfile) {
+            DesktopProfileId cur = GetActiveProfile();
+            DesktopProfileId next = DesktopProfileId::WorkText;
+            if (cur == DesktopProfileId::WorkText) next = DesktopProfileId::VideoCinema;
+            else if (cur == DesktopProfileId::VideoCinema) next = DesktopProfileId::BatteryMobile;
+            else next = DesktopProfileId::WorkText;
+            ApplyDesktopProfile(next);
+        } else if (action == D3D11Renderer::HudAction::SetAudioVolume) {
+            SetAudioVolumePct(value);
+            if (value > 0 && IsAudioMuted()) {
+                SetAudioMuted(false);
+            } else {
+                NotifyHudSync();
+            }
+        } else if (action == D3D11Renderer::HudAction::ToggleAutoHide) {
+            SetHudAutoHide(!IsHudAutoHide());
+            NotifyHudSync();
         }
     });
     renderer.SetKvmCallbacks(
@@ -1347,6 +1506,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
         double windowDecodeMsSum = 0.0;
         uint64_t windowDecodeCount = 0;
         uint64_t totalFrames = 0;
+        JitterEstimator frameJitter;
+        uint64_t prevFecRecov = 0;
+        uint64_t prevFecDrop = 0;
 
         while (!m_stop && !m_sessionStop && !w->stop && !recvStop) {
             bool streamInterrupted = false;
@@ -1625,6 +1787,11 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
 
                 if (decodedOk) {
                     if (vh.frameIndex > 0) lastDecodedFrameIdx = vh.frameIndex;
+                    const double arrivalMs = static_cast<double>(decStartLi.QuadPart) * 1000.0 / static_cast<double>(qpcFreq);
+                    const uint32_t expectedFps = w->desiredTargetFps.load(std::memory_order_relaxed);
+                    const double expectedMs = (expectedFps > 0) ? (1000.0 / static_cast<double>(expectedFps)) : 0.0;
+                    frameJitter.Update(arrivalMs, expectedMs);
+
                     double decMs = static_cast<double>(decEndLi.QuadPart - decStartLi.QuadPart) * 1000.0 / static_cast<double>(qpcFreq);
                     windowDecodeMsSum += decMs;
                     ++windowDecodeCount;
@@ -1635,6 +1802,16 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                     auto now = std::chrono::steady_clock::now();
                     double elapsed = std::chrono::duration<double>(now - windowStart).count();
                     if (elapsed >= 0.5) {
+                        const UdpVideoStats fecStats = udpFecRecv.Stats();
+                        const uint64_t recovDelta = (fecStats.packetsRecovered >= prevFecRecov)
+                            ? (fecStats.packetsRecovered - prevFecRecov) : 0;
+                        const uint64_t dropDelta = (fecStats.framesDropped >= prevFecDrop)
+                            ? (fecStats.framesDropped - prevFecDrop) : 0;
+                        prevFecRecov = fecStats.packetsRecovered;
+                        prevFecDrop = fecStats.framesDropped;
+                        const double jitterMs = frameJitter.JitterMs();
+                        const uint8_t nq = static_cast<uint8_t>(ComputeNetworkQuality(jitterMs, recovDelta, dropDelta));
+
                         std::lock_guard<std::mutex> sl(w->statsMutex);
                         w->stats.width = vh.width;
                         w->stats.height = vh.height;
@@ -1645,7 +1822,12 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                         w->stats.hardwareDxva = isDxva;
                         w->stats.directNv12Active = isDirectNv12;
                         w->stats.avgDecodeMs = windowDecodeCount > 0 ? (windowDecodeMsSum / static_cast<double>(windowDecodeCount)) : 0.0;
+                        w->stats.fecPacketsRecovered = fecStats.packetsRecovered;
+                        w->stats.fecFramesDropped = fecStats.framesDropped;
+                        w->stats.networkJitterMs = jitterMs;
+                        w->stats.networkQuality = nq;
                         renderer.SetHudStats(w->stats.fps, w->stats.mbps, w->stats.avgDecodeMs, w->stats.codecName);
+                        renderer.SetHudNetworkQuality(nq);
                         windowStart = now;
                         windowFrames = 0;
                         windowBytes = 0;
@@ -1817,6 +1999,11 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
         renderer.SignalWake();
     });
 
+    uint64_t lastToastPollMs = 0;
+    uint64_t toastDismissAtMs = 0;
+    uint32_t lastToastBatchId = 0;
+    bool wasTransferringToast = false;
+
     // Dedicated UI/Render loop on window-owning thread
     while (!m_stop && !m_sessionStop && !w->stop && !streamEnded) {
         if (w->showRequested.exchange(false, std::memory_order_acquire)) {
@@ -1833,6 +2020,44 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
         if (curColorGen != lastColorGen) {
             lastColorGen = curColorGen;
             renderer.SetColorConfig(GetMonitorColorConfig(colorIdx));
+        }
+        uint64_t curHotkeysGen = m_hotkeysGen.load(std::memory_order_acquire);
+        if (curHotkeysGen != lastHotkeysGen) {
+            lastHotkeysGen = curHotkeysGen;
+            renderer.SetHotkeys(GetReceiverHotkeys());
+        }
+
+        const uint64_t nowMs = GetTickCount64();
+        if (nowMs - lastToastPollMs >= 80) {
+            lastToastPollMs = nowMs;
+            const FileTransferStats fs = m_fileTransfer.GetStats();
+            if (fs.transferring) {
+                wasTransferringToast = true;
+                toastDismissAtMs = 0;
+                int pct = 0;
+                if (fs.batchTotalBytes > 0) {
+                    pct = static_cast<int>(std::min<uint64_t>(100, (fs.batchCompletedBytes * 100ULL) / fs.batchTotalBytes));
+                } else if (fs.currentFileTotal > 0) {
+                    pct = static_cast<int>(std::min<uint64_t>(100, (fs.currentFileBytes * 100ULL) / fs.currentFileTotal));
+                }
+                renderer.SetTransferToast(true, fs.currentFileName, pct, fs.currentSpeedMBps);
+            } else if (fs.batchCompleted && fs.batchId != 0 && fs.batchId != lastToastBatchId) {
+                lastToastBatchId = fs.batchId;
+                wasTransferringToast = false;
+                toastDismissAtMs = nowMs + 3500;
+                renderer.SetTransferToast(
+                    true,
+                    fs.currentFileName.empty() ? fs.lastEvent : fs.currentFileName,
+                    100,
+                    fs.currentSpeedMBps);
+            } else if (wasTransferringToast) {
+                wasTransferringToast = false;
+                toastDismissAtMs = 0;
+                renderer.SetTransferToast(false, L"", 0, 0.0);
+            } else if (toastDismissAtMs != 0 && nowMs >= toastDismissAtMs) {
+                toastDismissAtMs = 0;
+                renderer.SetTransferToast(false, L"", 0, 0.0);
+            }
         }
 
         renderer.PumpMessages();
