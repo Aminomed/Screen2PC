@@ -867,24 +867,24 @@ void ApplyDesktopProfileUi(s2p::DesktopProfileId id) {
         }
         SyncSurfacePowerAndDim(g_engine->GetStatus());
     }
-    ShowToast(Tr(L"Profil aktiviert: ", L"Profile active: ") +
+    ShowToast(std::wstring(Tr(L"Profil aktiviert: ", L"Profile active: ")) +
               s2p::DesktopProfileShortLabel(id, s2p::lang::IsEnglish()));
 }
 
 void SendWolForCurrentOrFirstPc() {
     if (!g_engine) return;
     auto list = g_engine->GetTrustedPcs();
-    const std::string wantIp = s2p::WideToUtf8(TrimWide(g_ipText));
+    const std::wstring wantIp = TrimWide(g_ipText);
     const s2p::TrustedDeviceEntry* chosen = nullptr;
     for (const auto& entry : list) {
-        if (!wantIp.empty() && entry.lastIp == wantIp && !s2p::IsAllZero(entry.mac, 6)) {
+        if (!wantIp.empty() && entry.lastIp == wantIp && !entry.macStr.empty()) {
             chosen = &entry;
             break;
         }
     }
     if (!chosen) {
         for (const auto& entry : list) {
-            if (!s2p::IsAllZero(entry.mac, 6)) {
+            if (!entry.macStr.empty()) {
                 chosen = &entry;
                 break;
             }
@@ -895,8 +895,8 @@ void SendWolForCurrentOrFirstPc() {
         return;
     }
     if (g_engine->SendWakeOnLanToTrustedPc(*chosen)) {
-        ShowToast(Tr(L"Wake-on-LAN Paket gesendet an ", L"Wake-on-LAN packet sent to ") +
-                  (chosen->name.empty() ? s2p::FormatMacAddress(chosen->mac) : chosen->name));
+        ShowToast(std::wstring(Tr(L"Wake-on-LAN Paket gesendet an ", L"Wake-on-LAN packet sent to ")) +
+                  (chosen->name.empty() ? chosen->macStr : chosen->name));
     } else {
         ShowToast(Tr(L"Wake-on-LAN fehlgeschlagen", L"Wake-on-LAN failed"), true);
     }
@@ -1911,13 +1911,13 @@ void RenderSenderUi(HWND hwnd, HDC targetDc) {
                 const auto& e = g_trustedPcsCache[i];
                 D2D1_RECT_F rowRc{ mrc.left + 16.0f, ry, mrc.right - 16.0f, ry + 36.0f };
                 g_ui.DrawCard(g_surface, rowRc, false, false, false, 6.0f);
-                std::wstring macTxt = !s2p::IsAllZero(e.mac, 6) ? s2p::FormatMacAddress(e.mac) : L"LAN";
-                std::wstring line = (e.name.empty() ? L"PC" : e.name) + L" · " + s2p::Utf8ToWide(e.lastIp) + L" · " + macTxt;
+                std::wstring macTxt = !e.macStr.empty() ? e.macStr : L"LAN";
+                std::wstring line = (e.name.empty() ? L"PC" : e.name) + L" · " + e.lastIp + L" · " + macTxt;
                 g_ui.DrawTextBox(g_surface, line, D2D1::RectF(rowRc.left + 10.0f, rowRc.top, rowRc.right - 178.0f, rowRc.bottom),
                                  g_surface.FontBody(), pal.textPrimary);
                 g_ui.DrawButton(g_surface, ID_MODAL_WOL_BASE + static_cast<int>(i),
                                 D2D1::RectF(rowRc.right - 170.0f, rowRc.top + 4.0f, rowRc.right - 96.0f, rowRc.bottom - 4.0f),
-                                L"WoL", s2p::d2d::ButtonKind::AccentSoft, !s2p::IsAllZero(e.mac, 6));
+                                L"WoL", s2p::d2d::ButtonKind::AccentSoft, !e.macStr.empty());
                 g_ui.DrawButton(g_surface, ID_MODAL_DEL_BASE + static_cast<int>(i),
                                 D2D1::RectF(rowRc.right - 88.0f, rowRc.top + 4.0f, rowRc.right - 8.0f, rowRc.bottom - 4.0f),
                                 Tr(L"Entf.", L"Remove"), s2p::d2d::ButtonKind::Danger);

@@ -967,18 +967,19 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
             bool selHasMac = false;
             if (g_selectedLaptopIdx >= 0 && g_selectedLaptopIdx < static_cast<int>(g_remoteLaptops.size())) {
                 const auto& e = g_remoteLaptops[g_selectedLaptopIdx];
-                selHasMac = !s2p::IsAllZero(e.mac, 6);
+                selHasMac = !e.macStr.empty();
+                const std::string eLastIp = s2p::WideToUtf8(e.lastIp);
                 std::wstring stTag = Tr(L"Offline/Ruhemodus", L"Offline/Sleep");
                 for (const auto& pr : g_remoteProbeCache) {
                     bool match = (!e.deviceIdHex.empty() && pr.deviceIdHex == e.deviceIdHex) ||
-                                 (!e.lastIp.empty() && pr.ip == e.lastIp);
+                                 (!eLastIp.empty() && pr.ip == eLastIp);
                     if (match) {
                         selOnline = true;
                         stTag = pr.allowRemoteConnect ? Tr(L"Bereit", L"Ready") : Tr(L"Deaktiviert", L"Disabled");
                         break;
                     }
                 }
-                lapDropLbl = (e.name.empty() ? L"Laptop" : e.name) + L" (" + s2p::Utf8ToWide(e.lastIp) + L" · " + stTag + L")";
+                lapDropLbl = (e.name.empty() ? L"Laptop" : e.name) + L" (" + e.lastIp + L" · " + stTag + L")";
             }
 
             g_rcDropLaptops = D2D1::RectF(rcCard.left + 14.0f, rcCard.top + 38.0f, rcCard.right - 124.0f, rcCard.top + 70.0f);
@@ -1498,13 +1499,13 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
                 const auto& e = g_trustedCache[i];
                 D2D1_RECT_F rowRc{ mrc.left + 16.0f, ry, mrc.right - 16.0f, ry + 36.0f };
                 g_ui.DrawCard(g_surface, rowRc, false, false, false, 6.0f);
-                std::wstring macTxt = !s2p::IsAllZero(e.mac, 6) ? s2p::FormatMacAddress(e.mac) : L"LAN";
-                std::wstring line = (e.name.empty() ? L"Laptop" : e.name) + L" · " + s2p::Utf8ToWide(e.lastIp) + L" · " + macTxt;
+                std::wstring macTxt = !e.macStr.empty() ? e.macStr : L"LAN";
+                std::wstring line = (e.name.empty() ? L"Laptop" : e.name) + L" · " + e.lastIp + L" · " + macTxt;
                 g_ui.DrawTextBox(g_surface, line, D2D1::RectF(rowRc.left + 10.0f, rowRc.top, rowRc.right - 178.0f, rowRc.bottom),
                                  g_surface.FontBody(), pal.textPrimary);
                 g_ui.DrawButton(g_surface, ID_MODAL_WOL_BASE + static_cast<int>(i),
                                 D2D1::RectF(rowRc.right - 170.0f, rowRc.top + 4.0f, rowRc.right - 96.0f, rowRc.bottom - 4.0f),
-                                L"WoL", s2p::d2d::ButtonKind::AccentSoft, !s2p::IsAllZero(e.mac, 6));
+                                L"WoL", s2p::d2d::ButtonKind::AccentSoft, !e.macStr.empty());
                 g_ui.DrawButton(g_surface, ID_MODAL_DEL_BASE + static_cast<int>(i),
                                 D2D1::RectF(rowRc.right - 88.0f, rowRc.top + 4.0f, rowRc.right - 8.0f, rowRc.bottom - 4.0f),
                                 Tr(L"Entf.", L"Remove"), s2p::d2d::ButtonKind::Danger);
@@ -1629,7 +1630,7 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
     if (id >= ID_PROFILE_BASE + 1 && id <= ID_PROFILE_BASE + 3) {
         auto profId = static_cast<s2p::DesktopProfileId>(id - ID_PROFILE_BASE);
         if (g_engine) g_engine->ApplyDesktopProfile(profId);
-        ShowToast(Tr(L"Profil aktiviert: ", L"Profile active: ") +
+        ShowToast(std::wstring(Tr(L"Profil aktiviert: ", L"Profile active: ")) +
                   s2p::DesktopProfileShortLabel(profId, s2p::lang::IsEnglish()));
         return;
     }
@@ -1637,7 +1638,7 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
     if (id == ID_DROP_LAPTOPS) {
         std::vector<std::wstring> items;
         for (const auto& e : g_remoteLaptops) {
-            items.push_back((e.name.empty() ? L"Laptop" : e.name) + L" (" + s2p::Utf8ToWide(e.lastIp) + L")");
+            items.push_back((e.name.empty() ? L"Laptop" : e.name) + L" (" + e.lastIp + L")");
         }
         g_ui.OpenDropdown(ID_DROP_LAPTOPS, g_rcDropLaptops, items, g_selectedLaptopIdx);
         return;
