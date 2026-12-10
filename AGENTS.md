@@ -86,12 +86,12 @@ This file is the authoritative instruction & architecture reference for AI codin
 | `MEMORY.md` | Detailed project state, INI/registry specs, and chronological changelog |
 | `README.md`, `README.de.md` | User-facing quickstart & feature documentation (EN / DE) |
 | `Screen2PC.sln`, `Directory.Build.props`, `packages.config` | VS 2022 Solution (`x64`, `SCREEN2PC_BUILD_NUMBER`), NuGet WDK/SDK `10.0.26100.2454` |
-| `src/common/` (`Screen2PC.Common.vcxproj`) | `Protocol.h` (`v3`), `Version.h` (`2.0.0`), `Resource.h`, `AppIcon.h`, `BitratePresets.h`, `DesktopProfiles.h`, `WakeOnLan.*`, `Hotkeys.*`, `NetworkQuality.h`, `D2DUi.*`, `UiTheme.*`, `AmfMinimal.h`, `AmfEncoder.*`, `NvdecDecoder.*`, `UdpVideoFec.*`, `AudioStream.*`, `Autostart.*`, `ColorProfile.*`, `Pairing.*`, `Updater.*`, `Logger.*`, `NetSocket.*`, `CodecH264.*`, `CodecDelta.*`, `ClipboardSync.*`, `FileTransfer.*`, `KvmInput.*`, `Lang.h` |
-| `src/driver/` (`Screen2PC.Driver.vcxproj`) | UMDF v2 `IddCx 1.2` virtual display driver (`DriverProtocol.h`, `Driver.h/.cpp`, `Screen2PCDriver.inf`) |
+| `src/common/` (`Screen2PC.Common.vcxproj`) | `Protocol.h` (`v3`), `Version.h` (`2.0.1`), `Resource.h`, `AppIcon.h`, `BitratePresets.h`, `DesktopProfiles.h`, `DisplayTopology.h`, `WakeOnLan.*`, `Hotkeys.*`, `NetworkQuality.h`, `D2DUi.*`, `UiTheme.*`, `AmfMinimal.h`, `AmfEncoder.*`, `NvdecDecoder.*`, `UdpVideoFec.*`, `AudioStream.*`, `Autostart.*`, `ColorProfile.*`, `Pairing.*`, `Updater.*`, `Logger.*`, `NetSocket.*`, `CodecH264.*`, `CodecDelta.*`, `ClipboardSync.*`, `FileTransfer.*`, `KvmInput.*`, `Lang.h` |
+| `src/driver/` (`Screen2PC.Driver.vcxproj`) | UMDF v2 `IddCx 1.2` virtual display driver (`DriverProtocol.h` incl. `PlanZeroGapMonitorTransition`, `Driver.h/.cpp`, `Screen2PCDriver.inf`) |
 | `src/driversetup/` (`Screen2PC.DriverSetup.vcxproj`) | Driver installer helper (`Screen2PC.DriverSetup.exe`) |
-| `src/sender/` (`Screen2PC.Sender.vcxproj`) | Surface Sender app (`SenderEngine.*`, `DxgiCapture.*`, `GpuDeltaAnalyzer.*`, `PowerPolicy.*`, `VirtualDisplayCtl.*`, Win11 Mica + Direct2D 5-tab `main.cpp`) |
+| `src/sender/` (`Screen2PC.Sender.vcxproj`) | Surface Sender app (`SenderEngine.*` incl. zero-gap `SwitchDisplayMode` & `SDC_TOPOLOGY_EXTERNAL`, `DxgiCapture.*` incl. CCD virtual/internal output classification, `GpuDeltaAnalyzer.*`, `PowerPolicy.*` incl. `ES_DISPLAY_REQUIRED`, `VirtualDisplayCtl.*`, Win11 Mica + Direct2D 5-tab `main.cpp`) |
 | `src/receiver/` (`Screen2PC.Receiver.vcxproj`) | PC Receiver app — 100% driver-free & hook-free (`ReceiverEngine.*`, `D3D11Renderer.*`, Win11 Mica + Direct2D 5-tab `main.cpp`) |
-| `src/tests/` (`Screen2PC.Tests.vcxproj`) | Automated unit & integration test suite (`Screen2PC.Tests.exe`, **25 suites**) |
+| `src/tests/` (`Screen2PC.Tests.vcxproj`) | Automated unit & integration test suite (`Screen2PC.Tests.exe`, **26 suites**) |
 | `scripts/` | `install_driver.ps1`, `uninstall_driver.ps1`, `generate_icons.py` |
 | `installer/` | `Screen2PC.iss` — Inno Setup 6 Windows x64 installer (`Screen2PC-Setup-x64.exe`, Laptop/PC roles, autostart, driver/firewall setup) |
 | `.github/workflows/ci.yml` | Windows-2022 CI: MSBuild `Release\|x64`, `Screen2PC.Tests.exe`, `infverif`, `Inf2Cat`, Inno Setup, Artifact & GitHub Release |
