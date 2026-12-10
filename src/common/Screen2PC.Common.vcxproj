@@ -87,6 +87,7 @@
     <ClInclude Include="Hotkeys.h" />
     <ClInclude Include="NetworkQuality.h" />
     <ClInclude Include="D2DUi.h" />
+    <ClInclude Include="DisplayTopology.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Logger.cpp" />

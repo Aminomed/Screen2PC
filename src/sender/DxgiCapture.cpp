@@ -1,7 +1,9 @@
 #include "DxgiCapture.h"
+#include "../common/DisplayTopology.h"
 #include "../common/Logger.h"
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -10,10 +12,96 @@ namespace s2p {
 
 using Microsoft::WRL::ComPtr;
 
+namespace {
+
+struct OutputFlags {
+    bool isVirtual = false;
+    bool isInternal = false;
+};
+
+std::unordered_map<std::wstring, OutputFlags> ClassifyActiveOutputs() {
+    std::unordered_map<std::wstring, OutputFlags> flags;
+
+    for (DWORD i = 0; ; ++i) {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) break;
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
+
+        auto& entry = flags[dd.DeviceName];
+        if (IsScreen2PCVirtualIdentifier(dd.DeviceString) ||
+            IsScreen2PCVirtualIdentifier(dd.DeviceID)) {
+            entry.isVirtual = true;
+        }
+
+        DISPLAY_DEVICEW mon{};
+        mon.cb = sizeof(mon);
+        if (EnumDisplayDevicesW(dd.DeviceName, 0, &mon, 0)) {
+            if (IsScreen2PCVirtualIdentifier(mon.DeviceString) ||
+                IsScreen2PCVirtualIdentifier(mon.DeviceID)) {
+                entry.isVirtual = true;
+            }
+        }
+    }
+
+    UINT32 numPaths = 0;
+    UINT32 numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < numPaths; ++i) {
+                const auto& p = paths[i];
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+                srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                srcName.header.size = sizeof(srcName);
+                srcName.header.adapterId = p.sourceInfo.adapterId;
+                srcName.header.id = p.sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS || !srcName.viewGdiDeviceName[0]) {
+                    continue;
+                }
+
+                auto& entry = flags[srcName.viewGdiDeviceName];
+                if (IsInternalOutputTechnology(static_cast<uint32_t>(p.targetInfo.outputTechnology))) {
+                    entry.isInternal = true;
+                }
+
+                DISPLAYCONFIG_ADAPTER_NAME adapterName{};
+                adapterName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+                adapterName.header.size = sizeof(adapterName);
+                adapterName.header.adapterId = p.targetInfo.adapterId;
+                if (DisplayConfigGetDeviceInfo(&adapterName.header) == ERROR_SUCCESS) {
+                    if (IsScreen2PCVirtualIdentifier(adapterName.adapterDevicePath)) {
+                        entry.isVirtual = true;
+                    }
+                }
+
+                DISPLAYCONFIG_TARGET_DEVICE_NAME targetName{};
+                targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                targetName.header.size = sizeof(targetName);
+                targetName.header.adapterId = p.targetInfo.adapterId;
+                targetName.header.id = p.targetInfo.id;
+                if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
+                    if (IsScreen2PCVirtualIdentifier(targetName.monitorFriendlyDeviceName) ||
+                        IsScreen2PCVirtualIdentifier(targetName.monitorDevicePath)) {
+                        entry.isVirtual = true;
+                    }
+                }
+            }
+        }
+    }
+
+    return flags;
+}
+
+} // namespace
+
 std::vector<DisplayOutputInfo> DxgiCapture::EnumerateOutputs() {
     std::vector<DisplayOutputInfo> list;
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return list;
+
+    const auto classified = ClassifyActiveOutputs();
 
     for (UINT a = 0; ; ++a) {
         ComPtr<IDXGIAdapter1> adapter;
@@ -42,6 +130,13 @@ std::vector<DisplayOutputInfo> DxgiCapture::EnumerateOutputs() {
             info.height = static_cast<uint32_t>(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
             info.isPrimary = (od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0);
             info.adapterLuid = ad.AdapterLuid;
+            if (auto it = classified.find(info.deviceName); it != classified.end()) {
+                info.isVirtualDisplay = it->second.isVirtual;
+                info.isInternalPanel = it->second.isInternal;
+            }
+            if (IsScreen2PCVirtualIdentifier(ad.Description)) {
+                info.isVirtualDisplay = true;
+            }
             list.push_back(info);
         }
     }

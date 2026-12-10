@@ -403,70 +403,113 @@ void IndirectDeviceContext::LoadPersistedConfig() {
 }
 
 void IndirectDeviceContext::DepartAllMonitorsLocked() {
-    for (IDDCX_MONITOR mon : m_monitors) {
-        if (mon) {
-            auto* mw = WdfObjectGet_IndirectMonitorContextWrapper(mon);
+    for (auto& entry : m_monitors) {
+        if (entry.monitor) {
+            auto* mw = WdfObjectGet_IndirectMonitorContextWrapper(entry.monitor);
             if (mw && mw->pContext) {
                 mw->pContext->StopHardwareCursor();
             }
-            IddCxMonitorDeparture(mon);
+            IddCxMonitorDeparture(entry.monitor);
         }
     }
     m_monitors.clear();
+}
+
+bool IndirectDeviceContext::DepartMonitorByConnectorLocked(uint32_t connectorIndex) {
+    for (size_t i = 0; i < m_monitors.size(); ++i) {
+        if (m_monitors[i].connectorIndex == connectorIndex) {
+            IDDCX_MONITOR mon = m_monitors[i].monitor;
+            if (mon) {
+                auto* mw = WdfObjectGet_IndirectMonitorContextWrapper(mon);
+                if (mw && mw->pContext) {
+                    mw->pContext->StopHardwareCursor();
+                }
+                IddCxMonitorDeparture(mon);
+            }
+            m_monitors.erase(m_monitors.begin() + static_cast<std::ptrdiff_t>(i));
+            return true;
+        }
+    }
+    return false;
+}
+
+DWORD IndirectDeviceContext::ArriveMonitorLocked(uint32_t connectorIndex, const VddMonitorSpec& spec) {
+    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, IndirectMonitorContextWrapper);
+    attr.EvtCleanupCallback = [](WDFOBJECT obj) {
+        auto* w = WdfObjectGet_IndirectMonitorContextWrapper(obj);
+        if (w) w->Cleanup();
+    };
+
+    IDDCX_MONITOR_INFO info{};
+    info.Size = sizeof(info);
+    info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+    info.ConnectorIndex = connectorIndex;
+    info.MonitorDescription.Size = sizeof(info.MonitorDescription);
+    info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+    info.MonitorDescription.DataSize = 0;
+    info.MonitorDescription.pData = nullptr;
+    info.MonitorContainerId = MakeDeterministicMonitorGuid(connectorIndex);
+
+    IDARG_IN_MONITORCREATE mc{};
+    mc.ObjectAttributes = &attr;
+    mc.pMonitorInfo = &info;
+
+    IDARG_OUT_MONITORCREATE mcOut{};
+    NTSTATUS st = IddCxMonitorCreate(m_adapter, &mc, &mcOut);
+    if (!NT_SUCCESS(st)) {
+        OutputDebugStringW(L"Screen2PCDriver: IddCxMonitorCreate failed\n");
+        return static_cast<DWORD>(st);
+    }
+
+    auto* mw = WdfObjectGet_IndirectMonitorContextWrapper(mcOut.MonitorObject);
+    mw->pContext = new IndirectMonitorContext(mcOut.MonitorObject, spec);
+
+    IDARG_OUT_MONITORARRIVAL arrOut{};
+    st = IddCxMonitorArrival(mcOut.MonitorObject, &arrOut);
+    if (!NT_SUCCESS(st)) {
+        OutputDebugStringW(L"Screen2PCDriver: IddCxMonitorArrival failed\n");
+        WdfObjectDelete(mcOut.MonitorObject);
+        return static_cast<DWORD>(st);
+    }
+    mw->pContext->SetupHardwareCursor();
+
+    ActiveMonitorEntry entry{};
+    entry.connectorIndex = connectorIndex;
+    entry.spec = spec;
+    entry.monitor = mcOut.MonitorObject;
+    m_monitors.push_back(entry);
+    return ERROR_SUCCESS;
 }
 
 DWORD IndirectDeviceContext::ApplyMonitorConfig(uint32_t count, const VddMonitorSpec* specs) {
     std::lock_guard<std::mutex> lock(m_monitorMutex);
     if (!m_adapterReady || !m_adapter) return ERROR_NOT_READY;
 
-    DepartAllMonitorsLocked();
-
-    uint32_t clamped = std::min(count, kMaxVirtualMonitors);
+    const uint32_t clamped = std::min(count, kMaxVirtualMonitors);
+    std::vector<VddMonitorSpec> desiredSpecs;
+    desiredSpecs.reserve(clamped);
     for (uint32_t i = 0; i < clamped; ++i) {
-        VddMonitorSpec spec = SanitizeSpec(specs ? specs[i] : VddMonitorSpec{ 1920, 1080, 60 });
+        desiredSpecs.push_back(SanitizeSpec(specs ? specs[i] : VddMonitorSpec{ 1920, 1080, 60 }));
+    }
 
-        WDF_OBJECT_ATTRIBUTES attr;
-        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, IndirectMonitorContextWrapper);
-        attr.EvtCleanupCallback = [](WDFOBJECT obj) {
-            auto* w = WdfObjectGet_IndirectMonitorContextWrapper(obj);
-            if (w) w->Cleanup();
-        };
+    std::vector<ActiveMonitorSlot> currentSlots;
+    currentSlots.reserve(m_monitors.size());
+    for (const auto& entry : m_monitors) {
+        currentSlots.push_back(ActiveMonitorSlot{ entry.connectorIndex, entry.spec });
+    }
 
-        IDDCX_MONITOR_INFO info{};
-        info.Size = sizeof(info);
-        info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
-        info.ConnectorIndex = i;
-        info.MonitorDescription.Size = sizeof(info.MonitorDescription);
-        info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-        info.MonitorDescription.DataSize = 0;
-        info.MonitorDescription.pData = nullptr;
-        info.MonitorContainerId = MakeDeterministicMonitorGuid(i);
-
-        IDARG_IN_MONITORCREATE mc{};
-        mc.ObjectAttributes = &attr;
-        mc.pMonitorInfo = &info;
-
-        IDARG_OUT_MONITORCREATE mcOut{};
-        NTSTATUS st = IddCxMonitorCreate(m_adapter, &mc, &mcOut);
-        if (!NT_SUCCESS(st)) {
-            OutputDebugStringW(L"Screen2PCDriver: IddCxMonitorCreate failed\n");
-            DepartAllMonitorsLocked();
-            return static_cast<DWORD>(st);
+    const auto ops = PlanZeroGapMonitorTransition(currentSlots, desiredSpecs, kMaxVirtualMonitors);
+    for (const auto& op : ops) {
+        if (op.isArrive) {
+            DWORD st = ArriveMonitorLocked(op.connectorIndex, op.spec);
+            if (st != ERROR_SUCCESS) {
+                DepartAllMonitorsLocked();
+                return st;
+            }
+        } else {
+            DepartMonitorByConnectorLocked(op.connectorIndex);
         }
-
-        auto* mw = WdfObjectGet_IndirectMonitorContextWrapper(mcOut.MonitorObject);
-        mw->pContext = new IndirectMonitorContext(mcOut.MonitorObject, spec);
-
-        IDARG_OUT_MONITORARRIVAL arrOut{};
-        st = IddCxMonitorArrival(mcOut.MonitorObject, &arrOut);
-        if (!NT_SUCCESS(st)) {
-            OutputDebugStringW(L"Screen2PCDriver: IddCxMonitorArrival failed\n");
-            WdfObjectDelete(mcOut.MonitorObject);
-            DepartAllMonitorsLocked();
-            return static_cast<DWORD>(st);
-        }
-        mw->pContext->SetupHardwareCursor();
-        m_monitors.push_back(mcOut.MonitorObject);
     }
 
     return ERROR_SUCCESS;

@@ -29,6 +29,7 @@
 #include "../common/Hotkeys.h"
 #include "../common/NetworkQuality.h"
 #include "../common/D2DUi.h"
+#include "../common/DisplayTopology.h"
 #include "../common/Pairing.h"
 #include "../common/Updater.h"
 #include "../common/Protocol.h"
@@ -2298,6 +2299,172 @@ void TestV2ProfilesWolHotkeysQualityAndHistory() {
     std::cout << "[PASS] TestV2ProfilesWolHotkeysQualityAndHistory\n";
 }
 
+void TestLidClosedDisplayTopologyAndZeroGapDriver() {
+    // 1. Virtual & internal output identification
+    CHECK(s2p::IsScreen2PCVirtualIdentifier(L"Screen2PC Virtual Display Adapter"),
+          "Screen2PC adapter string should be detected as virtual");
+    CHECK(s2p::IsScreen2PCVirtualIdentifier(L"ROOT\\SCREEN2PCVDD\\0000"),
+          "ROOT\\SCREEN2PCVDD should be detected as virtual");
+    CHECK(!s2p::IsScreen2PCVirtualIdentifier(L"AMD Radeon(TM) Graphics"),
+          "Physical GPU description must not be detected as Screen2PC virtual");
+
+    CHECK(s2p::IsInternalOutputTechnology(0x80000000u), "INTERNAL tech should be internal");
+    CHECK(s2p::IsInternalOutputTechnology(6u), "LVDS tech should be internal");
+    CHECK(s2p::IsInternalOutputTechnology(11u), "eDP tech should be internal");
+    CHECK(s2p::IsInternalOutputTechnology(13u), "UDI embedded should be internal");
+    CHECK(!s2p::IsInternalOutputTechnology(5u), "HDMI tech must not be internal");
+
+    auto makeOut = [](const wchar_t* name, LONG l, LONG t, uint32_t w, uint32_t h,
+                      bool primary, bool virt, bool internal) {
+        s2p::DisplayOutputCandidate c{};
+        c.deviceName = name;
+        c.desktopRect = RECT{ l, t, l + static_cast<LONG>(w), t + static_cast<LONG>(h) };
+        c.width = w;
+        c.height = h;
+        c.isPrimary = primary;
+        c.isVirtualDisplay = virt;
+        c.isInternalPanel = internal;
+        return c;
+    };
+
+    // 2. Lid-closed 2 -> 1 switch where surviving virtual monitor IS primary (0,0) and was already in `before`
+    {
+        std::vector<s2p::DisplayOutputCandidate> before = {
+            makeOut(L"\\\\.\\DISPLAY4", 0, 0, 2560, 1440, true, true, false),
+            makeOut(L"\\\\.\\DISPLAY5", 2560, 0, 1920, 1080, false, true, false)
+        };
+        std::vector<s2p::vdd::VddMonitorSpec> specs1 = { { 2560, 1440, 144 } };
+
+        // While departing 2nd virtual monitor still lingers in DXGI -> wait briefly (allowExtraVirtualFallback=false)
+        auto selWait = s2p::SelectVirtualDisplayCandidates(before, before, specs1, 1, false);
+        CHECK(!selWait.anyInternalActive, "Lid closed must report anyInternalActive=false");
+        CHECK(selWait.hasExtraVirtualDisplays, "2 virtual displays for desired=1 must flag hasExtraVirtualDisplays");
+        CHECK(selWait.selectedIndices.empty(), "Should wait before picking while extra virtual monitor is departing");
+
+        // After elapsedMs >= 3000 fallback -> still picks surviving desired resolution cleanly
+        auto selFallback = s2p::SelectVirtualDisplayCandidates(before, before, specs1, 1, true);
+        CHECK(selFallback.selectedIndices.size() == 1 && selFallback.selectedIndices[0] == 0,
+              "Fallback should select matching primary virtual display #1");
+
+        // Once 2nd virtual display has departed -> immediately selects primary virtual display #1
+        std::vector<s2p::DisplayOutputCandidate> after1 = {
+            makeOut(L"\\\\.\\DISPLAY4", 0, 0, 2560, 1440, true, true, false)
+        };
+        auto selDone = s2p::SelectVirtualDisplayCandidates(before, after1, specs1, 1, false);
+        CHECK(!selDone.hasOverlappingPrimary, "Single primary virtual display must not flag overlap");
+        CHECK(selDone.selectedIndices.size() == 1 && selDone.selectedIndices[0] == 0,
+              "Must select primary virtual display when lid is closed");
+    }
+
+    // 3. Lid-closed fallback when OS metadata didn't tag isVirtualDisplay
+    {
+        std::vector<s2p::DisplayOutputCandidate> before = {
+            makeOut(L"\\\\.\\DISPLAY4", 0, 0, 2560, 1440, true, false, false)
+        };
+        std::vector<s2p::vdd::VddMonitorSpec> specs1 = { { 2560, 1440, 60 } };
+        auto sel = s2p::SelectVirtualDisplayCandidates(before, before, specs1, 1, false);
+        CHECK(sel.selectedIndices.size() == 1 && sel.selectedIndices[0] == 0,
+              "Lid-closed fallback (no internal panel) must select primary output");
+    }
+
+    // 4. Lid OPEN: must never pick internal panel, and must detect (0,0) Duplicate overlap
+    {
+        std::vector<s2p::DisplayOutputCandidate> before = {
+            makeOut(L"\\\\.\\DISPLAY1", 0, 0, 2256, 1504, true, false, true)
+        };
+        std::vector<s2p::DisplayOutputCandidate> afterDup = {
+            makeOut(L"\\\\.\\DISPLAY1", 0, 0, 1920, 1080, true, false, true),
+            makeOut(L"\\\\.\\DISPLAY4", 0, 0, 1920, 1080, true, true, false)
+        };
+        std::vector<s2p::vdd::VddMonitorSpec> specs1 = { { 1920, 1080, 60 } };
+        auto selDup = s2p::SelectVirtualDisplayCandidates(before, afterDup, specs1, 1, false);
+        CHECK(selDup.anyInternalActive, "Internal panel present must report anyInternalActive=true");
+        CHECK(selDup.hasOverlappingPrimary, "Duplicate (0,0) virtual + internal must flag overlap");
+        CHECK(selDup.selectedIndices.empty(), "Overlapping primary must wait for Extend");
+
+        std::vector<s2p::DisplayOutputCandidate> afterOnlyInternal = {
+            makeOut(L"\\\\.\\DISPLAY1", 0, 0, 2256, 1504, true, false, true)
+        };
+        auto selInt = s2p::SelectVirtualDisplayCandidates(before, afterOnlyInternal, specs1, 1, false);
+        CHECK(selInt.selectedIndices.empty(), "Must never select internal laptop panel as virtual monitor");
+    }
+
+    // 5. Driver PlanZeroGapMonitorTransition invariant across all transitions
+    auto simulateTransition = [](std::vector<s2p::vdd::ActiveMonitorSlot> active,
+                                 const std::vector<s2p::vdd::VddMonitorSpec>& desired,
+                                 bool checkNeverZero) {
+        auto ops = s2p::vdd::PlanZeroGapMonitorTransition(active, desired, s2p::vdd::kMaxVirtualMonitors);
+        for (const auto& op : ops) {
+            if (op.isArrive) {
+                for (const auto& a : active) {
+                    CHECK(a.connectorIndex != op.connectorIndex, "Arrive onto already occupied connector index");
+                }
+                CHECK(op.connectorIndex < s2p::vdd::kMaxVirtualMonitors, "Connector index out of bounds");
+                active.push_back(s2p::vdd::ActiveMonitorSlot{ op.connectorIndex, op.spec });
+            } else {
+                bool found = false;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (active[i].connectorIndex == op.connectorIndex) {
+                        active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                        found = true;
+                        break;
+                    }
+                }
+                CHECK(found, "Depart on missing connector index");
+            }
+            if (checkNeverZero) {
+                CHECK(!active.empty(), "Active virtual monitor count dropped to 0 mid-transition!");
+            }
+        }
+        CHECK(active.size() == std::min<size_t>(desired.size(), s2p::vdd::kMaxVirtualMonitors),
+              "Final monitor count mismatch after transition");
+        for (const auto& d : desired) {
+            bool matched = false;
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (s2p::vdd::VddMonitorSpecEquals(active[i].spec, d)) {
+                    active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                    matched = true;
+                    break;
+                }
+            }
+            CHECK(matched, "Final desired monitor spec missing after transition");
+        }
+        return ops;
+    };
+
+    const s2p::vdd::VddMonitorSpec pc1{ 2560, 1440, 170 };
+    const s2p::vdd::VddMonitorSpec pc2{ 1920, 1080, 75 };
+    const s2p::vdd::VddMonitorSpec pc3{ 3840, 2160, 120 };
+
+    // 0 -> 2
+    simulateTransition({}, { pc1, pc2 }, false);
+    // 2 -> 1 (keep slot 0): should be a single Depart(1) op, zero gap!
+    auto ops2to1a = simulateTransition({ {0, pc1}, {1, pc2} }, { pc1 }, true);
+    CHECK(ops2to1a.size() == 1 && !ops2to1a[0].isArrive && ops2to1a[0].connectorIndex == 1,
+          "2->1 (keep PC1) should only depart connector 1 without touching connector 0");
+    // 2 -> 1 (keep slot 1): should be a single Depart(0) op, zero gap!
+    auto ops2to1b = simulateTransition({ {0, pc1}, {1, pc2} }, { pc2 }, true);
+    CHECK(ops2to1b.size() == 1 && !ops2to1b[0].isArrive && ops2to1b[0].connectorIndex == 0,
+          "2->1 (keep PC2) should only depart connector 0 without touching connector 1");
+    // 1 -> 2
+    auto ops1to2 = simulateTransition({ {0, pc1} }, { pc1, pc2 }, true);
+    CHECK(ops1to2.size() == 1 && ops1to2[0].isArrive && ops1to2[0].connectorIndex == 1,
+          "1->2 should only arrive connector 1 without departing connector 0");
+    // 1 -> 1 (same spec): 0 ops
+    auto opsSame = simulateTransition({ {0, pc1} }, { pc1 }, true);
+    CHECK(opsSame.empty(), "Identical 1->1 config should emit 0 driver ops");
+    // 1 -> 1 (different spec): must Arrive new before Departing old!
+    auto ops1to1diff = simulateTransition({ {0, pc1} }, { pc2 }, true);
+    CHECK(ops1to1diff.size() == 2 && ops1to1diff[0].isArrive && !ops1to1diff[1].isArrive,
+          "1->1 spec change must Arrive replacement before Departing old monitor");
+    // 2 -> 2 (both changed) & 2 -> 1 (unmatched new spec) & 2 -> 0 (disconnect)
+    simulateTransition({ {0, pc1}, {1, pc2} }, { pc3, pc2 }, true);
+    simulateTransition({ {0, pc1}, {1, pc2} }, { pc3 }, true);
+    simulateTransition({ {0, pc1}, {1, pc2} }, {}, false);
+
+    std::cout << "[PASS] TestLidClosedDisplayTopologyAndZeroGapDriver\n";
+}
+
 } // namespace
 
 int main() {
@@ -2331,6 +2498,7 @@ int main() {
     TestPhase123NvdecPacingAndNonBlockingUdp();
     TestPhase4AudioHudHevc10AndEdgeKvm();
     TestV2ProfilesWolHotkeysQualityAndHistory();
+    TestLidClosedDisplayTopologyAndZeroGapDriver();
 
     CoUninitialize();
 

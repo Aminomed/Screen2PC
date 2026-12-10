@@ -1082,8 +1082,8 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
         return;
     }
 
-    // Wait for StartSession
-    if (!WaitAndRecvRaw(clientSock, hdr, payload, remoteProtoVer, rawVerMismatch, 5000, m_stop) ||
+    // Wait for StartSession (allow up to 15s for Sender SetupVirtualDisplays / SetDisplayConfig)
+    if (!WaitAndRecvRaw(clientSock, hdr, payload, remoteProtoVer, rawVerMismatch, 15000, m_stop) ||
         hdr.type != static_cast<uint16_t>(MsgType::StartSession) ||
         payload.size() < sizeof(StartSessionPayload)) {
         Logger::Instance().Warn("RCV-CTL", L"Expected StartSession packet.");

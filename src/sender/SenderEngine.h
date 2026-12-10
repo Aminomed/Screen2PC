@@ -122,6 +122,7 @@ public:
     bool SendWakeOnLanToTrustedPc(const TrustedDeviceEntry& pc) const;
 
     bool Connect(const SenderConfig& cfg);
+    bool SwitchDisplayMode(const SenderConfig& cfg);
     void SignalStop();
     void Disconnect();
 
@@ -143,8 +144,9 @@ public:
     void ClearFileTransferHistory() { m_fileTransfer.ClearHistory(); }
 
 private:
-    void DisconnectInternal();
-    void CleanupSessionResources();
+    bool ConnectInternal(const SenderConfig& cfg, bool preserveVirtualDisplays);
+    void DisconnectInternal(bool preserveVirtualDisplays = false);
+    void CleanupSessionResources(bool preserveVirtualDisplays = false);
     void SendClipboardData(uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data);
     struct StreamWorker {
         uint32_t streamIndex = 0;
@@ -179,7 +181,8 @@ private:
     bool SetupVirtualDisplays(const HelloReceiverPayload& hello,
                               const SenderConfig& cfg,
                               std::vector<DisplayOutputInfo>& outSelectedOutputs,
-                              std::wstring& outError);
+                              std::wstring& outError,
+                              bool preserveExistingVirtualDisplays = false);
     void ControlLoop();
     void RealtimeUdpLoop();
     void RemoteConnectListenerLoop();
@@ -207,6 +210,8 @@ private:
     std::atomic<bool> m_connecting{false};
     std::atomic<bool> m_disconnecting{false};
     std::atomic<bool> m_remoteStopped{false};
+    std::atomic<bool> m_preserveVirtualDisplaysOnStop{false};
+    std::atomic<bool> m_abortRequested{false};
     std::atomic<bool> m_clipboardEnabled{true};
     std::atomic<bool> m_kvmEnabled{true};
     std::atomic<bool> m_audioEnabled{true};

@@ -89,13 +89,21 @@ private:
     void RunPipeServer();
     void LoadPersistedConfig();
     void DepartAllMonitorsLocked();
+    bool DepartMonitorByConnectorLocked(uint32_t connectorIndex);
+    DWORD ArriveMonitorLocked(uint32_t connectorIndex, const VddMonitorSpec& spec);
+
+    struct ActiveMonitorEntry {
+        uint32_t connectorIndex = 0;
+        VddMonitorSpec spec{};
+        IDDCX_MONITOR monitor = nullptr;
+    };
 
     WDFDEVICE m_wdfDevice = nullptr;
     IDDCX_ADAPTER m_adapter = nullptr;
     bool m_adapterReady = false;
 
     std::mutex m_monitorMutex;
-    std::vector<IDDCX_MONITOR> m_monitors;
+    std::vector<ActiveMonitorEntry> m_monitors;
 
     std::atomic<bool> m_stopPipe{ false };
     HANDLE m_pipeThread = nullptr;

@@ -225,7 +225,7 @@ bool LidCloseGuard::RecoverStaleStateOnStartup(const std::wstring& iniPath) {
 bool LidCloseGuard::Engage(const std::wstring& iniPath) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_engaged) {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
         return true;
     }
 
@@ -264,7 +264,7 @@ bool LidCloseGuard::Engage(const std::wstring& iniPath) {
         return false;
     }
 
-    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     m_saved = state;
     m_activeIniPath = iniPath;
     m_engaged = true;

@@ -2,6 +2,7 @@
 #include "GpuDeltaAnalyzer.h"
 #include "VirtualDisplayCtl.h"
 #include "../common/BitratePresets.h"
+#include "../common/DisplayTopology.h"
 #include "../common/KvmInput.h"
 #include "../common/Logger.h"
 #include "../common/UdpVideoFec.h"
@@ -471,43 +472,92 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
                                          L" mbps=" + std::to_wstring(cfg.bitrateMbps) +
                                          L" fps=" + std::to_wstring(cfg.targetFps));
     std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
+    m_abortRequested = false;
+    m_preserveVirtualDisplaysOnStop = false;
+    return ConnectInternal(cfg, false);
+}
+
+bool SenderEngine::SwitchDisplayMode(const SenderConfig& cfg) {
+    Logger::Instance().SetThreadBreadcrumb("SwitchMode", L"Acquiring lifecycleMutex mode=" + std::to_wstring(static_cast<int>(cfg.mode)));
+    Logger::Instance().Trace("SND-MODE", L"SwitchDisplayMode() called mode=" + std::to_wstring(static_cast<int>(cfg.mode)));
+    std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
+    m_abortRequested = false;
+    const bool keepVdd = m_usingExternalDisplays.load() && m_createdVirtualDisplays.load() &&
+                         (cfg.mode != DisplayMode::MirrorPrimary);
+    struct PreserveResetGuard {
+        std::atomic<bool>& flag;
+        ~PreserveResetGuard() { flag.store(false); }
+    } resetGuard{ m_preserveVirtualDisplaysOnStop };
+    m_preserveVirtualDisplaysOnStop = keepVdd;
+    return ConnectInternal(cfg, keepVdd);
+}
+
+bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtualDisplays) {
     Logger::Instance().SetThreadBreadcrumb("Connect", L"DisconnectInternal pre-connect");
-    DisconnectInternal();
+    DisconnectInternal(preserveVirtualDisplays);
+
+    if (m_abortRequested.load()) {
+        if (preserveVirtualDisplays) {
+            m_preserveVirtualDisplaysOnStop = false;
+            DisconnectInternal(false);
+        }
+        Logger::Instance().ClearThreadBreadcrumb("Connect");
+        return false;
+    }
+
+    auto abortAndCleanup = [&](const std::wstring& stateText, const std::wstring& errMsg, bool authRejected = false) {
+        m_connecting = false;
+        m_preserveVirtualDisplaysOnStop = false;
+        m_controlSock.Close();
+        if (preserveVirtualDisplays || m_createdVirtualDisplays.load()) {
+            DisconnectInternal(false);
+        }
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_status.connected = false;
+        m_status.connecting = false;
+        m_status.usingExternalDisplays = false;
+        if (authRejected) m_status.authRejected = true;
+        if (!stateText.empty()) m_status.stateText = stateText;
+        if (!errMsg.empty()) m_status.lastError = errMsg;
+    };
 
     {
         bool active = VirtualDisplayCtl::IsDriverActive();
-        Logger::Instance().Trace("SND-CONN", L"DriverActive=" + std::wstring(active ? L"true" : L"false"));
+        Logger::Instance().Trace("SND-CONN", L"DriverActive=" + std::wstring(active ? L"true" : L"false") +
+                                             L" preserveVdd=" + std::wstring(preserveVirtualDisplays ? L"true" : L"false"));
         m_cachedDriverActive.store(active);
         m_lastDriverCheckMs.store(GetTickCount64());
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_cfg = cfg;
         m_status = SenderStatus{};
         m_status.connecting = true;
+        m_status.connected = preserveVirtualDisplays;
+        m_status.usingExternalDisplays = preserveVirtualDisplays;
         m_status.driverActive = active;
         m_status.peerIp = cfg.targetIp;
-        m_status.stateText = L"Verbinde mit PC...";
+        m_status.stateText = preserveVirtualDisplays ? L"Wechsle Anzeigemodus..." : L"Verbinde mit PC...";
     }
 
-    {
+    if (!preserveVirtualDisplays) {
         std::lock_guard<std::mutex> vl(m_virtualRectsMutex);
         m_virtualOutputRects.clear();
+        m_usingExternalDisplays = false;
+        m_createdVirtualDisplays = false;
+    } else {
+        m_usingExternalDisplays = true;
+        m_createdVirtualDisplays = true;
     }
-    m_usingExternalDisplays = false;
     m_remoteStopped = false;
     m_stop = false;
-    m_connected = false;
+    m_connected = preserveVirtualDisplays;
     m_connecting = true;
-    m_createdVirtualDisplays = false;
 
     Logger::Instance().SetThreadBreadcrumb("Connect", L"TCP Connect " + Utf8ToWide(cfg.targetIp) + L":" + std::to_wstring(cfg.controlPort));
     if (!m_controlSock.Connect(cfg.targetIp, cfg.controlPort, 3000, &m_stop)) {
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.stateText = L"Verbindung fehlgeschlagen";
-        m_status.lastError = L"TCP-Verbindung zum PC (" + Utf8ToWide(cfg.targetIp) + L":" +
-                             std::to_wstring(cfg.controlPort) + L") fehlgeschlagen.";
-        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        std::wstring errMsg = L"TCP-Verbindung zum PC (" + Utf8ToWide(cfg.targetIp) + L":" +
+                              std::to_wstring(cfg.controlPort) + L") fehlgeschlagen.";
+        Logger::Instance().Error("SND-CONN", errMsg);
+        abortAndCleanup(L"Verbindung fehlgeschlagen", errMsg);
         Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
@@ -534,12 +584,8 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 
     Logger::Instance().SetThreadBreadcrumb("Connect", L"Send HelloSender");
     if (!m_controlSock.SendPacket(MsgType::HelloSender, &helloReq, sizeof(helloReq))) {
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.lastError = L"Handshake senden fehlgeschlagen.";
-        Logger::Instance().Error("SND-CONN", m_status.lastError);
-        m_controlSock.Close();
+        Logger::Instance().Error("SND-CONN", L"Handshake senden fehlgeschlagen.");
+        abortAndCleanup(L"Verbindung fehlgeschlagen", L"Handshake senden fehlgeschlagen.");
         Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
@@ -551,14 +597,6 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
     bool closedCleanly = false;
 
     auto setVersionMismatchError = [&](uint16_t peerProtoVer, const AppVersionTuple& peerAppVer, const std::wstring& extraMsg) {
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.versionMismatch = true;
-        m_status.remoteProtocolVersion = peerProtoVer;
-        m_status.remoteAppVersion = peerAppVer;
-        m_status.stateText = L"Versionskonflikt mit PC";
-
         std::wstring msg = L"Versionskonflikt: Laptop nutzt Protokoll v" + std::to_wstring(kProtocolVersion) +
                            L" (App v" + FormatVersionTuple(CurrentAppVersionTuple()) + L")";
         if (peerProtoVer > 0) {
@@ -574,9 +612,12 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         } else {
             msg += L". Bitte beide Geraete ueber den integrierten GitHub-Updater aktualisieren.";
         }
-        m_status.lastError = msg;
         Logger::Instance().Warn("SND-VER", msg);
-        m_controlSock.Close();
+        abortAndCleanup(L"Versionskonflikt mit PC", msg);
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_status.versionMismatch = true;
+        m_status.remoteProtocolVersion = peerProtoVer;
+        m_status.remoteAppVersion = peerAppVer;
     };
 
     if (!WaitForControlPacketRaw(m_controlSock, hdr, payload, remoteProtoVer, rawVerMismatch, closedCleanly, 5000, m_stop)) {
@@ -589,11 +630,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
                                     L"Verbindung wurde direkt nach Handshake geschlossen (aelterer Receiver v1?). Bitte beide Apps aktualisieren.");
             return false;
         }
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.lastError = L"Ungueltige oder fehlende Handshake-Antwort vom PC.";
-        m_controlSock.Close();
+        abortAndCleanup(L"Verbindung fehlgeschlagen", L"Ungueltige oder fehlende Handshake-Antwort vom PC.");
         return false;
     }
 
@@ -633,13 +670,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
             }
             std::string enteredPin;
             if (!pinCb || !pinCb(pcNameW, cfg.targetIp, ch.pcVersion, attemptsLeft, promptMsg, enteredPin) || m_stop) {
-                m_connecting = false;
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                m_status.connecting = false;
-                m_status.authRejected = true;
-                m_status.stateText = L"PIN-Eingabe abgebrochen";
-                m_status.lastError = L"PIN-Kopplung vom Benutzer abgebrochen.";
-                m_controlSock.Close();
+                abortAndCleanup(L"PIN-Eingabe abgebrochen", L"PIN-Kopplung vom Benutzer abgebrochen.", true);
                 return false;
             }
 
@@ -650,24 +681,12 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
             std::memcpy(pv.senderDeviceId, helloReq.senderDeviceId, 16);
 
             if (!m_controlSock.SendPacket(MsgType::PairVerify, &pv, sizeof(pv))) {
-                m_connecting = false;
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                m_status.connecting = false;
-                m_status.authRejected = true;
-                m_status.stateText = L"Kopplung abgelehnt";
-                m_status.lastError = L"Verbindung waehrend der PIN-Pruefung beendet (evtl. vom PC abgelehnt).";
-                m_controlSock.Close();
+                abortAndCleanup(L"Kopplung abgelehnt", L"Verbindung waehrend der PIN-Pruefung beendet (evtl. vom PC abgelehnt).", true);
                 return false;
             }
 
             if (!WaitForControlPacketRaw(m_controlSock, hdr, payload, remoteProtoVer, rawVerMismatch, closedCleanly, 10000, m_stop)) {
-                m_connecting = false;
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                m_status.connecting = false;
-                m_status.authRejected = true;
-                m_status.stateText = L"PIN-Pruefung fehlgeschlagen";
-                m_status.lastError = L"Keine Antwort auf PIN-Pruefung vom PC erhalten.";
-                m_controlSock.Close();
+                abortAndCleanup(L"PIN-Pruefung fehlgeschlagen", L"Keine Antwort auf PIN-Pruefung vom PC erhalten.", true);
                 return false;
             }
 
@@ -682,29 +701,17 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
                 attemptsLeft = pr.remainingAttempts;
                 promptMsg = pr.message[0] ? std::wstring(pr.message) : L"Falsche PIN.";
                 if (attemptsLeft == 0) {
-                    m_connecting = false;
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    m_status.connecting = false;
-                    m_status.authRejected = true;
-                    m_status.stateText = L"Kopplung abgelehnt";
-                    m_status.lastError = L"PIN-Kopplung abgelehnt: " + promptMsg;
-                    m_controlSock.Close();
+                    abortAndCleanup(L"Kopplung abgelehnt", L"PIN-Kopplung abgelehnt: " + promptMsg, true);
                     return false;
                 }
             } else {
-                m_connecting = false;
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                m_status.connecting = false;
-                m_status.authRejected = true;
-                m_status.lastError = L"Unerwartete Antwort waehrend der PIN-Pruefung.";
-                m_controlSock.Close();
+                abortAndCleanup(L"Kopplung abgelehnt", L"Unerwartete Antwort waehrend der PIN-Pruefung.", true);
                 return false;
             }
         }
 
         if (!authed) {
-            m_connecting = false;
-            m_controlSock.Close();
+            abortAndCleanup(L"Kopplung abgelehnt", L"PIN-Authentifizierung nicht abgeschlossen.", true);
             return false;
         }
 
@@ -713,11 +720,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
                 setVersionMismatchError(remoteProtoVer, AppVersionTuple{}, L"");
                 return false;
             }
-            m_connecting = false;
-            std::lock_guard<std::mutex> lock(m_stateMutex);
-            m_status.connecting = false;
-            m_status.lastError = L"HelloReceiver nach PIN-Bestaetigung ausgeblieben.";
-            m_controlSock.Close();
+            abortAndCleanup(L"Verbindung fehlgeschlagen", L"HelloReceiver nach PIN-Bestaetigung ausgeblieben.");
             return false;
         }
     }
@@ -736,11 +739,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 
     if (hdr.type != static_cast<uint16_t>(MsgType::HelloReceiver) ||
         payload.size() < sizeof(HelloReceiverPayload)) {
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.lastError = L"Ungueltige Handshake-Antwort vom PC.";
-        m_controlSock.Close();
+        abortAndCleanup(L"Verbindung fehlgeschlagen", L"Ungueltige Handshake-Antwort vom PC.");
         return false;
     }
 
@@ -750,10 +749,10 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 
     // Persist authenticated PC in sender.ini [TrustedDevices] so it can trigger remote connections later
     {
-        std::wstring iniPath;
+        std::wstring trustedIniPath;
         {
             std::lock_guard<std::mutex> lk(m_cfgIoMutex);
-            iniPath = m_configIniPath;
+            trustedIniPath = m_configIniPath;
         }
         uint8_t pcMac[6]{};
         uint8_t pcDevId[16]{};
@@ -769,32 +768,23 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         if (ResolvePeerMacFromIp(cfg.targetIp, arpMac) && !IsAllZero(arpMac, 6)) {
             std::memcpy(pcMac, arpMac, 6);
         }
-        if (!iniPath.empty() && (!IsAllZero(pcMac, 6) || !IsAllZero(pcDevId, 16))) {
+        if (!trustedIniPath.empty() && (!IsAllZero(pcMac, 6) || !IsAllZero(pcDevId, 16))) {
             std::wstring pcNameW = helloResp.pcName[0] ? std::wstring(helloResp.pcName) : Utf8ToWide(cfg.targetIp);
-            SaveTrustedDevice(iniPath, pcNameW, pcMac, pcDevId, cfg.targetIp);
+            SaveTrustedDevice(trustedIniPath, pcNameW, pcMac, pcDevId, cfg.targetIp);
         }
     }
 
     if (helloResp.monitorCount == 0) {
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.lastError = L"PC meldet 0 Monitore.";
-        m_controlSock.Close();
+        abortAndCleanup(L"Verbindung fehlgeschlagen", L"PC meldet 0 Monitore.");
         return false;
     }
 
     std::vector<DisplayOutputInfo> captureOutputs;
     std::wstring vddErr;
     Logger::Instance().SetThreadBreadcrumb("Connect", L"SetupVirtualDisplays");
-    if (!SetupVirtualDisplays(helloResp, cfg, captureOutputs, vddErr)) {
+    if (!SetupVirtualDisplays(helloResp, cfg, captureOutputs, vddErr, preserveVirtualDisplays)) {
         Logger::Instance().Error("SND-VDD", vddErr);
-        m_connecting = false;
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.connecting = false;
-        m_status.stateText = L"Display-Setup fehlgeschlagen";
-        m_status.lastError = vddErr;
-        m_controlSock.Close();
+        abortAndCleanup(L"Display-Setup fehlgeschlagen", vddErr);
         Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
@@ -836,10 +826,8 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 
     Logger::Instance().SetThreadBreadcrumb("Connect", L"Send StartSession & wait SessionAck");
     if (!m_controlSock.SendPacket(MsgType::StartSession, &startReq, sizeof(startReq))) {
-        DisconnectInternal();
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.lastError = L"StartSession konnte nicht gesendet werden.";
-        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        Logger::Instance().Error("SND-CONN", L"StartSession konnte nicht gesendet werden.");
+        abortAndCleanup(L"Getrennt", L"StartSession konnte nicht gesendet werden.");
         Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
@@ -847,10 +835,8 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
     if (!WaitForControlPacketRaw(m_controlSock, hdr, payload, remoteProtoVer, rawVerMismatch, closedCleanly, 5000, m_stop) ||
         hdr.type != static_cast<uint16_t>(MsgType::SessionAck) ||
         payload.size() < sizeof(SessionAckPayload)) {
-        DisconnectInternal();
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.lastError = L"Keine SessionAck-Antwort vom PC erhalten.";
-        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        Logger::Instance().Error("SND-CONN", L"Keine SessionAck-Antwort vom PC erhalten.");
+        abortAndCleanup(L"Getrennt", L"Keine SessionAck-Antwort vom PC erhalten.");
         Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
@@ -859,10 +845,9 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
     std::memcpy(&ack, payload.data(), sizeof(ack));
     ack.message[_countof(ack.message) - 1] = L'\0';
     if (!ack.accepted) {
-        DisconnectInternal();
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_status.lastError = std::wstring(L"PC hat Session abgelehnt: ") + ack.message;
-        Logger::Instance().Error("SND-CONN", m_status.lastError);
+        std::wstring msg = std::wstring(L"PC hat Session abgelehnt: ") + ack.message;
+        Logger::Instance().Error("SND-CONN", msg);
+        abortAndCleanup(L"Getrennt", msg);
         Logger::Instance().ClearThreadBreadcrumb("Connect");
         return false;
     }
@@ -909,6 +894,7 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
         m_workers = std::move(newWorkers);
     }
 
+    m_preserveVirtualDisplaysOnStop = false;
     m_connected = true;
     m_connecting = false;
     m_clipboard.SetEnabled(m_clipboardEnabled.load());
@@ -959,7 +945,8 @@ bool SenderEngine::Connect(const SenderConfig& cfg) {
 bool SenderEngine::SetupVirtualDisplays(const HelloReceiverPayload& hello,
                                         const SenderConfig& cfg,
                                         std::vector<DisplayOutputInfo>& outSelectedOutputs,
-                                        std::wstring& outError) {
+                                        std::wstring& outError,
+                                        bool preserveExistingVirtualDisplays) {
     outSelectedOutputs.clear();
 
     if (cfg.mode == DisplayMode::MirrorPrimary) {
@@ -996,11 +983,29 @@ bool SenderEngine::SetupVirtualDisplays(const HelloReceiverPayload& hello,
         specs.push_back(s);
     }
 
-    // Snapshot existing outputs before attaching virtual monitors
+    auto toCandidates = [](const std::vector<DisplayOutputInfo>& outs) {
+        std::vector<DisplayOutputCandidate> cands;
+        cands.reserve(outs.size());
+        for (const auto& o : outs) {
+            DisplayOutputCandidate c{};
+            c.deviceName = o.deviceName;
+            c.desktopRect = o.desktopRect;
+            c.width = o.width;
+            c.height = o.height;
+            c.isPrimary = o.isPrimary;
+            c.isVirtualDisplay = o.isVirtualDisplay;
+            c.isInternalPanel = o.isInternalPanel;
+            cands.push_back(std::move(c));
+        }
+        return cands;
+    };
+
+    // Snapshot existing outputs before applying virtual monitor config
     auto before = DxgiCapture::EnumerateOutputs();
-    std::set<std::wstring> beforeNames;
+    const auto beforeCands = toCandidates(before);
+    size_t beforeVirtualCount = 0;
     for (const auto& o : before) {
-        beforeNames.insert(o.deviceName);
+        if (o.isVirtualDisplay) ++beforeVirtualCount;
     }
 
     auto formatOutputs = [](const std::vector<DisplayOutputInfo>& outs) -> std::wstring {
@@ -1012,13 +1017,17 @@ bool SenderEngine::SetupVirtualDisplays(const HelloReceiverPayload& hello,
                  std::to_wstring(outs[i].height) + L"@" +
                  std::to_wstring(outs[i].desktopRect.left) + L"," +
                  std::to_wstring(outs[i].desktopRect.top) +
-                 (outs[i].isPrimary ? L"*" : L"") + L")";
+                 (outs[i].isPrimary ? L"*" : L"") +
+                 (outs[i].isVirtualDisplay ? L"[V]" : L"") +
+                 (outs[i].isInternalPanel ? L"[INT]" : L"") + L")";
         }
         return s;
     };
 
     Logger::Instance().Info("VDD-SETUP",
-        L"Requesting " + std::to_wstring(specs.size()) + L" virtual display(s). Before: " + formatOutputs(before));
+        L"Requesting " + std::to_wstring(specs.size()) + L" virtual display(s)" +
+        (preserveExistingVirtualDisplays ? L" (zero-gap transition)" : L"") +
+        L". Before: " + formatOutputs(before));
 
     if (!VirtualDisplayCtl::SetMonitors(specs)) {
         outError = L"VirtualDisplayCtl::SetMonitors fehlgeschlagen (Named Pipe Fehler).";
@@ -1026,7 +1035,12 @@ bool SenderEngine::SetupVirtualDisplays(const HelloReceiverPayload& hello,
     }
     m_createdVirtualDisplays = true;
 
-    // Poll DXGI outputs until the virtual displays appear in Windows Display Manager
+    if (preserveExistingVirtualDisplays && beforeVirtualCount != desiredCount) {
+        // Give Windows DWM/DXGI a moment to process monitor arrival/departure before first poll
+        SleepInterruptible(200, m_stop);
+    }
+
+    // Poll DXGI outputs until the virtual displays settle in Windows Display Manager
     const auto startPoll = std::chrono::steady_clock::now();
     const auto deadline = startPoll + std::chrono::milliseconds(10000);
     int extendAttempts = 0;
@@ -1042,103 +1056,61 @@ bool SenderEngine::SetupVirtualDisplays(const HelloReceiverPayload& hello,
         }
         lastAfter = after;
 
-        std::vector<DisplayOutputInfo> candidates;
+        const auto afterCands = toCandidates(after);
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - startPoll).count();
+        const auto sel = SelectVirtualDisplayCandidates(
+            beforeCands, afterCands, specs, desiredCount, /*allowExtraVirtualFallback=*/elapsedMs >= 3000);
 
-        // First preference: newly appeared outputs
-        for (const auto& o : after) {
-            if (beforeNames.find(o.deviceName) == beforeNames.end()) {
-                candidates.push_back(o);
-            }
-        }
-
-        // Second preference (e.g., if monitors were already attached from prior run):
-        // non-primary outputs matching requested dimensions
-        if (candidates.size() < desiredCount) {
-            candidates.clear();
-            for (const auto& s : specs) {
-                for (const auto& o : after) {
-                    if (o.isPrimary) continue;
-                    bool alreadyPicked = std::any_of(candidates.begin(), candidates.end(), [&](const DisplayOutputInfo& c) {
-                        return c.deviceName == o.deviceName;
-                    });
-                    if (!alreadyPicked && o.width == s.width && o.height == s.height) {
-                        candidates.push_back(o);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Third preference: any non-primary output (e.g. stale resolution from Windows CCD);
-        // lines below will force ChangeDisplaySettingsExW to the exact target resolution.
-        if (candidates.size() < desiredCount) {
-            for (const auto& o : after) {
-                if (candidates.size() >= desiredCount) break;
-                if (o.isPrimary) continue;
-                bool alreadyPicked = std::any_of(candidates.begin(), candidates.end(), [&](const DisplayOutputInfo& c) {
-                    return c.deviceName == o.deviceName;
-                });
-                if (!alreadyPicked) {
-                    candidates.push_back(o);
-                }
-            }
-        }
-
-        // Detect Duplicate/Mirror topology against `after` (NOT `before`):
-        // if a candidate sits at (0,0) AND another active output in `after` is also at (0,0),
-        // Windows is in Duplicate/Clone mode and must be switched to Extend.
-        bool hasOverlappingPrimary = false;
-        for (const auto& c : candidates) {
-            if (c.desktopRect.left == 0 && c.desktopRect.top == 0) {
-                for (const auto& o : after) {
-                    if (o.deviceName != c.deviceName &&
-                        o.desktopRect.left == 0 && o.desktopRect.top == 0) {
-                        hasOverlappingPrimary = true;
-                        break;
-                    }
-                }
-            }
-            if (hasOverlappingPrimary) break;
-        }
-
-        auto now = std::chrono::steady_clock::now();
-        if ((hasOverlappingPrimary ||
-             (candidates.size() < desiredCount && now - startPoll > std::chrono::milliseconds(1000))) &&
-            extendAttempts < 3 &&
+        if ((sel.hasOverlappingPrimary ||
+             (sel.selectedIndices.size() < desiredCount && elapsedMs > 800)) &&
+            extendAttempts < 4 &&
             (lastExtendAttempt.time_since_epoch().count() == 0 ||
-             now - lastExtendAttempt > std::chrono::milliseconds(1500))) {
+             now - lastExtendAttempt > std::chrono::milliseconds(1200))) {
             ++extendAttempts;
             lastExtendAttempt = now;
-            // Ensure Windows topology is in Extend mode instead of Duplicate / PC-screen-only
-            LONG sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+            LONG sdc = ERROR_SUCCESS;
+            const wchar_t* topoName = L"SDC_TOPOLOGY_EXTEND";
+            if (sel.anyInternalActive) {
+                sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+            } else if (desiredCount == 1 || extendAttempts >= 2) {
+                // Laptop lid closed (no internal panel): activate external/virtual display(s)
+                topoName = L"SDC_TOPOLOGY_EXTERNAL";
+                sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTERNAL);
+                if (sdc != ERROR_SUCCESS) {
+                    Logger::Instance().Warn("VDD-SETUP",
+                        L"SetDisplayConfig(SDC_TOPOLOGY_EXTERNAL) returned " + std::to_wstring(sdc) +
+                        L", falling back to SDC_TOPOLOGY_EXTEND");
+                    topoName = L"SDC_TOPOLOGY_EXTEND";
+                    sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                }
+            } else {
+                sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                if (sdc != ERROR_SUCCESS) {
+                    Logger::Instance().Warn("VDD-SETUP",
+                        L"SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned " + std::to_wstring(sdc) +
+                        L", falling back to SDC_TOPOLOGY_EXTERNAL");
+                    topoName = L"SDC_TOPOLOGY_EXTERNAL";
+                    sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTERNAL);
+                }
+            }
             Logger::Instance().Info("VDD-SETUP",
-                L"SetDisplayConfig(SDC_TOPOLOGY_EXTEND) attempt " + std::to_wstring(extendAttempts) +
+                std::wstring(L"SetDisplayConfig(") + topoName + L") attempt " + std::to_wstring(extendAttempts) +
                 L" returned " + std::to_wstring(sdc) +
-                L" (candidates=" + std::to_wstring(candidates.size()) +
-                L", overlap=" + std::to_wstring(hasOverlappingPrimary ? 1 : 0) + L")");
+                L" (selected=" + std::to_wstring(sel.selectedIndices.size()) +
+                L", activeV=" + std::to_wstring(sel.activeVirtualCount) +
+                L", internal=" + std::to_wstring(sel.anyInternalActive ? 1 : 0) +
+                L", overlap=" + std::to_wstring(sel.hasOverlappingPrimary ? 1 : 0) + L")");
             SleepInterruptible(400, m_stop);
             continue;
         }
 
-        if (candidates.size() >= desiredCount && !hasOverlappingPrimary) {
+        if (sel.selectedIndices.size() == desiredCount && !sel.hasOverlappingPrimary) {
             outSelectedOutputs.clear();
-            for (const auto& s : specs) {
-                auto it = std::find_if(candidates.begin(), candidates.end(), [&](const DisplayOutputInfo& c) {
-                    bool used = std::any_of(outSelectedOutputs.begin(), outSelectedOutputs.end(), [&](const DisplayOutputInfo& u) {
-                        return u.deviceName == c.deviceName;
-                    });
-                    return !used && c.width == s.width && c.height == s.height;
-                });
-                if (it != candidates.end()) {
-                    outSelectedOutputs.push_back(*it);
+            for (size_t idx : sel.selectedIndices) {
+                if (idx < after.size()) {
+                    outSelectedOutputs.push_back(after[idx]);
                 }
-            }
-            for (const auto& c : candidates) {
-                if (outSelectedOutputs.size() >= desiredCount) break;
-                bool used = std::any_of(outSelectedOutputs.begin(), outSelectedOutputs.end(), [&](const DisplayOutputInfo& u) {
-                    return u.deviceName == c.deviceName;
-                });
-                if (!used) outSelectedOutputs.push_back(c);
             }
             if (outSelectedOutputs.size() == desiredCount) {
                 // Force exact target resolution & refresh rate in case Windows CCD restored
@@ -1398,26 +1370,32 @@ void SenderEngine::ControlLoop() {
         }
     }
 
-    Logger::Instance().Trace("SND-CTL", L"ControlLoop exiting -> starting CleanupSessionResources");
+    const bool keepVdd = m_preserveVirtualDisplaysOnStop.load();
+    Logger::Instance().Trace("SND-CTL", L"ControlLoop exiting -> starting CleanupSessionResources keepVdd=" +
+                                        std::wstring(keepVdd ? L"true" : L"false"));
     Logger::Instance().SetThreadBreadcrumb("Control", L"Exiting -> CleanupSessionResources");
     m_disconnecting = true;
     m_stop = true;
-    m_connected = false;
-    CleanupSessionResources();
+    if (!keepVdd) {
+        m_connected = false;
+    }
+    CleanupSessionResources(keepVdd);
     m_disconnecting = false;
     Logger::Instance().ClearThreadBreadcrumb("Control");
     Logger::Instance().Trace("SND-CTL", L"ControlLoop cleanup done");
 
     std::lock_guard<std::mutex> lock(m_stateMutex);
-    m_status.usingExternalDisplays = false;
-    if (m_remoteStopped.load()) {
-        m_status.remoteStopped = true;
-    }
-    if (m_status.connected) {
-        m_status.connected = false;
-        m_status.stateText = m_remoteStopped.load()
-                                 ? L"Getrennt (Vom PC beendet)"
-                                 : L"Getrennt (Verbindung beendet)";
+    if (!keepVdd) {
+        m_status.usingExternalDisplays = false;
+        if (m_remoteStopped.load()) {
+            m_status.remoteStopped = true;
+        }
+        if (m_status.connected) {
+            m_status.connected = false;
+            m_status.stateText = m_remoteStopped.load()
+                                     ? L"Getrennt (Vom PC beendet)"
+                                     : L"Getrennt (Verbindung beendet)";
+        }
     }
     m_status.streams.clear();
 }
@@ -2592,6 +2570,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
 
 void SenderEngine::SignalStop() {
     Logger::Instance().Trace("SND-ENG", L"SignalStop() called");
+    m_abortRequested = true;
+    m_preserveVirtualDisplaysOnStop = false;
     m_stop = true;
     std::lock_guard<std::mutex> wl(m_workersMutex);
     for (auto& w : m_workers) {
@@ -2603,12 +2583,13 @@ void SenderEngine::Disconnect() {
     Logger::Instance().Trace("SND-ENG", L"Disconnect() called");
     SignalStop();
     std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
-    DisconnectInternal();
+    DisconnectInternal(false);
 }
 
-void SenderEngine::CleanupSessionResources() {
+void SenderEngine::CleanupSessionResources(bool preserveVirtualDisplays) {
     Logger::Instance().SetThreadBreadcrumb("Cleanup", L"Acquiring cleanupMutex");
-    Logger::Instance().Trace("SND-CLN", L"CleanupSessionResources begin");
+    Logger::Instance().Trace("SND-CLN", L"CleanupSessionResources begin preserveVdd=" +
+                                        std::wstring(preserveVirtualDisplays ? L"true" : L"false"));
     std::lock_guard<std::mutex> cleanLock(m_cleanupMutex);
     Logger::Instance().SetThreadBreadcrumb("Cleanup", L"Stopping Audio/Clipboard/FileTransfer/Sockets");
     m_audioSender.Stop();
@@ -2640,27 +2621,32 @@ void SenderEngine::CleanupSessionResources() {
         Logger::Instance().Trace("SND-CLN", L"Joined StreamWorker " + std::to_wstring(w->streamIndex));
     }
 
-    m_usingExternalDisplays = false;
-    {
-        std::lock_guard<std::mutex> vl(m_virtualRectsMutex);
-        m_virtualOutputRects.clear();
-    }
+    if (!preserveVirtualDisplays) {
+        m_usingExternalDisplays = false;
+        {
+            std::lock_guard<std::mutex> vl(m_virtualRectsMutex);
+            m_virtualOutputRects.clear();
+        }
 
-    if (m_createdVirtualDisplays.exchange(false)) {
-        Logger::Instance().SetThreadBreadcrumb("Cleanup", L"VirtualDisplayCtl::ClearMonitors");
-        Logger::Instance().Trace("SND-CLN", L"Clearing virtual displays via driver");
-        VirtualDisplayCtl::ClearMonitors();
+        if (m_createdVirtualDisplays.exchange(false)) {
+            Logger::Instance().SetThreadBreadcrumb("Cleanup", L"VirtualDisplayCtl::ClearMonitors");
+            Logger::Instance().Trace("SND-CLN", L"Clearing virtual displays via driver");
+            VirtualDisplayCtl::ClearMonitors();
+        }
     }
     Logger::Instance().ClearThreadBreadcrumb("Cleanup");
     Logger::Instance().Trace("SND-CLN", L"CleanupSessionResources done");
 }
 
-void SenderEngine::DisconnectInternal() {
+void SenderEngine::DisconnectInternal(bool preserveVirtualDisplays) {
     Logger::Instance().SetThreadBreadcrumb("Disconnect", L"Stopping session");
-    Logger::Instance().Trace("SND-DSC", L"DisconnectInternal begin");
+    Logger::Instance().Trace("SND-DSC", L"DisconnectInternal begin preserveVdd=" +
+                                        std::wstring(preserveVirtualDisplays ? L"true" : L"false"));
     m_disconnecting = true;
     m_stop = true;
-    m_connected = false;
+    if (!preserveVirtualDisplays) {
+        m_connected = false;
+    }
     m_connecting = false;
 
     if (m_controlSock.IsValid()) {
@@ -2688,18 +2674,20 @@ void SenderEngine::DisconnectInternal() {
     }
 
     Logger::Instance().SetThreadBreadcrumb("Disconnect", L"CleanupSessionResources");
-    CleanupSessionResources();
+    CleanupSessionResources(preserveVirtualDisplays);
     m_disconnecting = false;
     Logger::Instance().ClearThreadBreadcrumb("Disconnect");
     Logger::Instance().Trace("SND-DSC", L"DisconnectInternal done");
 
     std::lock_guard<std::mutex> lock(m_stateMutex);
-    m_status.connected = false;
-    m_status.connecting = false;
-    m_status.usingExternalDisplays = false;
-    if (m_status.lastError.empty()) {
-        m_status.stateText = L"Getrennt";
+    if (!preserveVirtualDisplays) {
+        m_status.connected = false;
+        m_status.usingExternalDisplays = false;
+        if (m_status.lastError.empty()) {
+            m_status.stateText = L"Getrennt";
+        }
     }
+    m_status.connecting = false;
     m_status.streams.clear();
 }
 

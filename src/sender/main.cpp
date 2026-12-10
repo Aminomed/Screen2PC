@@ -725,6 +725,9 @@ void StartConnectAttempt(const std::wstring& targetIpW, bool manualAction) {
 void SwitchDisplayModeWhileConnected() {
     if (!g_engine || !g_engine->IsConnected() || g_engine->IsDisconnecting() || g_closing.load()) return;
     std::wstring ipW = TrimWide(g_ipText);
+    if (ipW.empty()) {
+        ipW = s2p::Utf8ToWide(g_engine->GetStatus().peerIp);
+    }
     if (ipW.empty()) return;
 
     if (g_connectBusy.exchange(true)) return;
@@ -735,7 +738,6 @@ void SwitchDisplayModeWhileConnected() {
 
     g_userManualDisconnect = false;
     g_reconnectArmed = false;
-    g_wasConnected = false;
 
     s2p::SenderConfig cfg;
     cfg.targetIp = s2p::WideToUtf8(ipW);
@@ -753,11 +755,9 @@ void SwitchDisplayModeWhileConnected() {
             ~ExitGuard() { g_connectThreadRunning = false; }
         } guard;
         if (g_engine && !g_closing.load()) {
-            g_engine->SignalStop();
-            g_engine->Disconnect();
-        }
-        if (g_engine && !g_closing.load()) {
-            g_engine->Connect(cfg);
+            // SwitchDisplayMode preserves active virtual displays across the session transition
+            // so a lid-closed laptop never drops to 0 displays or triggers lid-close sleep.
+            g_engine->SwitchDisplayMode(cfg);
         }
         g_connectBusy = false;
         if (!g_closing.load() && g_hwnd) {
