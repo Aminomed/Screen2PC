@@ -81,6 +81,226 @@ bool ParsePacket(const uint8_t* data,
     return true;
 }
 
+namespace {
+
+constexpr int kImaStepTable[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+constexpr int kImaIndexTable[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+#pragma pack(push, 1)
+struct ImaAdpcmChHeader {
+    int16_t pred;
+    uint8_t stepIndex;
+    uint8_t pad;
+};
+#pragma pack(pop)
+
+inline uint8_t InitialImaStepIndex(int16_t s0, int16_t s1) {
+    int diff = std::abs(static_cast<int>(s1) - static_cast<int>(s0));
+    for (int i = 0; i < 89; ++i) {
+        if (kImaStepTable[i] >= diff) {
+            return static_cast<uint8_t>(i);
+        }
+    }
+    return 88;
+}
+
+inline uint8_t EncodeImaNibble(int16_t sample, int32_t& pred, int32_t& idx) {
+    const int step = kImaStepTable[idx];
+    int diff = static_cast<int>(sample) - pred;
+    uint8_t nibble = 0;
+    if (diff < 0) {
+        nibble = 8;
+        diff = -diff;
+    }
+    int delta = step >> 3;
+    if (diff >= step) {
+        nibble |= 4;
+        diff -= step;
+        delta += step;
+    }
+    if (diff >= (step >> 1)) {
+        nibble |= 2;
+        diff -= (step >> 1);
+        delta += (step >> 1);
+    }
+    if (diff >= (step >> 2)) {
+        nibble |= 1;
+        delta += (step >> 2);
+    }
+    if (nibble & 8) pred -= delta;
+    else pred += delta;
+    pred = std::clamp(pred, -32768, 32767);
+    idx = std::clamp(idx + kImaIndexTable[nibble & 15], 0, 88);
+    return nibble;
+}
+
+inline int16_t DecodeImaNibble(uint8_t nibble, int32_t& pred, int32_t& idx) {
+    const int step = kImaStepTable[idx];
+    int delta = step >> 3;
+    if (nibble & 4) delta += step;
+    if (nibble & 2) delta += (step >> 1);
+    if (nibble & 1) delta += (step >> 2);
+    if (nibble & 8) pred -= delta;
+    else pred += delta;
+    pred = std::clamp(pred, -32768, 32767);
+    idx = std::clamp(idx + kImaIndexTable[nibble & 15], 0, 88);
+    return static_cast<int16_t>(pred);
+}
+
+} // namespace
+
+bool SerializeAdpcmPacket(uint32_t sequence,
+                           uint32_t sampleRate,
+                           uint16_t channels,
+                           const int16_t* pcmSamples,
+                           uint16_t frameCount,
+                           std::vector<uint8_t>& outPacket) {
+    if (!pcmSamples || frameCount == 0 || frameCount > 960 || channels == 0 || channels > 2 || sampleRate == 0) {
+        return false;
+    }
+
+    const size_t hdrChBytes = static_cast<size_t>(channels) * sizeof(ImaAdpcmChHeader);
+    const size_t remFrames = (frameCount > 1) ? static_cast<size_t>(frameCount - 1) : 0u;
+    const size_t nibbleBytes = (channels == 2) ? remFrames : ((remFrames + 1u) / 2u);
+    const size_t dataBytes = hdrChBytes + nibbleBytes;
+    if (dataBytes > 1400) return false;
+
+    AudioPacketHeader hdr{};
+    hdr.magic = kAudioUdpMagic;
+    hdr.seq = sequence;
+    hdr.sampleRate = sampleRate;
+    hdr.channels = channels;
+    hdr.bitsPerSample = kAudioBitsImaAdpcm4;
+    hdr.frameCount = frameCount;
+    hdr.dataBytes = static_cast<uint16_t>(dataBytes);
+
+    outPacket.assign(sizeof(AudioPacketHeader) + dataBytes, 0);
+    std::memcpy(outPacket.data(), &hdr, sizeof(AudioPacketHeader));
+    uint8_t* payload = outPacket.data() + sizeof(AudioPacketHeader);
+
+    int32_t pred[2]{};
+    int32_t idx[2]{};
+    for (uint16_t c = 0; c < channels; ++c) {
+        int16_t s0 = pcmSamples[c];
+        int16_t s1 = (frameCount > 1) ? pcmSamples[channels + c] : s0;
+        ImaAdpcmChHeader chHdr{};
+        chHdr.pred = s0;
+        chHdr.stepIndex = InitialImaStepIndex(s0, s1);
+        chHdr.pad = 0;
+        std::memcpy(payload + static_cast<size_t>(c) * sizeof(ImaAdpcmChHeader), &chHdr, sizeof(chHdr));
+        pred[c] = s0;
+        idx[c] = chHdr.stepIndex;
+    }
+
+    uint8_t* nibOut = payload + hdrChBytes;
+    if (channels == 2) {
+        for (uint16_t f = 1; f < frameCount; ++f) {
+            uint8_t nL = EncodeImaNibble(pcmSamples[static_cast<size_t>(f) * 2 + 0], pred[0], idx[0]);
+            uint8_t nR = EncodeImaNibble(pcmSamples[static_cast<size_t>(f) * 2 + 1], pred[1], idx[1]);
+            nibOut[f - 1] = static_cast<uint8_t>((nL & 0x0Fu) | ((nR & 0x0Fu) << 4));
+        }
+    } else {
+        for (uint16_t f = 1; f < frameCount; ++f) {
+            uint8_t n = EncodeImaNibble(pcmSamples[f], pred[0], idx[0]);
+            const size_t pos = f - 1;
+            if ((pos & 1u) == 0u) {
+                nibOut[pos >> 1] = (n & 0x0Fu);
+            } else {
+                nibOut[pos >> 1] |= static_cast<uint8_t>((n & 0x0Fu) << 4);
+            }
+        }
+    }
+    return true;
+}
+
+bool DecodePacketToPcm16(const uint8_t* data,
+                         size_t len,
+                         AudioPacketHeader& outHeader,
+                         std::vector<int16_t>& outPcm16) {
+    outPcm16.clear();
+    if (!data || len < sizeof(AudioPacketHeader)) return false;
+
+    std::memcpy(&outHeader, data, sizeof(AudioPacketHeader));
+    if (outHeader.magic != kAudioUdpMagic) return false;
+    if (outHeader.channels == 0 || outHeader.channels > 2 || outHeader.frameCount == 0 || outHeader.frameCount > 960) {
+        return false;
+    }
+    if (outHeader.sampleRate < 8000 || outHeader.sampleRate > 192000) {
+        return false;
+    }
+
+    if (outHeader.bitsPerSample == kAudioBitsPcm16) {
+        const size_t expectedBytes = static_cast<size_t>(outHeader.frameCount) * outHeader.channels * sizeof(int16_t);
+        if (outHeader.dataBytes != expectedBytes || len < sizeof(AudioPacketHeader) + expectedBytes) {
+            return false;
+        }
+        const size_t sampleCount = static_cast<size_t>(outHeader.frameCount) * outHeader.channels;
+        outPcm16.resize(sampleCount);
+        std::memcpy(outPcm16.data(), data + sizeof(AudioPacketHeader), expectedBytes);
+        return true;
+    }
+
+    if (outHeader.bitsPerSample == kAudioBitsImaAdpcm4) {
+        const size_t hdrChBytes = static_cast<size_t>(outHeader.channels) * sizeof(ImaAdpcmChHeader);
+        const size_t remFrames = (outHeader.frameCount > 1) ? static_cast<size_t>(outHeader.frameCount - 1) : 0u;
+        const size_t nibbleBytes = (outHeader.channels == 2) ? remFrames : ((remFrames + 1u) / 2u);
+        const size_t expectedBytes = hdrChBytes + nibbleBytes;
+        if (outHeader.dataBytes != expectedBytes || len < sizeof(AudioPacketHeader) + expectedBytes) {
+            return false;
+        }
+
+        const uint8_t* payload = data + sizeof(AudioPacketHeader);
+        int32_t pred[2]{};
+        int32_t idx[2]{};
+        outPcm16.resize(static_cast<size_t>(outHeader.frameCount) * outHeader.channels);
+
+        for (uint16_t c = 0; c < outHeader.channels; ++c) {
+            ImaAdpcmChHeader chHdr{};
+            std::memcpy(&chHdr, payload + static_cast<size_t>(c) * sizeof(ImaAdpcmChHeader), sizeof(chHdr));
+            if (chHdr.stepIndex >= 89) {
+                outPcm16.clear();
+                return false;
+            }
+            pred[c] = chHdr.pred;
+            idx[c] = chHdr.stepIndex;
+            outPcm16[c] = chHdr.pred;
+        }
+
+        const uint8_t* nibIn = payload + hdrChBytes;
+        if (outHeader.channels == 2) {
+            for (uint16_t f = 1; f < outHeader.frameCount; ++f) {
+                const uint8_t packed = nibIn[f - 1];
+                outPcm16[static_cast<size_t>(f) * 2 + 0] = DecodeImaNibble(packed & 0x0Fu, pred[0], idx[0]);
+                outPcm16[static_cast<size_t>(f) * 2 + 1] = DecodeImaNibble((packed >> 4) & 0x0Fu, pred[1], idx[1]);
+            }
+        } else {
+            for (uint16_t f = 1; f < outHeader.frameCount; ++f) {
+                const size_t pos = f - 1;
+                const uint8_t packed = nibIn[pos >> 1];
+                const uint8_t nib = ((pos & 1u) == 0u) ? (packed & 0x0Fu) : ((packed >> 4) & 0x0Fu);
+                outPcm16[f] = DecodeImaNibble(nib, pred[0], idx[0]);
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
 } // namespace AudioCodec
 
 namespace {
@@ -170,6 +390,11 @@ void AudioSender::Stop() {
     }
 }
 
+void AudioSender::SetCrypto(std::shared_ptr<SessionCrypto> crypto) {
+    std::lock_guard<std::mutex> lk(m_cryptoMutex);
+    m_crypto = std::move(crypto);
+}
+
 void AudioSender::WorkerLoop() {
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInited = SUCCEEDED(hrCom);
@@ -190,6 +415,7 @@ void AudioSender::WorkerLoop() {
     std::vector<int16_t> pcmQueue;
     pcmQueue.reserve(kAudioPacketFrames * kAudioChannels * 4);
     std::vector<uint8_t> pktBuf;
+    std::vector<uint8_t> encBuf;
     uint32_t seq = 1;
     uint32_t consecutiveSilentPackets = 0;
 
@@ -301,8 +527,23 @@ void AudioSender::WorkerLoop() {
                         }
                         // Silence gating: after 200 ms (40 packets) of pure silence, stop sending to save Wi-Fi airtime
                         if (consecutiveSilentPackets <= 40) {
-                            if (AudioCodec::SerializePacket(seq++, kAudioSampleRate, kAudioChannels, chunk, kAudioPacketFrames, pktBuf)) {
-                                udp.SendTo(m_targetIp, m_port, pktBuf.data(), pktBuf.size());
+                            const bool useAdpcm = m_compressionEnabled.load(std::memory_order_relaxed);
+                            const bool serialized = useAdpcm
+                                ? AudioCodec::SerializeAdpcmPacket(seq++, kAudioSampleRate, kAudioChannels, chunk, kAudioPacketFrames, pktBuf)
+                                : AudioCodec::SerializePacket(seq++, kAudioSampleRate, kAudioChannels, chunk, kAudioPacketFrames, pktBuf);
+                            if (serialized) {
+                                std::shared_ptr<SessionCrypto> crypto;
+                                {
+                                    std::lock_guard<std::mutex> clk(m_cryptoMutex);
+                                    crypto = m_crypto;
+                                }
+                                if (crypto && crypto->IsValid()) {
+                                    if (crypto->EncryptUdpDatagram(CryptoChannel::AudioUdp, true, pktBuf.data(), pktBuf.size(), encBuf)) {
+                                        udp.SendTo(m_targetIp, m_port, encBuf.data(), encBuf.size());
+                                    }
+                                } else {
+                                    udp.SendTo(m_targetIp, m_port, pktBuf.data(), pktBuf.size());
+                                }
                             }
                         }
                         offset += pktSamples;
@@ -418,6 +659,11 @@ std::wstring AudioReceiver::GetOutputDeviceId() const {
     return m_outputDeviceId;
 }
 
+void AudioReceiver::SetCrypto(std::shared_ptr<SessionCrypto> crypto) {
+    std::lock_guard<std::mutex> lk(m_cryptoMutex);
+    m_crypto = std::move(crypto);
+}
+
 bool AudioReceiver::Start(uint16_t listenPort) {
     Stop();
     m_listenPort = listenPort;
@@ -452,6 +698,8 @@ void AudioReceiver::Stop() {
 void AudioReceiver::RecvLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     uint8_t buf[2048];
+    std::vector<uint8_t> decryptedBuf;
+    std::vector<int16_t> decodedPcm;
     std::string senderIp;
     uint16_t senderPort = 0;
 
@@ -460,12 +708,26 @@ void AudioReceiver::RecvLoop() {
         if (n <= 0) continue;
         if (!m_enabled.load()) continue;
 
-        AudioPacketHeader hdr{};
-        const int16_t* pcm = nullptr;
-        if (!AudioCodec::ParsePacket(buf, static_cast<size_t>(n), hdr, pcm)) continue;
-        if (hdr.sampleRate != kAudioSampleRate || hdr.channels != kAudioChannels) continue;
+        const uint8_t* parsePtr = buf;
+        size_t parseLen = static_cast<size_t>(n);
+        std::shared_ptr<SessionCrypto> crypto;
+        {
+            std::lock_guard<std::mutex> clk(m_cryptoMutex);
+            crypto = m_crypto;
+        }
+        if (crypto && crypto->IsValid()) {
+            if (!crypto->DecryptUdpDatagram(CryptoChannel::AudioUdp, true, parsePtr, parseLen, decryptedBuf)) {
+                continue;
+            }
+            parsePtr = decryptedBuf.data();
+            parseLen = decryptedBuf.size();
+        }
 
-        const size_t sampleCount = static_cast<size_t>(hdr.frameCount) * hdr.channels;
+        AudioPacketHeader hdr{};
+        if (!AudioCodec::DecodePacketToPcm16(parsePtr, parseLen, hdr, decodedPcm)) continue;
+        if (hdr.sampleRate != kAudioSampleRate || hdr.channels != kAudioChannels || decodedPcm.empty()) continue;
+
+        const size_t sampleCount = decodedPcm.size();
         std::lock_guard<std::mutex> lk(m_ringMutex);
         m_lastPacketTick = GetTickCount64();
 
@@ -479,7 +741,7 @@ void AudioReceiver::RecvLoop() {
         }
 
         for (size_t i = 0; i < sampleCount && m_ringCount < kRingCapacitySamples; ++i) {
-            m_ring[m_ringWrite] = pcm[i];
+            m_ring[m_ringWrite] = decodedPcm[i];
             m_ringWrite = (m_ringWrite + 1) % kRingCapacitySamples;
             ++m_ringCount;
         }

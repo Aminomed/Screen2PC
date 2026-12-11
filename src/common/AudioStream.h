@@ -4,8 +4,10 @@
 
 #include "NetSocket.h"
 #include "Protocol.h"
+#include "LanCrypto.h"
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -15,7 +17,7 @@ namespace s2p {
 
 constexpr uint32_t kAudioSampleRate = 48000;
 constexpr uint16_t kAudioChannels = 2;
-constexpr uint16_t kAudioPacketFrames = 240; // 5 ms @ 48 kHz -> 960 bytes PCM16 + header (fits 1500B MTU)
+constexpr uint16_t kAudioPacketFrames = 240; // 5 ms @ 48 kHz -> 960 bytes PCM16 or 247 bytes IMA-ADPCM + header
 constexpr size_t   kAudioPacketPcmBytes = static_cast<size_t>(kAudioPacketFrames) * kAudioChannels * sizeof(int16_t);
 
 namespace AudioCodec {
@@ -30,15 +32,29 @@ namespace AudioCodec {
                          uint16_t frameCount,
                          std::vector<uint8_t>& outPacket);
 
-    // Parses an AudioPacketHeader + PCM16 payload from raw UDP bytes.
+    // Serializes an AudioPacketHeader + 4-bit IMA-ADPCM payload (~74% bandwidth savings) into outPacket.
+    bool SerializeAdpcmPacket(uint32_t sequence,
+                              uint32_t sampleRate,
+                              uint16_t channels,
+                              const int16_t* pcmSamples,
+                              uint16_t frameCount,
+                              std::vector<uint8_t>& outPacket);
+
+    // Parses an AudioPacketHeader + raw PCM16 payload from UDP bytes.
     bool ParsePacket(const uint8_t* data,
                      size_t len,
                      AudioPacketHeader& outHeader,
                      const int16_t*& outPcmSamples);
+
+    // Decodes either PCM16 (bitsPerSample=16) or IMA-ADPCM (bitsPerSample=4) into outPcm16.
+    bool DecodePacketToPcm16(const uint8_t* data,
+                             size_t len,
+                             AudioPacketHeader& outHeader,
+                             std::vector<int16_t>& outPcm16);
 }
 
 // Captures default Windows audio output via WASAPI Loopback on the Laptop (Sender)
-// and streams 48 kHz Stereo 16-bit PCM in 5 ms UDP packets to the PC (Receiver).
+// and streams 48 kHz Stereo audio in 5 ms UDP packets to the PC (Receiver).
 class AudioSender {
 public:
     AudioSender() = default;
@@ -52,6 +68,9 @@ public:
 
     void SetEnabled(bool enabled) { m_enabled.store(enabled); }
     bool IsEnabled() const { return m_enabled.load(); }
+    void SetCompressionEnabled(bool enabled) { m_compressionEnabled.store(enabled); }
+    bool IsCompressionEnabled() const { return m_compressionEnabled.load(); }
+    void SetCrypto(std::shared_ptr<SessionCrypto> crypto);
     bool IsRunning() const { return m_running.load(); }
 
 private:
@@ -59,8 +78,11 @@ private:
 
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_enabled{ true };
+    std::atomic<bool> m_compressionEnabled{ true };
     std::string m_targetIp;
     uint16_t m_port = kPortAudioUdp;
+    mutable std::mutex m_cryptoMutex;
+    std::shared_ptr<SessionCrypto> m_crypto;
     std::thread m_thread;
 };
 
@@ -73,7 +95,7 @@ struct AudioOutputDevice {
 // Enumerates active Windows audio playback endpoints (safe to call from any thread).
 std::vector<AudioOutputDevice> EnumerateAudioOutputDevices();
 
-// Receives 48 kHz Stereo 16-bit PCM UDP packets on the PC (Receiver) and plays them
+// Receives 48 kHz Stereo PCM16/IMA-ADPCM UDP packets on the PC (Receiver) and plays them
 // through the selected or default Windows audio output via low-latency WASAPI Shared Render.
 class AudioReceiver {
 public:
@@ -98,6 +120,8 @@ public:
     void SetOutputDeviceId(const std::wstring& deviceId);
     std::wstring GetOutputDeviceId() const;
 
+    void SetCrypto(std::shared_ptr<SessionCrypto> crypto);
+
     bool IsRunning() const { return m_running.load(); }
 
 private:
@@ -113,6 +137,9 @@ private:
     mutable std::mutex m_deviceMutex;
     std::wstring m_outputDeviceId;
     std::atomic<uint64_t> m_deviceChangeGen{ 0 };
+
+    mutable std::mutex m_cryptoMutex;
+    std::shared_ptr<SessionCrypto> m_crypto;
 
     UdpSocket m_udp;
     std::thread m_recvThread;

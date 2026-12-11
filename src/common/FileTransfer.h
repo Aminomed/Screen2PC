@@ -8,12 +8,16 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace s2p {
+
+class SessionCrypto;
 
 constexpr uint32_t kFileChunkSize = 64 * 1024; // 64 KB per TCP frame
 constexpr uint64_t kMaxFileTransferBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL; // 4 GB
@@ -36,6 +40,7 @@ struct FileTransferStats {
     bool batchCompleted = false;
     uint32_t batchId = 0;
     double currentSpeedMBps = 0.0;
+    uint64_t qosLimitBytesPerSec = 0;
     std::wstring currentFileName;
     std::wstring lastEvent;
     std::wstring downloadDir;
@@ -45,6 +50,8 @@ struct SendQueueItem {
     std::wstring fullPath;
     std::wstring relSubdir;
     uint64_t fileSize = 0;
+    bool isClipboardFile = false;
+    bool isClipboardBatchEnd = false;
 };
 
 struct FileTransferHistoryItem {
@@ -57,6 +64,8 @@ struct FileTransferHistoryItem {
 
 class FileTransfer {
 public:
+    using ClipboardFilesCallback = std::function<void(const std::vector<std::wstring>& localPaths)>;
+
     FileTransfer() = default;
     ~FileTransfer();
 
@@ -64,8 +73,12 @@ public:
     FileTransfer& operator=(const FileTransfer&) = delete;
 
     // Starts bidirectional send/recv workers over an already-connected TCP socket.
-    // Optionally override download directory (defaults to %USERPROFILE%\Downloads\Screen2PC).
-    void Start(TcpSocket sock, const std::wstring& customDownloadDir = L"");
+    // Optionally override download directory (defaults to %USERPROFILE%\Downloads\Screen2PC)
+    // and attach SessionCrypto on CryptoChannel::FileTcp.
+    void Start(TcpSocket sock,
+               const std::wstring& customDownloadDir = L"",
+               std::shared_ptr<SessionCrypto> crypto = nullptr,
+               bool isSender = true);
     void Stop();
 
     bool IsConnected() const { return m_connected.load(); }
@@ -73,7 +86,13 @@ public:
     // Non-blocking: queues local files and/or directories recursively.
     size_t QueueFiles(const std::vector<std::wstring>& paths);
     size_t QueuePaths(const std::vector<std::wstring>& paths);
+    size_t QueueClipboardPaths(const std::vector<std::wstring>& paths);
+    void SetClipboardFilesReceivedCallback(ClipboardFilesCallback cb);
     void CancelCurrent();
+
+    // Adaptive Wi-Fi bufferbloat QoS cap (0 = unlimited).
+    void SetMaxSendBytesPerSec(uint64_t bytesPerSec);
+    uint64_t MaxSendBytesPerSec() const { return m_maxSendBytesPerSec.load(std::memory_order_relaxed); }
 
     FileTransferStats GetStats() const;
     std::vector<FileTransferHistoryItem> GetHistory() const;
@@ -85,6 +104,9 @@ public:
     static std::wstring SanitizeRelativePath(const std::wstring& rawRelPath);
     static std::wstring ResolveUniqueDestPath(const std::wstring& dir, const std::wstring& safeFilename);
     static uint32_t ComputeCrc32(const void* data, size_t size, uint32_t seed = 0);
+    static uint32_t ComputeTransferPaceDelayMs(uint64_t bytesSentInWindow,
+                                               uint64_t limitBytesPerSec,
+                                               double elapsedSec);
 
 private:
     void SendWorker();
@@ -98,10 +120,14 @@ private:
     std::atomic<uint32_t> m_nextId{ 1 };
     std::atomic<uint32_t> m_activeSendId{ 0 };
     std::atomic<uint32_t> m_activeRecvId{ 0 };
+    std::atomic<uint64_t> m_maxSendBytesPerSec{ 0 };
 
     TcpSocket m_sock;
     std::mutex m_sendSockMutex;
     std::wstring m_downloadDir;
+
+    ClipboardFilesCallback m_clipFilesCb;
+    std::mutex m_clipCbMutex;
 
     std::mutex m_queueMutex;
     std::condition_variable m_queueCv;

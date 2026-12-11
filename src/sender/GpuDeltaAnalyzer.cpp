@@ -437,23 +437,30 @@ bool GpuDeltaAnalyzer::AnalyzeDirty(ID3D11Texture2D* curBgraTex,
     return true;
 }
 
-bool GpuDeltaAnalyzer::HasAnyChange(ID3D11Texture2D* curBgraTex) {
-    if (!m_initialized || !curBgraTex || !m_device || !m_context) return true;
+bool GpuDeltaAnalyzer::AnalyzeChangedTiles(ID3D11Texture2D* curBgraTex,
+                                           uint32_t& outChangedTiles,
+                                           uint32_t& outTotalTiles,
+                                           bool updatePrevIfChanged) {
+    outTotalTiles = std::max<uint32_t>(1u, m_tilesX * m_tilesY);
+    outChangedTiles = outTotalTiles;
+    if (!m_initialized || !curBgraTex || !m_device || !m_context) return false;
 
     D3D11_TEXTURE2D_DESC desc{};
     curBgraTex->GetDesc(&desc);
     if (desc.Width < m_width || desc.Height < m_height || !IsSupportedBgraFormat(desc.Format)) {
-        return true;
+        return false;
     }
 
     if (!m_hasPrevValid) {
-        SyncPrevTexture(curBgraTex);
+        if (updatePrevIfChanged) {
+            SyncPrevTexture(curBgraTex);
+        }
         return true;
     }
 
     ID3D11ShaderResourceView* curSrv = nullptr;
     if (!EnsureCurSrv(curBgraTex, desc.Format, &curSrv) || !curSrv) {
-        return true;
+        return false;
     }
 
     ID3D11ShaderResourceView* srvs[2] = { curSrv, m_prevSrv.Get() };
@@ -475,24 +482,35 @@ bool GpuDeltaAnalyzer::HasAnyChange(ID3D11Texture2D* curBgraTex) {
     m_context->CopyResource(m_flagsStaging.Get(), m_flagsBuf.Get());
     D3D11_MAPPED_SUBRESOURCE mappedFlags{};
     if (FAILED(m_context->Map(m_flagsStaging.Get(), 0, D3D11_MAP_READ, 0, &mappedFlags)) || !mappedFlags.pData) {
-        return true;
+        return false;
     }
     const auto* flags = static_cast<const uint32_t*>(mappedFlags.pData);
     const size_t n = m_tileFlagsCpu.size();
-    bool anyDirty = false;
+    uint32_t changed = 0;
     for (size_t i = 0; i < n; ++i) {
         if (flags[i] != 0) {
-            anyDirty = true;
-            break;
+            ++changed;
         }
     }
     m_context->Unmap(m_flagsStaging.Get(), 0);
 
-    if (anyDirty) {
+    outTotalTiles = static_cast<uint32_t>(std::max<size_t>(1, n));
+    outChangedTiles = changed;
+
+    if (changed > 0 && updatePrevIfChanged) {
         D3D11_BOX fullBox{ 0, 0, 0, m_width, m_height, 1 };
         m_context->CopySubresourceRegion(m_prevGpuTex.Get(), 0, 0, 0, 0, curBgraTex, 0, &fullBox);
     }
-    return anyDirty;
+    return true;
+}
+
+bool GpuDeltaAnalyzer::HasAnyChange(ID3D11Texture2D* curBgraTex) {
+    uint32_t changed = 0;
+    uint32_t total = 0;
+    if (!AnalyzeChangedTiles(curBgraTex, changed, total, true)) {
+        return true;
+    }
+    return changed > 0;
 }
 
 } // namespace s2p

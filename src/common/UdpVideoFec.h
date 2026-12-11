@@ -1,11 +1,14 @@
 #pragma once
 #include "Protocol.h"
+#include "NetworkQuality.h"
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <vector>
 
 namespace s2p {
+
+uint8_t ComputeDynamicFecParity(uint8_t dataK, bool isKeyframe, FecRedundancyLevel level);
 
 class UdpVideoFecSender {
 public:
@@ -20,7 +23,8 @@ public:
                       const uint8_t* videoBytes,
                       size_t videoSize,
                       std::vector<std::vector<uint8_t>>& outPackets,
-                      size_t* outParityCount = nullptr);
+                      size_t* outParityCount = nullptr,
+                      FecRedundancyLevel fecLevel = FecRedundancyLevel::Normal);
 };
 
 struct UdpVideoStats {

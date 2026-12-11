@@ -1,8 +1,10 @@
 #include "FileTransfer.h"
+#include "LanCrypto.h"
 #include "Logger.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cwctype>
 
@@ -174,6 +176,72 @@ void CollectItemsRecursive(const std::wstring& path,
     FindClose(hFind);
 }
 
+std::wstring GetClipboardStagingRoot() {
+    wchar_t tempBuf[MAX_PATH]{};
+    DWORD n = GetTempPathW(MAX_PATH, tempBuf);
+    std::wstring root = (n > 0 && n < MAX_PATH) ? std::wstring(tempBuf) : L".\\";
+    if (!root.empty() && root.back() != L'\\') root.push_back(L'\\');
+    root += L"Screen2PC_Clip";
+    CreateDirectoryRecursiveW(root);
+    return root;
+}
+
+void DeleteDirectoryRecursiveW(const std::wstring& dir, int depth = 0) {
+    if (dir.empty() || depth > 20) return;
+    std::wstring pat = dir + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring child = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirectoryRecursiveW(child, depth + 1);
+            } else {
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+void PruneOldClipboardBatches(const std::wstring& clipRoot, size_t keepCount = 3) {
+    if (clipRoot.empty()) return;
+    std::wstring pat = clipRoot + L"\\b*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    struct BatchDir {
+        uint64_t seq = 0;
+        std::wstring path;
+    };
+    std::vector<BatchDir> dirs;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.cFileName[0] == L'b' && fd.cFileName[1] >= L'0' && fd.cFileName[1] <= L'9') {
+            uint64_t seq = _wcstoui64(fd.cFileName + 1, nullptr, 10);
+            dirs.push_back({ seq, clipRoot + L"\\" + fd.cFileName });
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    if (dirs.size() <= keepCount) return;
+    std::sort(dirs.begin(), dirs.end(), [](const BatchDir& a, const BatchDir& b) {
+        return a.seq > b.seq;
+    });
+    for (size_t i = keepCount; i < dirs.size(); ++i) {
+        DeleteDirectoryRecursiveW(dirs[i].path);
+    }
+}
+
+std::wstring FirstPathSegment(const std::wstring& relPath) {
+    size_t pos = relPath.find_first_of(L"\\/");
+    return (pos == std::wstring::npos) ? relPath : relPath.substr(0, pos);
+}
+
 } // namespace
 
 FileTransfer::~FileTransfer() {
@@ -284,7 +352,10 @@ std::wstring FileTransfer::ResolveUniqueDestPath(const std::wstring& dir, const 
     return candidate;
 }
 
-void FileTransfer::Start(TcpSocket sock, const std::wstring& customDownloadDir) {
+void FileTransfer::Start(TcpSocket sock,
+                         const std::wstring& customDownloadDir,
+                         std::shared_ptr<SessionCrypto> crypto,
+                         bool isSender) {
     Stop();
     if (!sock.IsValid()) return;
 
@@ -297,6 +368,9 @@ void FileTransfer::Start(TcpSocket sock, const std::wstring& customDownloadDir) 
     m_sock = std::move(sock);
     m_sock.TuneLowLatency(2 * 1024 * 1024, 2 * 1024 * 1024);
     m_sock.SetTimeouts(5000, 1000);
+    if (crypto && crypto->IsValid()) {
+        m_sock.SetCrypto(std::move(crypto), CryptoChannel::FileTcp, isSender);
+    }
 
     m_downloadDir = customDownloadDir.empty() ? DefaultDownloadDir() : customDownloadDir;
     CreateDirectoryRecursiveW(m_downloadDir);
@@ -306,6 +380,7 @@ void FileTransfer::Start(TcpSocket sock, const std::wstring& customDownloadDir) 
         m_stats = FileTransferStats{};
         m_stats.active = true;
         m_stats.downloadDir = m_downloadDir;
+        m_stats.qosLimitBytesPerSec = m_maxSendBytesPerSec.load(std::memory_order_relaxed);
         m_stats.lastEvent = L"Dateiuebertragung bereit";
     }
 
@@ -396,6 +471,66 @@ size_t FileTransfer::QueuePaths(const std::vector<std::wstring>& paths) {
     }
     m_queueCv.notify_one();
     return collected.size();
+}
+
+size_t FileTransfer::QueueClipboardPaths(const std::vector<std::wstring>& paths) {
+    if (!m_connected.load() || paths.empty()) return 0;
+
+    std::vector<SendQueueItem> collected;
+    for (const auto& p : paths) {
+        CollectItemsRecursive(p, L"", collected, 0);
+    }
+    if (collected.empty()) return 0;
+
+    for (auto& item : collected) {
+        item.isClipboardFile = true;
+        item.isClipboardBatchEnd = false;
+    }
+    collected.back().isClipboardBatchEnd = true;
+
+    size_t totalQueued = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        for (auto& item : collected) {
+            m_sendQueue.push_back(std::move(item));
+        }
+        totalQueued = m_sendQueue.size();
+    }
+    {
+        std::lock_guard<std::mutex> sLock(m_statsMutex);
+        m_stats.queuedFiles = static_cast<uint32_t>(totalQueued);
+    }
+    m_queueCv.notify_one();
+    return collected.size();
+}
+
+void FileTransfer::SetClipboardFilesReceivedCallback(ClipboardFilesCallback cb) {
+    std::lock_guard<std::mutex> lock(m_clipCbMutex);
+    m_clipFilesCb = std::move(cb);
+}
+
+void FileTransfer::SetMaxSendBytesPerSec(uint64_t bytesPerSec) {
+    m_maxSendBytesPerSec.store(bytesPerSec, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(m_statsMutex);
+    m_stats.qosLimitBytesPerSec = bytesPerSec;
+}
+
+uint32_t FileTransfer::ComputeTransferPaceDelayMs(uint64_t bytesSentInWindow,
+                                                   uint64_t limitBytesPerSec,
+                                                   double elapsedSec) {
+    if (limitBytesPerSec == 0 || bytesSentInWindow == 0) {
+        return 0;
+    }
+    const double clampedElapsed = std::max(0.0, elapsedSec);
+    const double targetSec = static_cast<double>(bytesSentInWindow) / static_cast<double>(limitBytesPerSec);
+    if (targetSec <= clampedElapsed) {
+        return 0;
+    }
+    const double delayMs = (targetSec - clampedElapsed) * 1000.0;
+    if (delayMs >= 500.0) {
+        return 500u;
+    }
+    return static_cast<uint32_t>(std::ceil(delayMs));
 }
 
 void FileTransfer::CancelCurrent() {
@@ -526,6 +661,8 @@ bool FileTransfer::SendSingleFile(const SendQueueItem& item) {
         FileMetaHeader meta{};
         meta.transferId = transferId;
         meta.fileSize = fileSize;
+        meta.flags = (item.isClipboardFile ? kFileFlagClipboard : 0u) |
+                     (item.isClipboardBatchEnd ? kFileFlagClipboardBatchLast : 0u);
         meta.nameUtf8Bytes = static_cast<uint32_t>(utf8Name.size());
         meta.relPathUtf8Bytes = static_cast<uint32_t>(utf8Rel.size());
 
@@ -565,7 +702,9 @@ bool FileTransfer::SendSingleFile(const SendQueueItem& item) {
     bool canceled = false;
 
     auto speedWinStart = std::chrono::steady_clock::now();
+    auto qosWinStart = speedWinStart;
     uint64_t speedWinBytes = 0;
+    uint64_t qosWinBytes = 0;
     double curSpeedMBps = 0.0;
 
     while (!m_stop && offset < fileSize) {
@@ -609,6 +748,26 @@ bool FileTransfer::SendSingleFile(const SendQueueItem& item) {
         offset += got;
         speedWinBytes += got;
 
+        const uint64_t limitBps = m_maxSendBytesPerSec.load(std::memory_order_relaxed);
+        if (limitBps > 0) {
+            qosWinBytes += got;
+            auto qNow = std::chrono::steady_clock::now();
+            double qDt = std::chrono::duration<double>(qNow - qosWinStart).count();
+            uint32_t delayMs = ComputeTransferPaceDelayMs(qosWinBytes, limitBps, qDt);
+            while (delayMs > 0 && !m_stop && !m_cancelCurrentSend.load()) {
+                uint32_t slice = std::min<uint32_t>(delayMs, 25u);
+                Sleep(slice);
+                delayMs -= slice;
+            }
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - qosWinStart).count() >= 0.5) {
+                qosWinStart = std::chrono::steady_clock::now();
+                qosWinBytes = 0;
+            }
+        } else {
+            qosWinStart = std::chrono::steady_clock::now();
+            qosWinBytes = 0;
+        }
+
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - speedWinStart).count();
         if (dt >= 0.25) {
@@ -620,6 +779,7 @@ bool FileTransfer::SendSingleFile(const SendQueueItem& item) {
         std::lock_guard<std::mutex> lock(m_statsMutex);
         m_stats.bytesSent += got;
         m_stats.currentFileBytes = offset;
+        m_stats.qosLimitBytesPerSec = limitBps;
         if (curSpeedMBps > 0.0) {
             m_stats.currentSpeedMBps = curSpeedMBps;
         }
@@ -658,18 +818,20 @@ bool FileTransfer::SendSingleFile(const SendQueueItem& item) {
         m_stats.currentFileName.clear();
         if (done.ok) {
             m_stats.filesSent++;
-            m_stats.batchCompletedFiles++;
-            m_stats.batchCompletedBytes += offset;
-            m_stats.lastEvent = L"Gesendet: " + displayName;
-            FileTransferHistoryItem hi{};
-            hi.isSend = true;
-            hi.name = displayName;
-            hi.fullPath = item.fullPath;
-            hi.bytes = offset;
-            hi.timestamp = FormatLocalTimestampNow();
-            m_history.push_front(std::move(hi));
-            while (m_history.size() > 30) {
-                m_history.pop_back();
+            if (!item.isClipboardFile) {
+                m_stats.batchCompletedFiles++;
+                m_stats.batchCompletedBytes += offset;
+                m_stats.lastEvent = L"Gesendet: " + displayName;
+                FileTransferHistoryItem hi{};
+                hi.isSend = true;
+                hi.name = displayName;
+                hi.fullPath = item.fullPath;
+                hi.bytes = offset;
+                hi.timestamp = FormatLocalTimestampNow();
+                m_history.push_front(std::move(hi));
+                while (m_history.size() > 30) {
+                    m_history.pop_back();
+                }
             }
             Logger::Instance().Info("FILE-TX", L"Sent file '" + displayName + L"' (" + std::to_wstring(fileSize) + L" bytes)");
         } else if (canceled) {
@@ -685,6 +847,8 @@ void FileTransfer::RecvWorker() {
         uint64_t expectedSize = 0;
         uint64_t receivedBytes = 0;
         uint32_t runningCrc = 0;
+        bool isClipboardFile = false;
+        bool isClipboardBatchEnd = false;
         std::wstring safeName;
         std::wstring relSubdir;
         std::wstring displayName;
@@ -694,6 +858,10 @@ void FileTransfer::RecvWorker() {
         std::chrono::steady_clock::time_point speedWinStart{};
         uint64_t speedWinBytes = 0;
     } cur;
+
+    const std::wstring clipRoot = GetClipboardStagingRoot();
+    uint64_t clipBatchSeq = (GetTickCount64() << 10) | 1ULL;
+    std::vector<std::wstring> clipBatchRoots;
 
     auto abortCurrent = [&](const std::wstring& reason) {
         if (cur.hFile != INVALID_HANDLE_VALUE) {
@@ -705,7 +873,13 @@ void FileTransfer::RecvWorker() {
             cur.tempPath.clear();
         }
         bool wasActive = (cur.transferId != 0);
+        if (wasActive && cur.isClipboardFile && cur.isClipboardBatchEnd) {
+            clipBatchRoots.clear();
+            ++clipBatchSeq;
+        }
         cur.transferId = 0;
+        cur.isClipboardFile = false;
+        cur.isClipboardBatchEnd = false;
         m_activeRecvId = 0;
         if (wasActive || !reason.empty()) {
             std::lock_guard<std::mutex> lock(m_statsMutex);
@@ -757,10 +931,17 @@ void FileTransfer::RecvWorker() {
                                meta.relPathUtf8Bytes);
             }
 
+            cur.isClipboardFile = (meta.flags & kFileFlagClipboard) != 0;
+            cur.isClipboardBatchEnd = (meta.flags & kFileFlagClipboardBatchLast) != 0;
             cur.safeName = SanitizeFilename(Utf8ToWide(utf8Name));
             cur.relSubdir = SanitizeRelativePath(Utf8ToWide(utf8Rel));
             cur.displayName = cur.relSubdir.empty() ? cur.safeName : (cur.relSubdir + L"\\" + cur.safeName);
-            cur.targetDir = cur.relSubdir.empty() ? m_downloadDir : (m_downloadDir + L"\\" + cur.relSubdir);
+
+            std::wstring baseDir = m_downloadDir;
+            if (cur.isClipboardFile) {
+                baseDir = clipRoot + L"\\b" + std::to_wstring(clipBatchSeq);
+            }
+            cur.targetDir = cur.relSubdir.empty() ? baseDir : (baseDir + L"\\" + cur.relSubdir);
             CreateDirectoryRecursiveW(cur.targetDir);
 
             cur.transferId = meta.transferId;
@@ -776,6 +957,8 @@ void FileTransfer::RecvWorker() {
             if (cur.hFile == INVALID_HANDLE_VALUE) {
                 cur.tempPath.clear();
                 cur.transferId = 0;
+                cur.isClipboardFile = false;
+                cur.isClipboardBatchEnd = false;
                 m_activeRecvId = 0;
             } else {
                 m_activeRecvId = meta.transferId;
@@ -853,24 +1036,59 @@ void FileTransfer::RecvWorker() {
                     cur.tempPath.clear();
                     cur.transferId = 0;
                     m_activeRecvId = 0;
-                    std::lock_guard<std::mutex> lock(m_statsMutex);
-                    m_stats.filesReceived++;
-                    m_stats.transferring = false;
-                    m_stats.currentSpeedMBps = 0.0;
-                    m_stats.currentFileBytes = 0;
-                    m_stats.currentFileTotal = 0;
-                    m_stats.currentFileName.clear();
-                    m_stats.lastEvent = L"Empfangen: " + cur.displayName;
-                    FileTransferHistoryItem hi{};
-                    hi.isSend = false;
-                    hi.name = cur.displayName;
-                    hi.fullPath = destPath;
-                    hi.bytes = cur.expectedSize;
-                    hi.timestamp = FormatLocalTimestampNow();
-                    m_history.push_front(std::move(hi));
-                    while (m_history.size() > 30) {
-                        m_history.pop_back();
+                    const bool wasClip = cur.isClipboardFile;
+                    const bool isBatchEnd = cur.isClipboardBatchEnd;
+                    cur.isClipboardFile = false;
+                    cur.isClipboardBatchEnd = false;
+
+                    {
+                        std::lock_guard<std::mutex> lock(m_statsMutex);
+                        m_stats.filesReceived++;
+                        m_stats.transferring = false;
+                        m_stats.currentSpeedMBps = 0.0;
+                        m_stats.currentFileBytes = 0;
+                        m_stats.currentFileTotal = 0;
+                        m_stats.currentFileName.clear();
+                        if (!wasClip) {
+                            m_stats.lastEvent = L"Empfangen: " + cur.displayName;
+                            FileTransferHistoryItem hi{};
+                            hi.isSend = false;
+                            hi.name = cur.displayName;
+                            hi.fullPath = destPath;
+                            hi.bytes = cur.expectedSize;
+                            hi.timestamp = FormatLocalTimestampNow();
+                            m_history.push_front(std::move(hi));
+                            while (m_history.size() > 30) {
+                                m_history.pop_back();
+                            }
+                        }
                     }
+
+                    if (wasClip) {
+                        std::wstring batchDir = clipRoot + L"\\b" + std::to_wstring(clipBatchSeq);
+                        std::wstring rootPath = cur.relSubdir.empty()
+                            ? destPath
+                            : (batchDir + L"\\" + FirstPathSegment(cur.relSubdir));
+                        if (!rootPath.empty() &&
+                            std::find(clipBatchRoots.begin(), clipBatchRoots.end(), rootPath) == clipBatchRoots.end()) {
+                            clipBatchRoots.push_back(std::move(rootPath));
+                        }
+                        if (isBatchEnd && !clipBatchRoots.empty()) {
+                            std::vector<std::wstring> ready = std::move(clipBatchRoots);
+                            clipBatchRoots.clear();
+                            ++clipBatchSeq;
+                            ClipboardFilesCallback cbCopy;
+                            {
+                                std::lock_guard<std::mutex> cbLock(m_clipCbMutex);
+                                cbCopy = m_clipFilesCb;
+                            }
+                            if (cbCopy) {
+                                cbCopy(ready);
+                            }
+                            PruneOldClipboardBatches(clipRoot, 3);
+                        }
+                    }
+
                     Logger::Instance().Info("FILE-RX", L"Received file -> " + destPath);
                     continue;
                 }

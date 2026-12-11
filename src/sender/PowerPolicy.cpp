@@ -408,4 +408,61 @@ LRESULT SurfaceDimOverlay::HandleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+bool QuerySystemOnBattery(int* outBatteryPercent) {
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps)) {
+        if (outBatteryPercent) *outBatteryPercent = -1;
+        return false;
+    }
+    if (outBatteryPercent) {
+        *outBatteryPercent = (sps.BatteryLifePercent <= 100) ? static_cast<int>(sps.BatteryLifePercent) : -1;
+    }
+    return (sps.ACLineStatus == 0) && ((sps.BatteryFlag & 128u) == 0);
+}
+
+void BatteryProfileSwitcher::Reset() {
+    m_inBatteryAuto = false;
+    m_hasSavedAc = false;
+    m_savedAc = BatteryProfileSnapshot{};
+}
+
+BatterySwitchAction BatteryProfileSwitcher::Evaluate(bool autoEnabled,
+                                                     bool onBattery,
+                                                     const BatteryProfileSnapshot& current,
+                                                     BatteryProfileSnapshot& outRestoreSnapshot) {
+    if (!autoEnabled) {
+        if (m_inBatteryAuto && m_hasSavedAc) {
+            outRestoreSnapshot = m_savedAc;
+            Reset();
+            return BatterySwitchAction::RestoreAcProfile;
+        }
+        Reset();
+        return BatterySwitchAction::None;
+    }
+
+    if (onBattery) {
+        if (!m_inBatteryAuto) {
+            m_inBatteryAuto = true;
+            if (current.profileId != 3 /* DesktopProfileId::BatteryMobile */) {
+                m_savedAc = current;
+                m_hasSavedAc = true;
+                return BatterySwitchAction::EnterBatteryProfile;
+            }
+            m_hasSavedAc = false;
+        }
+        return BatterySwitchAction::None;
+    }
+
+    // Back on AC power
+    if (m_inBatteryAuto) {
+        const bool hadSaved = m_hasSavedAc;
+        if (hadSaved) {
+            outRestoreSnapshot = m_savedAc;
+        }
+        Reset();
+        return hadSaved ? BatterySwitchAction::RestoreAcProfile : BatterySwitchAction::None;
+    }
+    return BatterySwitchAction::None;
+}
+
 } // namespace s2p

@@ -33,6 +33,9 @@
 #include "../common/Pairing.h"
 #include "../common/Updater.h"
 #include "../common/Protocol.h"
+#include "../common/LanCrypto.h"
+#include "../common/HybridCodec.h"
+#include "../common/DiagnosticBundle.h"
 #include "../common/Logger.h"
 #include "../common/NetSocket.h"
 #include "../common/CodecDelta.h"
@@ -2479,6 +2482,509 @@ void TestLidClosedDisplayTopologyAndZeroGapDriver() {
     std::cout << "[PASS] TestLidClosedDisplayTopologyAndZeroGapDriver\n";
 }
 
+void TestLanCryptoAndEncryptedSockets() {
+    s2p::EcdhKeyPair senderKp, receiverKp;
+    CHECK(senderKp.Generate(), "Sender ECDH P-256 key generation failed");
+    CHECK(receiverKp.Generate(), "Receiver ECDH P-256 key generation failed");
+
+    s2p::HelloCryptoExt extS{}, extR{}, extOff{};
+    senderKp.FillCryptoExt(true, extS);
+    receiverKp.FillCryptoExt(true, extR);
+    senderKp.FillCryptoExt(false, extOff);
+    CHECK(s2p::EcdhKeyPair::IsValidCryptoExt(extS), "Sender HelloCryptoExt invalid");
+    CHECK(s2p::EcdhKeyPair::IsValidCryptoExt(extR), "Receiver HelloCryptoExt invalid");
+    CHECK(!s2p::EcdhKeyPair::IsValidCryptoExt(extOff), "Disabled HelloCryptoExt unexpectedly valid");
+
+    auto cryptoS = senderKp.DeriveSessionCrypto(extR.ecdhPub, extR.nonce, true);
+    auto cryptoR = receiverKp.DeriveSessionCrypto(extS.ecdhPub, extS.nonce, false);
+    CHECK(cryptoS && cryptoS->IsValid(), "Sender SessionCrypto derivation failed");
+    CHECK(cryptoR && cryptoR->IsValid(), "Receiver SessionCrypto derivation failed");
+
+    // 1. TCP AES-256-GCM encryption, tamper detection, replay rejection, and channel binding
+    const uint8_t secretMsg[] = { 0x41, 0x42, 0x43, 0x44, 0x99, 0x01 };
+    std::vector<uint8_t> wrapped;
+    CHECK(cryptoS->EncryptTcpPayload(s2p::CryptoChannel::ControlTcp, true, s2p::MsgType::Heartbeat, 77,
+                                     secretMsg, sizeof(secretMsg), wrapped),
+          "EncryptTcpPayload failed");
+
+    s2p::MsgType innerType{};
+    uint32_t innerRes = 0;
+    std::vector<uint8_t> plainOut;
+    CHECK(cryptoR->DecryptTcpPayload(s2p::CryptoChannel::ControlTcp, true,
+                                     wrapped.data(), wrapped.size(),
+                                     innerType, innerRes, plainOut),
+          "DecryptTcpPayload roundtrip failed");
+    CHECK(innerType == s2p::MsgType::Heartbeat && innerRes == 77 &&
+          plainOut.size() == sizeof(secretMsg) &&
+          std::memcmp(plainOut.data(), secretMsg, sizeof(secretMsg)) == 0,
+          "Decrypted TCP payload mismatch");
+
+    // Replay same TCP packet -> rejected by strict counter
+    CHECK(!cryptoR->DecryptTcpPayload(s2p::CryptoChannel::ControlTcp, true,
+                                      wrapped.data(), wrapped.size(),
+                                      innerType, innerRes, plainOut),
+          "TCP replay attack was not rejected");
+
+    // Tampered TCP packet & wrong channel -> rejected
+    std::vector<uint8_t> wrapped2;
+    CHECK(cryptoS->EncryptTcpPayload(s2p::CryptoChannel::ControlTcp, true, s2p::MsgType::Heartbeat, 78,
+                                     secretMsg, sizeof(secretMsg), wrapped2),
+          "Second EncryptTcpPayload failed");
+    CHECK(!cryptoR->DecryptTcpPayload(s2p::CryptoChannel::FileTcp, true,
+                                      wrapped2.data(), wrapped2.size(),
+                                      innerType, innerRes, plainOut),
+          "Cross-channel TCP decryption unexpectedly succeeded");
+    auto tamperedTcp = wrapped2;
+    tamperedTcp[tamperedTcp.size() - 1] ^= 0x55;
+    CHECK(!cryptoR->DecryptTcpPayload(s2p::CryptoChannel::ControlTcp, true,
+                                      tamperedTcp.data(), tamperedTcp.size(),
+                                      innerType, innerRes, plainOut),
+          "Tampered TCP GCM tag was not rejected");
+
+    // 2. UDP AES-256-GCM out-of-order 64-packet window + replay/tamper rejection
+    std::vector<uint8_t> d1, d2, d3, plainUdp;
+    const uint8_t u1[] = { 1, 2, 3, 4 };
+    const uint8_t u2[] = { 5, 6, 7, 8 };
+    const uint8_t u3[] = { 9, 10, 11, 12 };
+    CHECK(cryptoS->EncryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, u1, sizeof(u1), d1), "UDP enc #1 failed");
+    CHECK(cryptoS->EncryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, u2, sizeof(u2), d2), "UDP enc #2 failed");
+    CHECK(cryptoS->EncryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, u3, sizeof(u3), d3), "UDP enc #3 failed");
+
+    // Deliver out of order: #3, then #1, then #2
+    CHECK(cryptoR->DecryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, d3.data(), d3.size(), plainUdp) &&
+          plainUdp.size() == sizeof(u3) && std::memcmp(plainUdp.data(), u3, sizeof(u3)) == 0,
+          "Out-of-order UDP #3 failed");
+    CHECK(cryptoR->DecryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, d1.data(), d1.size(), plainUdp) &&
+          plainUdp.size() == sizeof(u1) && std::memcmp(plainUdp.data(), u1, sizeof(u1)) == 0,
+          "Out-of-order UDP #1 inside 64-packet window failed");
+    CHECK(cryptoR->DecryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, d2.data(), d2.size(), plainUdp) &&
+          plainUdp.size() == sizeof(u2) && std::memcmp(plainUdp.data(), u2, sizeof(u2)) == 0,
+          "Out-of-order UDP #2 inside 64-packet window failed");
+    // Replay #2 -> rejected
+    CHECK(!cryptoR->DecryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, d2.data(), d2.size(), plainUdp),
+          "UDP anti-replay failed to reject duplicate packet #2");
+    auto badUdp = d2;
+    badUdp[badUdp.size() - 2] ^= 0xAA;
+    CHECK(!cryptoR->DecryptUdpDatagram(s2p::CryptoChannel::VideoUdp0, true, badUdp.data(), badUdp.size(), plainUdp),
+          "Tampered UDP GCM tag was not rejected");
+
+    // 3. Encrypted TcpSocket loopback roundtrip + plaintext downgrade rejection
+    const uint16_t encPort = 48305;
+    s2p::TcpSocket listener;
+    CHECK(listener.Listen(encPort, 2), "Encrypted loopback listener failed");
+
+    std::atomic<bool> encSrvOk{false};
+    std::atomic<bool> downgradeRejected{false};
+    std::thread srvThread([&]() {
+        s2p::TcpSocket s1 = listener.Accept(2500);
+        if (s1.IsValid()) {
+            s1.SetCrypto(cryptoR, s2p::CryptoChannel::ControlTcp, false);
+            s2p::PacketHeader h{};
+            std::vector<uint8_t> p;
+            if (s1.RecvPacket(h, p) &&
+                h.type == static_cast<uint16_t>(s2p::MsgType::KvmClipboard) &&
+                h.reserved == 4242 &&
+                p == std::vector<uint8_t>{ 0xDE, 0xAD, 0xBE, 0xEF }) {
+                encSrvOk.store(true);
+            }
+            s1.Close();
+        }
+        s2p::TcpSocket s2 = listener.Accept(2500);
+        if (s2.IsValid()) {
+            s2.SetCrypto(cryptoR, s2p::CryptoChannel::ControlTcp, false);
+            s2p::PacketHeader h{};
+            std::vector<uint8_t> p;
+            // Expect downgrade rejection when plaintext packet arrives while crypto is armed
+            if (!s2.RecvPacket(h, p)) {
+                downgradeRejected.store(true);
+            }
+            s2.Close();
+        }
+        listener.Close();
+    });
+
+    s2p::TcpSocket cli;
+    CHECK(cli.Connect("127.0.0.1", encPort, 2000), "Encrypted loopback connect #1 failed");
+    cli.SetCrypto(cryptoS, s2p::CryptoChannel::ControlTcp, true);
+    const std::vector<uint8_t> payload{ 0xDE, 0xAD, 0xBE, 0xEF };
+    CHECK(cli.SendPacket(s2p::MsgType::KvmClipboard, payload.data(), static_cast<uint32_t>(payload.size()), 4242),
+          "Encrypted TcpSocket::SendPacket failed");
+    cli.Close();
+
+    s2p::TcpSocket plainCli;
+    CHECK(plainCli.Connect("127.0.0.1", encPort, 2000), "Plaintext downgrade loopback connect failed");
+    CHECK(plainCli.SendPacket(s2p::MsgType::Heartbeat, payload.data(), static_cast<uint32_t>(payload.size()), 1),
+          "Plaintext SendPacket failed");
+    plainCli.Close();
+
+    srvThread.join();
+    CHECK(encSrvOk.load(), "Encrypted TcpSocket loopback verification failed");
+    CHECK(downgradeRejected.load(), "Encrypted TcpSocket did not reject plaintext downgrade");
+
+    std::cout << "[PASS] TestLanCryptoAndEncryptedSockets\n";
+}
+
+void TestAutoHybridAndAvx2Delta() {
+    // 1. HybridCodecController state machine transitions
+    s2p::HybridCodecController hc;
+    CHECK(hc.Mode() == s2p::HybridActiveMode::Video, "HybridCodecController should start in Video mode");
+
+    auto d = hc.Update(1000, true, 40, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Video && !d.switchedToLossless,
+          "Should stay Video on 40% motion");
+    d = hc.Update(1100, false, 0, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Video, "Should not switch before 220ms idle settle");
+    d = hc.Update(1225, false, 0, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Lossless && d.switchedToLossless,
+          "Should switch to Lossless after >=220ms idle settle");
+
+    // Hysteresis: single high-motion frame must not flip back immediately; 2nd frame does
+    d = hc.Update(1300, true, 30, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Lossless && !d.switchedToVideo,
+          "Single high-motion frame should respect kMotionReturnStreak==2");
+    d = hc.Update(1316, true, 30, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Video && d.switchedToVideo,
+          "Second consecutive high-motion frame should return to Video mode");
+
+    // Low-change settle (<= 3% changed tiles for >= 500ms)
+    d = hc.Update(2000, true, 2, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Video, "Should start low-change timer at 2% change");
+    d = hc.Update(2520, true, 2, 100);
+    CHECK(d.mode == s2p::HybridActiveMode::Lossless && d.switchedToLossless,
+          "Sustained low-change UI updates should settle to Lossless");
+
+    // 2. Runtime CPUID AVX2 query & multi-slice lossless Delta encode/decode (height >= 256)
+    (void)s2p::DeltaEncoder::IsAvx2Enabled();
+    CHECK(s2p::DeltaEncoder::SliceWorkerCount() >= 1, "SliceWorkerCount must be >= 1");
+
+    const uint32_t W = 640, H = 360, stride = W * 4;
+    std::vector<uint8_t> frame(static_cast<size_t>(stride) * H);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            size_t idx = static_cast<size_t>(y) * stride + x * 4;
+            frame[idx + 0] = static_cast<uint8_t>((x * 3 + y) & 0xFF);
+            frame[idx + 1] = static_cast<uint8_t>((y * 5) & 0xFF);
+            frame[idx + 2] = static_cast<uint8_t>((x ^ y) & 0xFF);
+            frame[idx + 3] = 255;
+        }
+    }
+
+    s2p::DeltaEncoder enc;
+    s2p::DeltaDecoder dec;
+    std::vector<uint8_t> payload;
+    bool isKey = false;
+    CHECK(enc.Encode(frame.data(), W, H, stride, {}, true, payload, isKey, {}, false),
+          "Multi-slice DLT3 keyframe encode failed");
+    CHECK(isKey && !payload.empty(), "Expected keyframe output");
+    CHECK(dec.Decode(payload.data(), payload.size(), W, H), "Multi-slice DLT3 keyframe decode failed");
+    CHECK(std::memcmp(dec.FrameData(), frame.data(), frame.size()) == 0,
+          "Multi-slice DLT3 keyframe decoded pixels differ");
+
+    // Mutate top and bottom slice rects (small incremental diff -> XOR+LZ4 path)
+    auto paintRect = [&](uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh, uint8_t seed) {
+        for (uint32_t y = ry; y < ry + rh; ++y) {
+            for (uint32_t x = rx; x < rx + rw; ++x) {
+                size_t idx = static_cast<size_t>(y) * stride + x * 4;
+                frame[idx + 0] = static_cast<uint8_t>(seed + x);
+                frame[idx + 1] = static_cast<uint8_t>(seed ^ y);
+                frame[idx + 2] = static_cast<uint8_t>(255 - seed);
+                frame[idx + 3] = 255;
+            }
+        }
+    };
+    paintRect(24, 16, 64, 24, 91);
+    paintRect(200, 310, 96, 32, 173);
+    CHECK(enc.Encode(frame.data(), W, H, stride, { {24, 16, 64, 24}, {200, 310, 96, 32} }, false, payload, isKey, {}, false),
+          "Multi-slice incremental delta encode failed");
+    CHECK(!isKey && dec.Decode(payload.data(), payload.size(), W, H), "Multi-slice incremental delta decode failed");
+    CHECK(std::memcmp(dec.FrameData(), frame.data(), frame.size()) == 0,
+          "Multi-slice incremental delta decoded pixels differ");
+
+    // Mutate ~40% of frame to exercise non-keyframe QOI hybrid branch
+    paintRect(0, 60, W, 160, 44);
+    CHECK(enc.Encode(frame.data(), W, H, stride, { {0, 60, W, 160} }, false, payload, isKey, {}, false),
+          "Multi-slice large dirty QOI delta encode failed");
+    CHECK(dec.Decode(payload.data(), payload.size(), W, H), "Multi-slice QOI delta decode failed");
+    CHECK(std::memcmp(dec.FrameData(), frame.data(), frame.size()) == 0,
+          "Multi-slice large dirty QOI decoded pixels differ");
+
+    std::cout << "[PASS] TestAutoHybridAndAvx2Delta\n";
+}
+
+void TestAudioAdpcmAndDynamicFecQos() {
+    // 1. 4-bit IMA-ADPCM bandwidth savings (~74%) & fidelity
+    const size_t totalSamples = static_cast<size_t>(s2p::kAudioPacketFrames) * s2p::kAudioChannels;
+    std::vector<int16_t> pcm(totalSamples);
+    for (uint16_t f = 0; f < s2p::kAudioPacketFrames; ++f) {
+        double phase = (2.0 * 3.14159265358979 * 440.0 * static_cast<double>(f)) / static_cast<double>(s2p::kAudioSampleRate);
+        pcm[f * 2 + 0] = static_cast<int16_t>(std::lround(12000.0 * std::sin(phase)));
+        pcm[f * 2 + 1] = static_cast<int16_t>(std::lround(9000.0 * std::cos(phase * 1.5)));
+    }
+
+    std::vector<uint8_t> pcmPkt, adpcmPkt;
+    CHECK(s2p::AudioCodec::SerializePacket(1, s2p::kAudioSampleRate, s2p::kAudioChannels,
+                                           pcm.data(), s2p::kAudioPacketFrames, pcmPkt),
+          "Audio SerializePacket PCM16 failed");
+    CHECK(s2p::AudioCodec::SerializeAdpcmPacket(1, s2p::kAudioSampleRate, s2p::kAudioChannels,
+                                                pcm.data(), s2p::kAudioPacketFrames, adpcmPkt),
+          "Audio SerializeAdpcmPacket IMA-ADPCM failed");
+    CHECK(adpcmPkt.size() * 100 <= pcmPkt.size() * 30,
+          "IMA-ADPCM packet must save >70% vs PCM16");
+
+    s2p::AudioPacketHeader outHdr{};
+    std::vector<int16_t> decAdpcm, decPcm;
+    CHECK(s2p::AudioCodec::DecodePacketToPcm16(adpcmPkt.data(), adpcmPkt.size(), outHdr, decAdpcm),
+          "DecodePacketToPcm16 (ADPCM) failed");
+    CHECK(outHdr.bitsPerSample == s2p::kAudioBitsImaAdpcm4 && decAdpcm.size() == totalSamples,
+          "Decoded ADPCM sample count / bitsPerSample mismatch");
+
+    double errSum = 0.0;
+    for (size_t i = 0; i < totalSamples; ++i) {
+        errSum += std::abs(static_cast<double>(decAdpcm[i]) - static_cast<double>(pcm[i]));
+    }
+    const double meanAbsErr = errSum / static_cast<double>(totalSamples);
+    CHECK(meanAbsErr < 600.0, "IMA-ADPCM mean reconstruction error too high");
+
+    CHECK(s2p::AudioCodec::DecodePacketToPcm16(pcmPkt.data(), pcmPkt.size(), outHdr, decPcm) &&
+          outHdr.bitsPerSample == s2p::kAudioBitsPcm16 && decPcm == pcm,
+          "DecodePacketToPcm16 (PCM16) exact roundtrip failed");
+
+    // 2. Dynamic RS-FEC parity levels & AdaptiveFecController hysteresis
+    const uint8_t pMin = s2p::ComputeDynamicFecParity(10, false, s2p::FecRedundancyLevel::Minimal);
+    const uint8_t pNorm = s2p::ComputeDynamicFecParity(10, false, s2p::FecRedundancyLevel::Normal);
+    const uint8_t pHigh = s2p::ComputeDynamicFecParity(10, false, s2p::FecRedundancyLevel::High);
+    CHECK(pMin >= 1 && pMin <= pNorm && pNorm <= pHigh && pHigh > pMin,
+          "Dynamic FEC parity ordering invalid");
+
+    s2p::AdaptiveFecController fecCtrl;
+    CHECK(fecCtrl.Level() == s2p::FecRedundancyLevel::Normal, "AdaptiveFecController initial level must be Normal");
+    CHECK(fecCtrl.Update(s2p::NetworkQualityLevel::Poor, 15.0, 0, 1) == s2p::FecRedundancyLevel::High,
+          "Expected immediate escalation to High on Poor quality");
+    for (int i = 0; i < 5; ++i) {
+        CHECK(fecCtrl.Update(s2p::NetworkQualityLevel::Good, 0.5, 0, 0) == s2p::FecRedundancyLevel::High,
+              "AdaptiveFecController stepped down before 6 clean windows");
+    }
+    CHECK(fecCtrl.Update(s2p::NetworkQualityLevel::Good, 0.5, 0, 0) == s2p::FecRedundancyLevel::Normal,
+          "Expected step-down from High to Normal on 6th clean window");
+    for (int i = 0; i < 6; ++i) {
+        fecCtrl.Update(s2p::NetworkQualityLevel::Good, 0.5, 0, 0);
+    }
+    CHECK(fecCtrl.Level() == s2p::FecRedundancyLevel::Minimal,
+          "Expected step-down from Normal to Minimal after 6 more clean windows");
+
+    // Test RS-FEC recovery with High redundancy
+    s2p::UdpVideoFecSender fecTx;
+    s2p::UdpVideoFecReceiver fecRx;
+    s2p::VideoFrameHeader vh{};
+    vh.frameIndex = 99;
+    vh.codec = static_cast<uint8_t>(s2p::CodecType::Auto);
+    std::vector<uint8_t> videoData(12000, 0x5A);
+    std::vector<std::vector<uint8_t>> shards;
+    size_t parCnt = 0;
+    CHECK(fecTx.BuildPackets(0, 99, false, vh, videoData.data(), videoData.size(),
+                             shards, &parCnt, s2p::FecRedundancyLevel::High),
+          "BuildPackets with High FEC failed");
+    CHECK(parCnt >= pHigh, "High parity count mismatch");
+    bool recovered = false, needKey = false;
+    s2p::VideoFrameHeader outVh{};
+    std::vector<uint8_t> outVideo;
+    for (size_t i = 0; i < shards.size(); ++i) {
+        if (i == 1 || i == 3) continue; // drop 2 data shards
+        if (fecRx.OnPacket(shards[i].data(), shards[i].size(), 1000, outVh, outVideo, needKey)) {
+            recovered = true;
+        }
+    }
+    CHECK(recovered && outVideo == videoData, "High RS-FEC failed to recover 2 lost shards");
+
+    // 3. Adaptive Wi-Fi QoS transfer limit & pacing delay
+    CHECK(s2p::ComputeAdaptiveTransferLimitBps(false, s2p::NetworkQualityLevel::Poor, 20.0, 80.0) == 0,
+          "File transfer QoS limit must be uncapped when streaming is inactive");
+    const uint64_t qGood = s2p::ComputeAdaptiveTransferLimitBps(true, s2p::NetworkQualityLevel::Good, 1.0, 20.0);
+    const uint64_t qWarn = s2p::ComputeAdaptiveTransferLimitBps(true, s2p::NetworkQualityLevel::Warning, 5.0, 40.0);
+    const uint64_t qPoor = s2p::ComputeAdaptiveTransferLimitBps(true, s2p::NetworkQualityLevel::Poor, 15.0, 40.0);
+    CHECK(qGood > qWarn && qWarn > qPoor && qPoor > 0, "QoS limit ladder must decrease under congestion");
+    CHECK(s2p::FileTransfer::ComputeTransferPaceDelayMs(1024 * 1024, 10 * 1024 * 1024, 0.5) == 0,
+          "Pace delay should be 0 when below throughput limit");
+    CHECK(s2p::FileTransfer::ComputeTransferPaceDelayMs(4 * 1024 * 1024, 2 * 1024 * 1024, 0.5) > 0,
+          "Pace delay should be positive when exceeding throughput limit");
+
+    std::cout << "[PASS] TestAudioAdpcmAndDynamicFecQos\n";
+}
+
+void TestClipboardFilesAndBatterySwitcher() {
+    // 1. CF_HDROP serialize / parse / hash roundtrip
+    const std::vector<std::wstring> paths = {
+        L"C:\\Temp\\Screen2PC_ÄÖÜ_Test.txt",
+        L"D:\\Projects\\2026\\Report Final.pdf"
+    };
+    auto dropBuf = s2p::ClipboardSync::BuildDropFilesBuffer(paths);
+    CHECK(!dropBuf.empty(), "BuildDropFilesBuffer returned empty buffer");
+    std::vector<std::wstring> parsed;
+    CHECK(s2p::ClipboardSync::ParseDropFilesBuffer(dropBuf.data(), dropBuf.size(), parsed),
+          "ParseDropFilesBuffer failed");
+    CHECK(parsed == paths, "CF_HDROP parsed paths mismatch");
+
+    const uint64_t h1 = s2p::ClipboardSync::ComputeFileListHash(paths);
+    const uint64_t h2 = s2p::ClipboardSync::ComputeFileListHash({ paths[1], paths[0] });
+    CHECK(h1 != 0 && h1 == s2p::ClipboardSync::ComputeFileListHash(paths) && h1 != h2,
+          "ComputeFileListHash determinism / sensitivity failed");
+
+    // 2. BatteryProfileSwitcher state transitions & AC restoration
+    s2p::BatteryProfileSwitcher sw;
+    s2p::BatteryProfileSnapshot acSnap{};
+    acSnap.profileId = static_cast<uint8_t>(s2p::DesktopProfileId::WorkText);
+    acSnap.codec = static_cast<uint8_t>(s2p::CodecType::DeltaLossless);
+    acSnap.bitrateMbps = 0;
+    acSnap.targetFps = 0;
+    acSnap.streamAdvanced = false;
+    acSnap.displayMode = 2;
+    acSnap.audioEnabled = false;
+    acSnap.dimLaptop = false;
+
+    s2p::BatteryProfileSnapshot batSnap{};
+    batSnap.profileId = static_cast<uint8_t>(s2p::DesktopProfileId::BatteryMobile);
+    batSnap.codec = static_cast<uint8_t>(s2p::CodecType::HEVC);
+    batSnap.targetFps = 30;
+    batSnap.streamAdvanced = true;
+    batSnap.displayMode = 1;
+    batSnap.audioEnabled = false;
+    batSnap.dimLaptop = true;
+
+    s2p::BatteryProfileSnapshot restore{};
+    CHECK(sw.Evaluate(true, false, acSnap, restore) == s2p::BatterySwitchAction::None,
+          "AC steady state must return None");
+    CHECK(sw.Evaluate(true, true, acSnap, restore) == s2p::BatterySwitchAction::EnterBatteryProfile,
+          "AC->Battery must enter BatteryMobile profile");
+    CHECK(sw.IsActive(), "BatteryProfileSwitcher should be active on DC");
+    CHECK(sw.Evaluate(true, true, batSnap, restore) == s2p::BatterySwitchAction::None,
+          "Continued Battery polling should return None");
+    CHECK(sw.Evaluate(true, false, batSnap, restore) == s2p::BatterySwitchAction::RestoreAcProfile,
+          "Battery->AC must restore saved AC snapshot");
+    CHECK(!sw.IsActive() && restore.profileId == acSnap.profileId &&
+          restore.codec == acSnap.codec && restore.displayMode == acSnap.displayMode,
+          "Restored AC snapshot mismatch");
+
+    // Disabling auto while active on battery should restore saved AC snapshot
+    CHECK(sw.Evaluate(true, true, acSnap, restore) == s2p::BatterySwitchAction::EnterBatteryProfile,
+          "Second AC->Battery failed");
+    CHECK(sw.Evaluate(false, true, batSnap, restore) == s2p::BatterySwitchAction::RestoreAcProfile,
+          "Disabling auto while in battery profile must restore AC snapshot");
+
+    // Starting on DC already in BatteryMobile must not force-restore on AC
+    sw.Reset();
+    CHECK(sw.Evaluate(true, true, batSnap, restore) == s2p::BatterySwitchAction::None,
+          "Explicit BatteryMobile on DC should return None");
+    CHECK(sw.Evaluate(true, false, batSnap, restore) == s2p::BatterySwitchAction::None,
+          "Returning to AC without saved AC snapshot must return None");
+
+    std::cout << "[PASS] TestClipboardFilesAndBatterySwitcher\n";
+}
+
+void TestDiagnosticBundleAndKvmHardening() {
+    // 1. INI sanitization removes secrets/MACs/DeviceIds/TrustedDevices while preserving benign settings
+    const std::wstring rawIni =
+        L"[Receiver]\r\n"
+        L"ThemeMode=1\r\n"
+        L"Pin=654321\r\n"
+        L"DeviceId=secret-device-guid-999\r\n"
+        L"LastMac=AA:BB:CC:DD:EE:FF\r\n"
+        L"[TrustedDevices]\r\n"
+        L"Laptop1=00:11:22:33:44:55|DeviceId=abc|192.168.178.42\r\n";
+    const std::wstring san = s2p::SanitizeIniForDiagnostics(rawIni);
+    CHECK(san.find(L"ThemeMode=1") != std::wstring::npos, "Benign setting missing after INI sanitization");
+    CHECK(san.find(L"654321") == std::wstring::npos, "PIN leaked in sanitized INI");
+    CHECK(san.find(L"secret-device-guid-999") == std::wstring::npos, "DeviceId leaked in sanitized INI");
+    CHECK(san.find(L"AA:BB:CC:DD:EE:FF") == std::wstring::npos &&
+          san.find(L"00:11:22:33:44:55") == std::wstring::npos,
+          "MAC address leaked in sanitized INI");
+
+    // 2. Pure C++20 PKZIP STORE archive builder
+    const std::string txtA = "Screen2PC Diagnostic Report\r\n";
+    const std::string txtB = "[Sender]\r\nEncryptionEnabled=1\r\n";
+    std::vector<s2p::ZipEntry> entries = {
+        { "system_report.txt", std::vector<uint8_t>(txtA.begin(), txtA.end()) },
+        { "sub/config_sanitized.ini", std::vector<uint8_t>(txtB.begin(), txtB.end()) }
+    };
+    std::vector<uint8_t> zip;
+    CHECK(s2p::BuildZipStoreArchive(entries, zip), "BuildZipStoreArchive failed");
+    CHECK(zip.size() >= 22 + 30 + txtA.size() + 30 + txtB.size(), "ZIP archive unexpectedly small");
+    CHECK(zip[0] == 'P' && zip[1] == 'K' && zip[2] == 0x03 && zip[3] == 0x04,
+          "Missing PKZIP local file header signature");
+    const size_t eocd = zip.size() - 22;
+    CHECK(zip[eocd] == 'P' && zip[eocd + 1] == 'K' && zip[eocd + 2] == 0x05 && zip[eocd + 3] == 0x06,
+          "Missing PKZIP End-of-Central-Directory signature");
+    const uint16_t entryCount = static_cast<uint16_t>(zip[eocd + 10]) |
+                                (static_cast<uint16_t>(zip[eocd + 11]) << 8);
+    CHECK(entryCount == 2, "ZIP EOCD entry count mismatch");
+
+    // 3. KVM hardened key input builder (Unicode, Scancode, Legacy VK)
+    s2p::KvmKeyEvent evUni{};
+    evUni.scanCode = 0x00E4; // 'ä'
+    evUni.isDown = 1;
+    evUni.flags = s2p::kKeyFlagUnicodeChar;
+    INPUT inUni = s2p::KvmInput::BuildKeyInput(evUni);
+    CHECK(inUni.type == INPUT_KEYBOARD && inUni.ki.wVk == 0 && inUni.ki.wScan == 0x00E4 &&
+          (inUni.ki.dwFlags & KEYEVENTF_UNICODE) != 0 && (inUni.ki.dwFlags & KEYEVENTF_KEYUP) == 0,
+          "KvmInput Unicode key build mismatch");
+
+    s2p::KvmKeyEvent evScan{};
+    evScan.vk = VK_UP;
+    evScan.scanCode = 0x48;
+    evScan.isDown = 0;
+    evScan.isExtended = 1;
+    evScan.flags = s2p::kKeyFlagUseScancode;
+    INPUT inScan = s2p::KvmInput::BuildKeyInput(evScan);
+    CHECK(inScan.type == INPUT_KEYBOARD && inScan.ki.wVk == 0 && inScan.ki.wScan == 0x48 &&
+          (inScan.ki.dwFlags & KEYEVENTF_SCANCODE) != 0 &&
+          (inScan.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) != 0 &&
+          (inScan.ki.dwFlags & KEYEVENTF_KEYUP) != 0,
+          "KvmInput Scancode extended key-up build mismatch");
+
+    s2p::KvmKeyEvent evVk{};
+    evVk.vk = VK_RETURN;
+    evVk.isDown = 1;
+    evVk.flags = s2p::kKeyFlagNone;
+    INPUT inVk = s2p::KvmInput::BuildKeyInput(evVk);
+    CHECK(inVk.type == INPUT_KEYBOARD && inVk.ki.wVk == VK_RETURN &&
+          (inVk.ki.dwFlags & (KEYEVENTF_UNICODE | KEYEVENTF_SCANCODE)) == 0,
+          "KvmInput legacy VK fallback build mismatch");
+
+    // 4. ReceiverHotkeys panicRelease INI persistence + conflict detection
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring hkIni = std::wstring(tmpDir) + L"Screen2PC_v21_TestHotkeys.ini";
+    DeleteFileW(hkIni.c_str());
+
+    s2p::ReceiverHotkeys rhk;
+    CHECK(!s2p::HasReceiverHotkeyConflict(rhk), "Default ReceiverHotkeys should have zero conflicts");
+    rhk.panicRelease = { MOD_CONTROL | MOD_SHIFT | MOD_ALT, 'P' };
+    s2p::SaveReceiverHotkeys(hkIni, rhk);
+    auto rhkLoaded = s2p::LoadReceiverHotkeys(hkIni);
+    CHECK(rhkLoaded.panicRelease == rhk.panicRelease, "panicRelease hotkey INI roundtrip failed");
+    rhkLoaded.toggleHud = rhkLoaded.panicRelease;
+    CHECK(s2p::HasReceiverHotkeyConflict(rhkLoaded), "HasReceiverHotkeyConflict failed to detect collision");
+    DeleteFileW(hkIni.c_str());
+
+    // 5. Spatial Monitor Diagram Layout
+    std::vector<s2p::MonitorDesc> mons(2);
+    mons[0] = { 0, 0, 0, 2560, 1440, 2560, 1440, true };
+    mons[1] = { 1, 2560, 180, 4480, 1260, 1920, 1080, false };
+    auto boxes = s2p::ComputeMonitorDiagramLayout(mons, 10.0f, 20.0f, 400.0f, 140.0f, 10.0f, 2u);
+    CHECK(boxes.size() == 2, "Expected 2 scaled monitor boxes");
+    for (const auto& b : boxes) {
+        CHECK(b.x >= 19.9f && (b.x + b.w) <= 400.1f && b.y >= 29.9f && (b.y + b.h) <= 150.1f,
+              "Scaled monitor box escaped padded diagram bounds");
+    }
+    CHECK(boxes[0].isPrimary && !boxes[0].isSelected && !boxes[1].isPrimary && boxes[1].isSelected,
+          "Scaled monitor primary/selection flags mismatch");
+    const float ar0 = boxes[0].w / boxes[0].h;
+    const float ar1 = boxes[1].w / boxes[1].h;
+    CHECK(std::fabs(ar0 - (2560.0f / 1440.0f)) < 0.03f && std::fabs(ar1 - (1920.0f / 1080.0f)) < 0.03f,
+          "Scaled monitor boxes distorted aspect ratio");
+
+    std::cout << "[PASS] TestDiagnosticBundleAndKvmHardening\n";
+}
+
 } // namespace
 
 int main() {
@@ -2513,6 +3019,11 @@ int main() {
     TestPhase4AudioHudHevc10AndEdgeKvm();
     TestV2ProfilesWolHotkeysQualityAndHistory();
     TestLidClosedDisplayTopologyAndZeroGapDriver();
+    TestLanCryptoAndEncryptedSockets();
+    TestAutoHybridAndAvx2Delta();
+    TestAudioAdpcmAndDynamicFecQos();
+    TestClipboardFilesAndBatterySwitcher();
+    TestDiagnosticBundleAndKvmHardening();
 
     CoUninitialize();
 

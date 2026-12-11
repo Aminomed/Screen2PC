@@ -646,6 +646,77 @@ void ReceiverEngine::SetEdgeKvmMode(EdgeKvmMode mode) {
     }
 }
 
+void ReceiverEngine::SetKvmKeyboardMode(KvmKeyboardMode mode) {
+    m_kvmKeyboardMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> wl(m_workersMutex);
+    for (const auto& w : m_workers) {
+        std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+        if (w->activeRenderer) {
+            w->activeRenderer->SetKvmKeyboardMode(mode);
+        }
+    }
+}
+
+void ReceiverEngine::ForcePanicReleaseAll() {
+    m_kvmEnabled.store(false);
+    {
+        std::lock_guard<std::mutex> wl(m_workersMutex);
+        for (const auto& w : m_workers) {
+            std::lock_guard<std::mutex> rl(w->rendererPtrMutex);
+            if (w->activeRenderer) {
+                w->activeRenderer->ForcePanicRelease();
+            }
+        }
+    }
+    NotifyHudSync();
+}
+
+void ReceiverEngine::SendNetworkFeedback(uint32_t monitorIndex,
+                                         uint8_t qualityLevel,
+                                         double jitterMs,
+                                         uint32_t fecRecoveredDelta,
+                                         uint32_t fecDroppedDelta,
+                                         double streamMbps) {
+    const NetworkQualityLevel qLvl = static_cast<NetworkQualityLevel>(std::min<uint8_t>(2u, qualityLevel));
+    double totalStreamMbps = 0.0;
+    {
+        std::lock_guard<std::mutex> wl(m_workersMutex);
+        for (const auto& w : m_workers) {
+            std::lock_guard<std::mutex> sl(w->statsMutex);
+            totalStreamMbps += w->stats.mbps;
+        }
+    }
+    if (totalStreamMbps <= 0.0) {
+        totalStreamMbps = streamMbps;
+    }
+
+    FecRedundancyLevel recFec = FecRedundancyLevel::Normal;
+    if (qLvl == NetworkQualityLevel::Poor || fecDroppedDelta > 0) {
+        recFec = FecRedundancyLevel::High;
+    } else if (qLvl == NetworkQualityLevel::Good && jitterMs < 3.0 && fecRecoveredDelta == 0) {
+        recFec = FecRedundancyLevel::Minimal;
+    }
+    m_fecLevel.store(static_cast<uint8_t>(recFec), std::memory_order_relaxed);
+
+    const uint64_t qosBps = ComputeAdaptiveTransferLimitBps(true, qLvl, jitterMs, totalStreamMbps);
+    m_fileTransfer.SetMaxSendBytesPerSec(qosBps);
+    m_fileQosLimitBps.store(qosBps, std::memory_order_relaxed);
+
+    NetworkFeedbackPayload fb{};
+    fb.monitorIndex = monitorIndex;
+    fb.qualityLevel = static_cast<uint8_t>(qLvl);
+    fb.recommendedFec = static_cast<uint8_t>(recFec);
+    const double scaledJitter = std::clamp(jitterMs * 10.0, 0.0, 65535.0);
+    fb.jitterMsX10 = static_cast<uint16_t>(scaledJitter);
+    fb.fecRecoveredDelta = fecRecoveredDelta;
+    fb.fecDroppedDelta = fecDroppedDelta;
+
+    std::lock_guard<std::mutex> lock(m_ctrlSendMutex);
+    if (m_activeCtrlSock.IsValid()) {
+        m_activeCtrlSock.SendPacket(MsgType::NetworkFeedback, &fb, sizeof(fb));
+    }
+}
+
 void ReceiverEngine::SendHudStreamControl(CodecType codec,
                                           uint32_t targetFps,
                                           uint8_t profileId,
@@ -785,16 +856,33 @@ void ReceiverEngine::DiscoveryLoop() {
 
 void ReceiverEngine::RealtimeUdpLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    uint8_t buf[256]{};
+    uint8_t buf[512]{};
+    std::vector<uint8_t> plainBuf;
     while (!m_stop && m_realtimeUdpSock.IsValid()) {
         std::string senderIp;
         uint16_t senderPort = 0;
         int n = m_realtimeUdpSock.RecvFrom(buf, sizeof(buf), senderIp, senderPort, 100);
         if (n <= 0) continue;
-        if (static_cast<size_t>(n) < sizeof(PacketHeader) + sizeof(CursorUpdateHeader)) continue;
+
+        std::shared_ptr<SessionCrypto> sessionCrypto;
+        {
+            std::lock_guard<std::mutex> cm(m_cryptoMutex);
+            sessionCrypto = m_sessionCrypto;
+        }
+        const uint8_t* pktPtr = buf;
+        size_t pktLen = static_cast<size_t>(n);
+        if (sessionCrypto && sessionCrypto->IsValid()) {
+            if (!sessionCrypto->DecryptUdpDatagram(
+                    CryptoChannel::RealtimeUdp, /*expectFromSender=*/true, buf, pktLen, plainBuf)) {
+                continue;
+            }
+            pktPtr = plainBuf.data();
+            pktLen = plainBuf.size();
+        }
+        if (pktLen < sizeof(PacketHeader) + sizeof(CursorUpdateHeader)) continue;
 
         PacketHeader hdr{};
-        std::memcpy(&hdr, buf, sizeof(hdr));
+        std::memcpy(&hdr, pktPtr, sizeof(hdr));
         if (hdr.magic != kProtocolMagic || hdr.version != kProtocolVersion) continue;
         if (hdr.type != static_cast<uint16_t>(MsgType::CursorUpdate) ||
             hdr.payloadSize < sizeof(CursorUpdateHeader)) continue;
@@ -808,7 +896,7 @@ void ReceiverEngine::RealtimeUdpLoop() {
         }
 
         CursorUpdateHeader ch{};
-        std::memcpy(&ch, buf + sizeof(PacketHeader), sizeof(ch));
+        std::memcpy(&ch, pktPtr + sizeof(PacketHeader), sizeof(ch));
 
         std::lock_guard<std::mutex> wl(m_workersMutex);
         D3D11Renderer* targetRenderer = nullptr;
@@ -892,6 +980,13 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
     HelloSenderPayload helloSender{};
     std::memcpy(&helloSender, payload.data(), sizeof(helloSender));
     helloSender.senderName[_countof(helloSender.senderName) - 1] = L'\0';
+
+    HelloCryptoExt senderCrypto{};
+    bool senderWantsCrypto = false;
+    if (payload.size() >= sizeof(HelloSenderPayload) + sizeof(HelloCryptoExt)) {
+        std::memcpy(&senderCrypto, payload.data() + sizeof(HelloSenderPayload), sizeof(senderCrypto));
+        senderWantsCrypto = EcdhKeyPair::IsValidCryptoExt(senderCrypto) && ((senderCrypto.flags & 1u) != 0);
+    }
 
     // Resolve MAC from LAN ARP cache first, falling back to sender-supplied MAC
     uint8_t resolvedMac[6]{};
@@ -1061,25 +1156,56 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
 
     std::vector<MonitorHdrInfo> hdrList;
     auto mons = EnumerateLocalMonitorsWithHdr(hdrList);
-    struct {
-        HelloReceiverPayload base;
-        HelloReceiverIdentityExt ext;
-    } helloFull{};
-    CopyWideSafe(helloFull.base.pcName, _countof(helloFull.base.pcName), GetHostComputerName());
-    helloFull.base.monitorCount = static_cast<uint32_t>(std::min<size_t>(mons.size(), kMaxMonitors));
-    for (uint32_t i = 0; i < helloFull.base.monitorCount; ++i) {
-        helloFull.base.monitors[i] = mons[i];
+    HelloReceiverPayload helloBase{};
+    CopyWideSafe(helloBase.pcName, _countof(helloBase.pcName), GetHostComputerName());
+    helloBase.monitorCount = static_cast<uint32_t>(std::min<size_t>(mons.size(), kMaxMonitors));
+    for (uint32_t i = 0; i < helloBase.monitorCount; ++i) {
+        helloBase.monitors[i] = mons[i];
     }
-    helloFull.base.receiverVersion = CurrentAppVersionTuple();
+    helloBase.receiverVersion = CurrentAppVersionTuple();
 
-    helloFull.ext.magic = kHelloReceiverExtMagic;
-    if (!GetMacForTargetIp(peerIp, helloFull.ext.receiverMac)) {
-        GetLocalPrimaryMac(helloFull.ext.receiverMac);
+    HelloReceiverIdentityExt idExt{};
+    idExt.magic = kHelloReceiverExtMagic;
+    if (!GetMacForTargetIp(peerIp, idExt.receiverMac)) {
+        GetLocalPrimaryMac(idExt.receiverMac);
     }
-    LoadOrCreateLocalDeviceId(iniPath, helloFull.ext.receiverDeviceId, L"Receiver");
+    LoadOrCreateLocalDeviceId(iniPath, idExt.receiverDeviceId, L"Receiver");
 
-    if (!clientSock.SendPacket(MsgType::HelloReceiver, &helloFull, sizeof(helloFull))) {
+    EcdhKeyPair ecdh;
+    const bool wantCrypto = m_encryptionEnabled.load() && senderWantsCrypto && ecdh.Generate();
+    HelloCryptoExt cryptoExt{};
+    ecdh.FillCryptoExt(wantCrypto, cryptoExt);
+
+    std::shared_ptr<SessionCrypto> sessionCrypto;
+    if (wantCrypto) {
+        sessionCrypto = ecdh.DeriveSessionCrypto(senderCrypto.ecdhPub, senderCrypto.nonce, /*isSender=*/false);
+        if (!sessionCrypto || !sessionCrypto->IsValid()) {
+            Logger::Instance().Error("RCV-CRY", L"ECDH session key derivation failed.");
+            return;
+        }
+    }
+
+    std::vector<uint8_t> helloBuf(sizeof(helloBase) + sizeof(idExt) + sizeof(cryptoExt));
+    std::memcpy(helloBuf.data(), &helloBase, sizeof(helloBase));
+    std::memcpy(helloBuf.data() + sizeof(helloBase), &idExt, sizeof(idExt));
+    std::memcpy(helloBuf.data() + sizeof(helloBase) + sizeof(idExt), &cryptoExt, sizeof(cryptoExt));
+
+    if (!clientSock.SendPacket(MsgType::HelloReceiver, helloBuf.data(), static_cast<uint32_t>(helloBuf.size()))) {
         return;
+    }
+
+    const bool linkEncrypted = (sessionCrypto && sessionCrypto->IsValid());
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto = sessionCrypto;
+    }
+    if (linkEncrypted) {
+        clientSock.SetCrypto(sessionCrypto, CryptoChannel::ControlTcp, false);
+        Logger::Instance().Info("RCV-CRY", L"LAN AES-256-GCM encryption negotiated (ECDH P-256).");
+    } else {
+        Logger::Instance().Info("RCV-CRY", m_encryptionEnabled.load()
+            ? L"Peer did not enable encryption (running in compatibility mode)."
+            : L"LAN encryption disabled by local setting.");
     }
 
     // Wait for StartSession (allow up to 15s for Sender SetupVirtualDisplays / SetDisplayConfig)
@@ -1087,6 +1213,8 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
         hdr.type != static_cast<uint16_t>(MsgType::StartSession) ||
         payload.size() < sizeof(StartSessionPayload)) {
         Logger::Instance().Warn("RCV-CTL", L"Expected StartSession packet.");
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto.reset();
         return;
     }
 
@@ -1100,6 +1228,8 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
         ack.errorCode = 1;
         CopyWideSafe(ack.message, _countof(ack.message), L"Keine Zielmonitore verfuegbar.");
         clientSock.SendPacket(MsgType::SessionAck, &ack, sizeof(ack));
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto.reset();
         return;
     }
 
@@ -1153,6 +1283,8 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
         ack.errorCode = 2;
         CopyWideSafe(ack.message, _countof(ack.message), L"Stream-Port konnte nicht geoeffnet werden.");
         clientSock.SendPacket(MsgType::SessionAck, &ack, sizeof(ack));
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto.reset();
         return;
     }
 
@@ -1165,11 +1297,22 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
     if (!clientSock.SendPacket(MsgType::SessionAck, &ack, sizeof(ack))) {
         m_fileListenSock.Close();
         StopStreamWorkers();
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto.reset();
         return;
     }
 
+    m_fileTransfer.SetMaxSendBytesPerSec(0);
+    m_fecLevel.store(static_cast<uint8_t>(FecRedundancyLevel::Normal), std::memory_order_relaxed);
+    m_fileQosLimitBps.store(0, std::memory_order_relaxed);
+    m_fileTransfer.SetClipboardFilesReceivedCallback([this](const std::vector<std::wstring>& localPaths) {
+        if (m_clipboardEnabled.load()) {
+            m_clipboard.ApplyRemoteFiles(localPaths);
+        }
+    });
+
     if (m_fileListenSock.IsValid()) {
-        m_fileAcceptThread = std::thread([this]() {
+        m_fileAcceptThread = std::thread([this, sessionCrypto]() {
             TcpSocket fsock;
             for (int iter = 0; iter < 50 && !m_stop && !m_sessionStop && m_fileListenSock.IsValid(); ++iter) {
                 fsock = m_fileListenSock.Accept(nullptr, 100);
@@ -1177,7 +1320,7 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
             }
             m_fileListenSock.Close();
             if (fsock.IsValid() && !m_stop && !m_sessionStop) {
-                m_fileTransfer.Start(std::move(fsock));
+                m_fileTransfer.Start(std::move(fsock), L"", sessionCrypto, false);
             }
         });
     }
@@ -1198,6 +1341,8 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_status.sessionActive = true;
+        m_status.encrypted = linkEncrypted;
+        m_status.encryptionLabel = linkEncrypted ? L"AES-256-GCM" : L"";
         m_status.senderName = helloSender.senderName[0] ? std::wstring(helloSender.senderName) : Utf8ToWide(peerIp);
         m_status.senderIp = peerIp;
         m_status.senderVersion = helloSender.senderVersion;
@@ -1209,12 +1354,18 @@ void ReceiverEngine::HandleControlClient(TcpSocket clientSock, const std::string
 
     m_activeCodec.store(startReq.streams[0].codec);
     m_activeTargetFps.store(0); // 0 = Auto until user cycles FPS
+    m_audioReceiver.SetCrypto(sessionCrypto);
     m_audioReceiver.SetEnabled(m_audioEnabled.load());
     m_audioReceiver.SetMuted(m_audioMuted.load());
     m_audioReceiver.SetVolumePct(m_audioVolumePct.load());
     m_audioReceiver.Start(kPortAudioUdp);
 
     m_clipboard.SetEnabled(m_clipboardEnabled.load());
+    m_clipboard.SetFileCopyCallback([this](const std::vector<std::wstring>& paths) {
+        if (m_clipboardEnabled.load() && !m_sessionStop && m_fileTransfer.IsConnected()) {
+            m_fileTransfer.QueueClipboardPaths(paths);
+        }
+    });
     m_clipboard.Start([this](uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data) {
         SendClipboardData(kind, hash64, data);
     });
@@ -1296,6 +1447,11 @@ void ReceiverEngine::SendKvmMouse(const KvmMouseEvent& ev) {
         std::lock_guard<std::mutex> pl(m_peerIpMutex);
         peerIp = m_activePeerIp;
     }
+    std::shared_ptr<SessionCrypto> sessionCrypto;
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        sessionCrypto = m_sessionCrypto;
+    }
 
     if (ev.action == kMouseMove) {
         if (m_realtimeUdpSock.IsValid() && !peerIp.empty()) {
@@ -1306,7 +1462,15 @@ void ReceiverEngine::SendKvmMouse(const KvmMouseEvent& ev) {
             pkt.hdr = MakeHeader(MsgType::KvmMouse, sizeof(KvmMouseEvent),
                                  ++m_mouseUdpSeq);
             pkt.body = ev;
-            m_realtimeUdpSock.SendTo(peerIp, kPortRealtimeUdp, &pkt, sizeof(pkt));
+            if (sessionCrypto && sessionCrypto->IsValid()) {
+                std::vector<uint8_t> enc;
+                if (sessionCrypto->EncryptUdpDatagram(
+                        CryptoChannel::RealtimeUdp, /*isSender=*/false, &pkt, sizeof(pkt), enc)) {
+                    m_realtimeUdpSock.SendTo(peerIp, kPortRealtimeUdp, enc.data(), enc.size());
+                }
+            } else {
+                m_realtimeUdpSock.SendTo(peerIp, kPortRealtimeUdp, &pkt, sizeof(pkt));
+            }
             return;
         }
         std::lock_guard<std::mutex> lock(m_ctrlSendMutex);
@@ -1323,7 +1487,15 @@ void ReceiverEngine::SendKvmMouse(const KvmMouseEvent& ev) {
         } pkt{};
         pkt.hdr = MakeHeader(MsgType::KvmMouse, sizeof(KvmMouseEvent), seq);
         pkt.body = ev;
-        m_realtimeUdpSock.SendTo(peerIp, kPortRealtimeUdp, &pkt, sizeof(pkt));
+        if (sessionCrypto && sessionCrypto->IsValid()) {
+            std::vector<uint8_t> enc;
+            if (sessionCrypto->EncryptUdpDatagram(
+                    CryptoChannel::RealtimeUdp, /*isSender=*/false, &pkt, sizeof(pkt), enc)) {
+                m_realtimeUdpSock.SendTo(peerIp, kPortRealtimeUdp, enc.data(), enc.size());
+            }
+        } else {
+            m_realtimeUdpSock.SendTo(peerIp, kPortRealtimeUdp, &pkt, sizeof(pkt));
+        }
     }
     std::lock_guard<std::mutex> lock(m_ctrlSendMutex);
     if (!m_activeCtrlSock.IsValid()) return;
@@ -1346,6 +1518,15 @@ void ReceiverEngine::RequestKeyframe(uint32_t monitorIndex) {
 
 void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
     OleScope oleScope;
+
+    std::shared_ptr<SessionCrypto> sessionCrypto;
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        sessionCrypto = m_sessionCrypto;
+    }
+    const CryptoChannel streamCh = (w->monitorIndex == 0) ? CryptoChannel::Stream0Tcp : CryptoChannel::Stream1Tcp;
+    const CryptoChannel videoUdpCh = (w->monitorIndex == 0) ? CryptoChannel::VideoUdp0 : CryptoChannel::VideoUdp1;
+    const bool expectEncrypted = (sessionCrypto && sessionCrypto->IsValid());
 
     TcpSocket sock;
     for (int iter = 0; iter < 50 && !m_stop && !m_sessionStop && !w->stop && w->listenSock.IsValid(); ++iter) {
@@ -1371,6 +1552,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
     // Asymmetric low-latency stream socket (small SNDBUF, tight 128KB RCVBUF to prevent multi-frame queue bloat)
     sock.TuneLowLatency(64 * 1024, 128 * 1024);
     sock.SetTimeouts(6000, 6000);
+    if (expectEncrypted) {
+        sock.SetCrypto(sessionCrypto, streamCh, false);
+    }
 
     const uint32_t colorIdx = std::min<uint32_t>(w->targetMonitorIndex, kMaxMonitors - 1);
     uint64_t lastColorGen = m_colorGeneration[colorIdx].load(std::memory_order_acquire);
@@ -1390,12 +1574,14 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
 
     bool lastGlobalKvm = m_kvmEnabled.load();
     renderer.SetKvmEnabled(lastGlobalKvm);
+    renderer.SetKvmKeyboardMode(GetKvmKeyboardMode());
     renderer.SetHudVisible(m_streamHudEnabled.load());
     renderer.SetHudAutoHide(m_hudAutoHide.load());
     renderer.SetSmoothVSync(m_smoothVSync.load());
     renderer.SetEdgeKvmMode(GetEdgeKvmMode());
     renderer.SetHudAudioMuted(m_audioMuted.load());
     renderer.SetHudAudioVolumePct(m_audioVolumePct.load());
+    renderer.SetHudEncrypted(expectEncrypted);
     renderer.SetHudProfileLabel(DesktopProfileCompactTag(GetActiveProfile(), lang::IsEnglish()));
     renderer.SetHotkeys(GetReceiverHotkeys());
     renderer.SetKvmMouseSpeedPct(m_kvmMouseSpeedPct.load());
@@ -1403,11 +1589,12 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
     renderer.SetHudActionCallback([this](D3D11Renderer::HudAction action, uint32_t value) {
         if (action == D3D11Renderer::HudAction::CycleCodec) {
             CodecType cur = static_cast<CodecType>(m_activeCodec.load());
-            CodecType next = CodecType::HEVC;
-            if (cur == CodecType::H264) next = CodecType::HEVC;
+            CodecType next = CodecType::Auto;
+            if (cur == CodecType::Auto) next = CodecType::HEVC;
             else if (cur == CodecType::HEVC) next = CodecType::HEVC10;
-            else if (cur == CodecType::HEVC10) next = CodecType::DeltaLossless;
-            else next = CodecType::H264;
+            else if (cur == CodecType::HEVC10) next = CodecType::H264;
+            else if (cur == CodecType::H264) next = CodecType::DeltaLossless;
+            else next = CodecType::Auto;
             m_activeCodec.store(static_cast<uint8_t>(next));
             SetActiveProfile(DesktopProfileId::Custom);
             SendHudStreamControl(next, 0xFFFFFFFFu, static_cast<uint8_t>(DesktopProfileId::Custom));
@@ -1486,6 +1673,7 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
         UdpVideoFecReceiver udpFecRecv;
         std::vector<uint8_t> cpuBgra;
         std::vector<uint8_t> udpDecompPayload;
+        std::vector<uint8_t> udpPlainBuf;
         uint8_t udpBuf[2048]{};
         std::string udpPeerIp;
         uint16_t udpPeerPort = 0;
@@ -1603,7 +1791,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                 QueryPerformanceCounter(&decStartLi);
 
                 const CodecType frameCodec = static_cast<CodecType>(vh.codec);
-                m_activeCodec.store(vh.codec, std::memory_order_relaxed);
+                const bool isHybridFrame = (vh.flags & kFrameFlagHybridMode) != 0;
+                m_activeCodec.store(isHybridFrame ? static_cast<uint8_t>(CodecType::Auto) : vh.codec,
+                                    std::memory_order_relaxed);
                 if (frameCodec == CodecType::H264 || frameCodec == CodecType::HEVC || frameCodec == CodecType::HEVC10) {
                     if (pendingDeltaCommit) {
                         flushPendingBurstFrames();
@@ -1690,7 +1880,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                                             pushGpuFrame = true;
                                         }
                                     }
-                                    if (h264.IsNvdecActive()) {
+                                    if (isHybridFrame) {
+                                        codecLabel = (frameCodec == CodecType::HEVC) ? L"Auto (HEVC)" : L"Auto (H.264)";
+                                    } else if (h264.IsNvdecActive()) {
                                         codecLabel = std::wstring(cname) + L" (NVDEC Direct)";
                                     } else {
                                         codecLabel = std::wstring(cname) + (decodedToNv12 ? L" (DXVA Direct)" : L" (DXVA)");
@@ -1704,7 +1896,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                                     if (decodedOk && !cpuBgra.empty()) {
                                         pushCpuFrame = true;
                                     }
-                                    codecLabel = std::wstring(cname) + L" (CPU)";
+                                    codecLabel = isHybridFrame
+                                        ? ((frameCodec == CodecType::HEVC) ? L"Auto (HEVC)" : L"Auto (H.264)")
+                                        : (std::wstring(cname) + L" (CPU)");
                                 }
 
                                 if (decodedOk) {
@@ -1777,7 +1971,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                         }
                         pendingDeltaCommit = true;
                         decodedOk = true;
-                        codecLabel = delta.LastDecodeUsedFastMotion() ? L"Delta Fast-Motion" : L"Delta Lossless";
+                        codecLabel = isHybridFrame
+                            ? L"Auto (Lossless)"
+                            : (delta.LastDecodeUsedFastMotion() ? L"Delta Fast-Motion" : L"Delta Lossless");
                     } else {
                         maybeRequestKeyframe();
                     }
@@ -1811,23 +2007,32 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                         prevFecDrop = fecStats.framesDropped;
                         const double jitterMs = frameJitter.JitterMs();
                         const uint8_t nq = static_cast<uint8_t>(ComputeNetworkQuality(jitterMs, recovDelta, dropDelta));
+                        const double winMbps = (static_cast<double>(windowBytes) * 8.0) / (elapsed * 1000000.0);
 
-                        std::lock_guard<std::mutex> sl(w->statsMutex);
-                        w->stats.width = vh.width;
-                        w->stats.height = vh.height;
-                        w->stats.fps = static_cast<double>(windowFrames) / elapsed;
-                        w->stats.mbps = (static_cast<double>(windowBytes) * 8.0) / (elapsed * 1000000.0);
-                        w->stats.framesReceived = totalFrames;
-                        w->stats.codecName = codecLabel;
-                        w->stats.hardwareDxva = isDxva;
-                        w->stats.directNv12Active = isDirectNv12;
-                        w->stats.avgDecodeMs = windowDecodeCount > 0 ? (windowDecodeMsSum / static_cast<double>(windowDecodeCount)) : 0.0;
-                        w->stats.fecPacketsRecovered = fecStats.packetsRecovered;
-                        w->stats.fecFramesDropped = fecStats.framesDropped;
-                        w->stats.networkJitterMs = jitterMs;
-                        w->stats.networkQuality = nq;
-                        renderer.SetHudStats(w->stats.fps, w->stats.mbps, w->stats.avgDecodeMs, w->stats.codecName);
-                        renderer.SetHudNetworkQuality(nq);
+                        {
+                            std::lock_guard<std::mutex> sl(w->statsMutex);
+                            w->stats.width = vh.width;
+                            w->stats.height = vh.height;
+                            w->stats.fps = static_cast<double>(windowFrames) / elapsed;
+                            w->stats.mbps = winMbps;
+                            w->stats.framesReceived = totalFrames;
+                            w->stats.codecName = codecLabel;
+                            w->stats.hardwareDxva = isDxva;
+                            w->stats.directNv12Active = isDirectNv12;
+                            w->stats.avgDecodeMs = windowDecodeCount > 0 ? (windowDecodeMsSum / static_cast<double>(windowDecodeCount)) : 0.0;
+                            w->stats.fecPacketsRecovered = fecStats.packetsRecovered;
+                            w->stats.fecFramesDropped = fecStats.framesDropped;
+                            w->stats.networkJitterMs = jitterMs;
+                            w->stats.networkQuality = nq;
+                            renderer.SetHudStats(w->stats.fps, w->stats.mbps, w->stats.avgDecodeMs, w->stats.codecName);
+                            renderer.SetHudNetworkQuality(nq);
+                        }
+                        SendNetworkFeedback(w->monitorIndex,
+                                            nq,
+                                            jitterMs,
+                                            static_cast<uint32_t>(std::min<uint64_t>(0xFFFFFFFFULL, recovDelta)),
+                                            static_cast<uint32_t>(std::min<uint64_t>(0xFFFFFFFFULL, dropDelta)),
+                                            winMbps);
                         windowStart = now;
                         windowFrames = 0;
                         windowBytes = 0;
@@ -1841,9 +2046,19 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                 for (int u = 0; u < 64 && !recvStop && !m_stop && !m_sessionStop && !w->stop; ++u) {
                     int n = w->videoUdpSock.RecvFrom(udpBuf, sizeof(udpBuf), udpPeerIp, udpPeerPort, -1);
                     if (n <= 0) break;
+                    const uint8_t* pktPtr = udpBuf;
+                    size_t pktLen = static_cast<size_t>(n);
+                    if (expectEncrypted) {
+                        if (!sessionCrypto->DecryptUdpDatagram(
+                                videoUdpCh, /*expectFromSender=*/true, udpBuf, pktLen, udpPlainBuf)) {
+                            continue;
+                        }
+                        pktPtr = udpPlainBuf.data();
+                        pktLen = udpPlainBuf.size();
+                    }
                     VideoFrameHeader uvh{};
                     bool uNeedKey = false;
-                    if (udpFecRecv.OnPacket(udpBuf, static_cast<size_t>(n), GetTickCount64(), uvh, udpDecompPayload, uNeedKey)) {
+                    if (udpFecRecv.OnPacket(pktPtr, pktLen, GetTickCount64(), uvh, udpDecompPayload, uNeedKey)) {
                         if (uvh.dataSize > 0 && udpDecompPayload.size() == uvh.dataSize) {
                             processVideoFrame(uvh, udpDecompPayload.data(), uvh.dataSize + sizeof(VideoFrameHeader));
                         }
@@ -1974,6 +2189,9 @@ void ReceiverEngine::RunStreamWorker(StreamReceiverWorker* w) {
                 w->listenSock.Close();
                 sock.TuneLowLatency(64 * 1024, 128 * 1024);
                 sock.SetTimeouts(6000, 6000);
+                if (expectEncrypted) {
+                    sock.SetCrypto(sessionCrypto, streamCh, false);
+                }
             }
 
             if (sock.IsValid() && !m_stop && !m_sessionStop && !w->stop && !recvStop) {
@@ -2132,10 +2350,12 @@ void ReceiverEngine::DisconnectSession() {
     m_sessionStop = true;
     std::lock_guard<std::mutex> dl(m_disconnectMutex);
     m_audioReceiver.Stop();
+    m_audioReceiver.SetCrypto(nullptr);
     m_clipboard.Stop();
     m_fileListenSock.Close();
     if (m_fileAcceptThread.joinable()) m_fileAcceptThread.join();
     m_fileTransfer.Stop();
+    m_fileTransfer.SetMaxSendBytesPerSec(0);
     {
         std::lock_guard<std::mutex> lock(m_ctrlSendMutex);
         if (m_activeCtrlSock.IsValid()) {
@@ -2146,6 +2366,12 @@ void ReceiverEngine::DisconnectSession() {
     Logger::Instance().SetThreadBreadcrumb("RcvDisconnect", L"StopStreamWorkers");
     StopStreamWorkers();
     {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto.reset();
+    }
+    m_fecLevel.store(static_cast<uint8_t>(FecRedundancyLevel::Normal), std::memory_order_relaxed);
+    m_fileQosLimitBps.store(0, std::memory_order_relaxed);
+    {
         std::lock_guard<std::mutex> pl(m_peerIpMutex);
         m_activePeerIp.clear();
     }
@@ -2153,6 +2379,8 @@ void ReceiverEngine::DisconnectSession() {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_status.sessionActive = false;
     m_status.hasHiddenStreams = false;
+    m_status.encrypted = false;
+    m_status.encryptionLabel.clear();
     m_status.senderName.clear();
     m_status.senderIp.clear();
     m_status.senderVersion = AppVersionTuple{};
@@ -2171,6 +2399,8 @@ ReceiverStatus ReceiverEngine::GetStatus() const {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         st = m_status;
     }
+    st.fecLevel = m_fecLevel.load(std::memory_order_relaxed);
+    st.fileQosLimitBps = m_fileQosLimitBps.load(std::memory_order_relaxed);
     st.fileStats = m_fileTransfer.GetStats();
     st.streams.clear();
     st.hasHiddenStreams = false;

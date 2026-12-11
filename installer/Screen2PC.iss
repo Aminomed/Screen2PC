@@ -2,7 +2,7 @@
 ; Builds Screen2PC-Setup-x64.exe from dist\Screen2PC-Windows-x64
 
 #ifndef AppVersion
-  #define AppVersion "2.0.2.0"
+  #define AppVersion "2.1.0.0"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\Screen2PC-Windows-x64"

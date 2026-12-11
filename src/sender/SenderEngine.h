@@ -23,6 +23,8 @@
 #include "../common/AudioStream.h"
 #include "../common/NetworkQuality.h"
 #include "../common/WakeOnLan.h"
+#include "../common/LanCrypto.h"
+#include "../common/HybridCodec.h"
 #include "DxgiCapture.h"
 
 namespace s2p {
@@ -55,6 +57,8 @@ struct SenderConfig {
     CodecType codec = CodecType::H264;
     uint32_t bitrateMbps = 0; // 0 = Auto (Dynamic), or fixed total Mbit/s
     uint32_t targetFps = 0;   // 0 = Auto (Monitor-Hz), 30, 60, 90, 120
+    bool encryptionEnabled = true;
+    bool audioCompression = true;
 };
 
 struct StreamStats {
@@ -88,6 +92,10 @@ struct SenderStatus {
     bool remoteStopped = false;
     bool authRejected = false;
     bool usingExternalDisplays = false;
+    bool encrypted = false;
+    std::wstring encryptionLabel;
+    uint8_t fecLevel = 1;
+    uint64_t fileQosLimitBps = 0;
     std::wstring peerName;
     std::string peerIp;
     std::wstring stateText;
@@ -138,6 +146,8 @@ public:
     void SetKvmEnabled(bool enabled) { m_kvmEnabled = enabled; }
     void SetAudioEnabled(bool enabled) { m_audioEnabled.store(enabled); m_audioSender.SetEnabled(enabled); }
     bool IsAudioEnabled() const { return m_audioEnabled.load(); }
+    void SetAudioCompression(bool enabled) { m_audioCompression.store(enabled); m_audioSender.SetCompressionEnabled(enabled); }
+    bool IsAudioCompression() const { return m_audioCompression.load(); }
     size_t SendFiles(const std::vector<std::wstring>& paths) { return m_fileTransfer.QueuePaths(paths); }
     void CancelFileTransfer() { m_fileTransfer.CancelCurrent(); }
     std::vector<FileTransferHistoryItem> GetFileTransferHistory() const { return m_fileTransfer.GetHistory(); }
@@ -215,6 +225,7 @@ private:
     std::atomic<bool> m_clipboardEnabled{true};
     std::atomic<bool> m_kvmEnabled{true};
     std::atomic<bool> m_audioEnabled{true};
+    std::atomic<bool> m_audioCompression{true};
     std::atomic<bool> m_allowRemoteConnect{true};
     std::atomic<bool> m_remoteListenerStop{false};
     std::atomic<bool> m_createdVirtualDisplays{false};
@@ -235,6 +246,13 @@ private:
     ClipboardSync m_clipboard;
     FileTransfer m_fileTransfer;
     AudioSender m_audioSender;
+
+    mutable std::mutex m_cryptoMutex;
+    std::shared_ptr<SessionCrypto> m_sessionCrypto;
+    std::mutex m_fecMutex;
+    AdaptiveFecController m_adaptiveFec;
+    std::atomic<uint8_t> m_fecLevel{static_cast<uint8_t>(FecRedundancyLevel::Normal)};
+    std::atomic<uint64_t> m_fileQosLimitBps{0};
 
     mutable std::mutex m_workersMutex;
     std::vector<std::unique_ptr<StreamWorker>> m_workers;

@@ -190,6 +190,21 @@ bool RsRecoverData(uint8_t dataK,
 
 } // namespace detail
 
+uint8_t ComputeDynamicFecParity(uint8_t dataK, bool isKeyframe, FecRedundancyLevel level) {
+    switch (level) {
+    case FecRedundancyLevel::Minimal:
+        if (isKeyframe) return 1;
+        return (dataK >= 8) ? 1 : 0;
+    case FecRedundancyLevel::High:
+        if (isKeyframe) return (dataK >= 4) ? 4 : 3;
+        return (dataK >= 6) ? 3 : 2;
+    case FecRedundancyLevel::Normal:
+    default:
+        if (isKeyframe) return (dataK >= 5) ? 3 : 2;
+        return (dataK >= 4) ? 2 : 1;
+    }
+}
+
 bool UdpVideoFecSender::BuildPackets(uint32_t monitorIndex,
                                      uint64_t frameIndex,
                                      bool isKeyframe,
@@ -197,7 +212,8 @@ bool UdpVideoFecSender::BuildPackets(uint32_t monitorIndex,
                                      const uint8_t* videoBytes,
                                      size_t videoSize,
                                      std::vector<std::vector<uint8_t>>& outPackets,
-                                     size_t* outParityCount) {
+                                     size_t* outParityCount,
+                                     FecRedundancyLevel fecLevel) {
     outPackets.clear();
     if (outParityCount) *outParityCount = 0;
     if (videoSize > 0 && !videoBytes) return false;
@@ -218,15 +234,7 @@ bool UdpVideoFecSender::BuildPackets(uint32_t monitorIndex,
     for (size_t g = 0; g < groupCount; ++g) {
         const size_t firstShard = g * kDefaultGroupDataShards;
         const uint8_t dataK = static_cast<uint8_t>(std::min(kDefaultGroupDataShards, totalShards - firstShard));
-        // Robust FEC sizing:
-        // - Keyframe blocks always get >= 2 parity shards (3 for large blocks)
-        // - Delta/P blocks get 1 parity for tiny 1-3 shard packets, 2 for medium/large blocks
-        uint8_t parM = 0;
-        if (isKeyframe) {
-            parM = (dataK >= 5) ? 3 : 2;
-        } else {
-            parM = (dataK >= 4) ? 2 : 1;
-        }
+        const uint8_t parM = ComputeDynamicFecParity(dataK, isKeyframe, fecLevel);
 
         const size_t stride = ComputeGroupStride(static_cast<uint32_t>(totalBytes), static_cast<uint16_t>(g), dataK);
         std::array<std::vector<uint8_t>, kDefaultGroupDataShards> dataStorage{};

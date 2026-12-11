@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "../driver/DriverProtocol.h"
+#include "Protocol.h"
 
 namespace s2p {
 
@@ -185,6 +186,76 @@ inline VirtualDisplaySelectionResult SelectVirtualDisplayCandidates(
     }
 
     return res;
+}
+
+struct ScaledMonitorBox {
+    uint32_t monitorIndex = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    bool isPrimary = false;
+    bool isSelected = false;
+};
+
+inline std::vector<ScaledMonitorBox> ComputeMonitorDiagramLayout(
+    const std::vector<MonitorDesc>& monitors,
+    float canvasX,
+    float canvasY,
+    float canvasW,
+    float canvasH,
+    float padding = 10.0f,
+    uint32_t selectedMask = 0xFFFFFFFFu) {
+    std::vector<ScaledMonitorBox> out;
+    if (monitors.empty()) return out;
+
+    const float availW = std::max(1.0f, canvasW - 2.0f * padding);
+    const float availH = std::max(1.0f, canvasH - 2.0f * padding);
+
+    int32_t minX = 0x7FFFFFFF, minY = 0x7FFFFFFF;
+    int32_t maxX = -0x7FFFFFFF, maxY = -0x7FFFFFFF;
+    struct RawBox { int32_t l, t, w, h; uint32_t idx; bool primary; bool selected; };
+    std::vector<RawBox> raws;
+    raws.reserve(monitors.size());
+
+    for (size_t i = 0; i < monitors.size(); ++i) {
+        const auto& m = monitors[i];
+        int32_t w = (m.right > m.left) ? (m.right - m.left) : static_cast<int32_t>(m.width > 0 ? m.width : 1920u);
+        int32_t h = (m.bottom > m.top) ? (m.bottom - m.top) : static_cast<int32_t>(m.height > 0 ? m.height : 1080u);
+        int32_t l = m.left;
+        int32_t t = m.top;
+        int32_t r = l + w;
+        int32_t b = t + h;
+        minX = std::min(minX, l);
+        minY = std::min(minY, t);
+        maxX = std::max(maxX, r);
+        maxY = std::max(maxY, b);
+        const uint32_t bitIdx = (m.index < 32u) ? m.index : static_cast<uint32_t>(i);
+        const bool sel = (selectedMask == 0xFFFFFFFFu) || ((selectedMask & (1u << bitIdx)) != 0);
+        raws.push_back({ l, t, w, h, m.index, m.isPrimary != 0, sel });
+    }
+
+    const float totalW = static_cast<float>(std::max<int32_t>(1, maxX - minX));
+    const float totalH = static_cast<float>(std::max<int32_t>(1, maxY - minY));
+    const float scale = std::min(availW / totalW, availH / totalH);
+    const float scaledW = totalW * scale;
+    const float scaledH = totalH * scale;
+    const float originX = canvasX + padding + (availW - scaledW) * 0.5f;
+    const float originY = canvasY + padding + (availH - scaledH) * 0.5f;
+
+    out.reserve(raws.size());
+    for (const auto& r : raws) {
+        ScaledMonitorBox box;
+        box.monitorIndex = r.idx;
+        box.x = originX + static_cast<float>(r.l - minX) * scale;
+        box.y = originY + static_cast<float>(r.t - minY) * scale;
+        box.w = std::max(4.0f, static_cast<float>(r.w) * scale);
+        box.h = std::max(4.0f, static_cast<float>(r.h) * scale);
+        box.isPrimary = r.primary;
+        box.isSelected = r.selected;
+        out.push_back(box);
+    }
+    return out;
 }
 
 } // namespace s2p

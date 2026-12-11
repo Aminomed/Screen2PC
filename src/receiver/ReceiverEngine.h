@@ -23,6 +23,7 @@
 #include "../common/Hotkeys.h"
 #include "../common/NetworkQuality.h"
 #include "../common/WakeOnLan.h"
+#include "../common/LanCrypto.h"
 
 #include <functional>
 
@@ -67,6 +68,10 @@ struct ReceiverStatus {
     bool running = false;
     bool sessionActive = false;
     bool hasHiddenStreams = false;
+    bool encrypted = false;
+    std::wstring encryptionLabel;
+    uint8_t fecLevel = 1;
+    uint64_t fileQosLimitBps = 0;
     std::wstring senderName;
     std::string senderIp;
     AppVersionTuple senderVersion{};
@@ -132,9 +137,14 @@ public:
     void DisconnectSession();
     void RefreshLocalMonitorInfo();
     void SetStartFullscreen(bool fs) { m_startFullscreen = fs; }
+    void SetEncryptionEnabled(bool enabled) { m_encryptionEnabled.store(enabled, std::memory_order_relaxed); }
+    bool IsEncryptionEnabled() const { return m_encryptionEnabled.load(std::memory_order_relaxed); }
     void SetClipboardEnabled(bool enabled) { m_clipboardEnabled = enabled; m_clipboard.SetEnabled(enabled); }
     void SetKvmEnabled(bool enabled) { m_kvmEnabled = enabled; }
     bool IsKvmEnabled() const { return m_kvmEnabled.load(); }
+    void SetKvmKeyboardMode(KvmKeyboardMode mode);
+    KvmKeyboardMode GetKvmKeyboardMode() const { return static_cast<KvmKeyboardMode>(m_kvmKeyboardMode.load(std::memory_order_relaxed)); }
+    void ForcePanicReleaseAll();
     void SetStreamHudEnabled(bool enabled);
     bool IsStreamHudEnabled() const { return m_streamHudEnabled.load(); }
     void SetHudAutoHide(bool autoHide);
@@ -177,6 +187,12 @@ private:
     void SendClipboardData(uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data);
     void SendKvmMouse(const KvmMouseEvent& ev);
     void SendKvmKey(const KvmKeyEvent& ev);
+    void SendNetworkFeedback(uint32_t monitorIndex,
+                             uint8_t qualityLevel,
+                             double jitterMs,
+                             uint32_t fecRecoveredDelta,
+                             uint32_t fecDroppedDelta,
+                             double streamMbps);
     void SendHudStreamControl(CodecType codec,
                               uint32_t targetFps,
                               uint8_t profileId = 0,
@@ -219,8 +235,10 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_sessionStop{false};
     std::atomic<bool> m_startFullscreen{true};
+    std::atomic<bool> m_encryptionEnabled{true};
     std::atomic<bool> m_clipboardEnabled{true};
     std::atomic<bool> m_kvmEnabled{true};
+    std::atomic<uint8_t> m_kvmKeyboardMode{static_cast<uint8_t>(KvmKeyboardMode::ScancodeLaptop)};
     std::atomic<bool> m_streamHudEnabled{true};
     std::atomic<bool> m_hudAutoHide{false};
     std::atomic<bool> m_smoothVSync{false};
@@ -265,6 +283,11 @@ private:
 
     std::mutex m_ctrlSendMutex;
     TcpSocket m_activeCtrlSock;
+
+    mutable std::mutex m_cryptoMutex;
+    std::shared_ptr<SessionCrypto> m_sessionCrypto;
+    std::atomic<uint8_t> m_fecLevel{static_cast<uint8_t>(FecRedundancyLevel::Normal)};
+    std::atomic<uint64_t> m_fileQosLimitBps{0};
 
     ClipboardSync m_clipboard;
     AudioReceiver m_audioReceiver;

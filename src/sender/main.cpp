@@ -32,6 +32,7 @@
 #include "../common/BitratePresets.h"
 #include "../common/D2DUi.h"
 #include "../common/DesktopProfiles.h"
+#include "../common/DiagnosticBundle.h"
 #include "../common/Hotkeys.h"
 #include "../common/Lang.h"
 #include "../common/Logger.h"
@@ -71,6 +72,7 @@ constexpr UINT WM_APP_HUD_SYNC       = WM_APP + 9;
 constexpr UINT_PTR TIMER_TELEMETRY    = 1;
 constexpr UINT_PTR TIMER_TRAY_RETRY   = 2;
 constexpr UINT_PTR TIMER_UPDATE_CHECK = 3;
+constexpr UINT_PTR TIMER_BATTERY      = 4;
 
 constexpr int HOTKEY_ID_KVM     = 1001;
 constexpr int HOTKEY_ID_CONNECT = 1002;
@@ -117,6 +119,9 @@ constexpr int ID_DROP_LANG          = 202;
 constexpr int ID_TOG_AUTOSTART      = 203;
 constexpr int ID_TOG_AUTOUPDATE     = 204;
 constexpr int ID_BTN_UPDATE         = 205;
+constexpr int ID_TOG_ENCRYPT        = 206;
+constexpr int ID_TOG_AUDIOCOMP      = 207;
+constexpr int ID_TOG_AUTOBAT        = 208;
 constexpr int ID_HOTKEY_ROW_BASE    = 210; // 210..212
 constexpr int ID_BTN_HK_RESET       = 213;
 
@@ -124,6 +129,7 @@ constexpr int ID_BTN_OPEN_LOGDIR    = 220;
 constexpr int ID_BTN_OPEN_LOG       = 221;
 constexpr int ID_BTN_COPY_LOG       = 222;
 constexpr int ID_BTN_FIREWALL       = 223;
+constexpr int ID_BTN_DIAG_ZIP       = 224;
 
 constexpr int ID_MODAL_BACKDROP     = 300;
 constexpr int ID_MODAL_CLOSE        = 301;
@@ -150,6 +156,7 @@ constexpr int IDM_EXIT              = 2003;
 constexpr int IDM_CHECK_UPDATE      = 2004;
 constexpr int IDM_OPEN_LOG          = 2005;
 constexpr int IDM_OPEN_LOGDIR       = 2006;
+constexpr int IDM_PROFILE_BASE      = 2010; // 2011..2013
 
 constexpr float kDefaultWinW = 940.0f;
 constexpr float kDefaultWinH = 650.0f;
@@ -229,6 +236,10 @@ bool g_autoReconnect = true;
 bool g_allowRemote = true;
 bool g_autoUpdate = true;
 bool g_autostart = false;
+bool g_encryptionEnabled = true;
+bool g_audioCompression = true;
+bool g_autoBatteryProfile = true;
+s2p::BatteryProfileSwitcher g_batterySwitcher;
 
 std::wstring g_ipText;
 int g_selectedPeerIdx = -1;
@@ -397,16 +408,18 @@ std::wstring FormatBytesHuman(uint64_t bytes) {
 }
 
 s2p::CodecType CodecFromIdx(int idx) {
-    if (idx == 1) return s2p::CodecType::HEVC;
-    if (idx == 2) return s2p::CodecType::DeltaLossless;
-    if (idx == 3) return s2p::CodecType::HEVC10;
-    return s2p::CodecType::H264;
+    if (idx == 1) return s2p::CodecType::H264;
+    if (idx == 2) return s2p::CodecType::HEVC;
+    if (idx == 3) return s2p::CodecType::DeltaLossless;
+    if (idx == 4) return s2p::CodecType::HEVC10;
+    return s2p::CodecType::Auto;
 }
 
 int IdxFromCodec(s2p::CodecType c) {
-    if (c == s2p::CodecType::HEVC) return 1;
-    if (c == s2p::CodecType::DeltaLossless) return 2;
-    if (c == s2p::CodecType::HEVC10) return 3;
+    if (c == s2p::CodecType::H264) return 1;
+    if (c == s2p::CodecType::HEVC) return 2;
+    if (c == s2p::CodecType::DeltaLossless) return 3;
+    if (c == s2p::CodecType::HEVC10) return 4;
     return 0;
 }
 
@@ -727,6 +740,8 @@ void StartConnectAttempt(const std::wstring& targetIpW, bool manualAction) {
     else cfg.mode = s2p::DisplayMode::ExtendAll;
 
     ReadStreamSettings(cfg.codec, cfg.bitrateMbps, cfg.targetFps);
+    cfg.encryptionEnabled = g_encryptionEnabled;
+    cfg.audioCompression = g_audioCompression;
 
     SaveSetting(L"ModeIdx", g_modeIdx);
     SaveSetting(L"StreamAdvanced", g_streamAdvanced ? 1 : 0);
@@ -780,6 +795,8 @@ void SwitchDisplayModeWhileConnected() {
     else if (g_modeIdx == 3) cfg.mode = s2p::DisplayMode::MirrorPrimary;
     else cfg.mode = s2p::DisplayMode::ExtendAll;
     ReadStreamSettings(cfg.codec, cfg.bitrateMbps, cfg.targetFps);
+    cfg.encryptionEnabled = g_encryptionEnabled;
+    cfg.audioCompression = g_audioCompression;
 
     InvalidateRect(g_hwnd, nullptr, FALSE);
 
@@ -905,6 +922,80 @@ void ApplyDesktopProfileUi(s2p::DesktopProfileId id) {
               s2p::DesktopProfileShortLabel(id, s2p::lang::IsEnglish()));
 }
 
+s2p::BatteryProfileSnapshot BuildCurrentBatterySnapshot() {
+    s2p::BatteryProfileSnapshot snap{};
+    snap.profileId = static_cast<uint8_t>(g_activeProfile);
+    s2p::CodecType c{};
+    uint32_t br = 0, fps = 0;
+    ReadStreamSettings(c, br, fps);
+    snap.codec = static_cast<uint8_t>(c);
+    snap.bitrateMbps = br;
+    snap.targetFps = fps;
+    snap.streamAdvanced = g_streamAdvanced;
+    snap.displayMode = static_cast<uint8_t>(std::clamp(g_modeIdx, 0, 3));
+    snap.audioEnabled = g_audioEnabled;
+    snap.dimLaptop = g_dimSurface;
+    return snap;
+}
+
+void ApplyBatteryAcRestoreUi(const s2p::BatteryProfileSnapshot& snap) {
+    g_activeProfile = static_cast<s2p::DesktopProfileId>(std::clamp<int>(snap.profileId, 0, 3));
+    g_codecIdx = IdxFromCodec(static_cast<s2p::CodecType>(snap.codec));
+    g_streamAdvanced = snap.streamAdvanced;
+    g_brIdx = s2p::FindBitratePresetIndex(snap.bitrateMbps);
+    g_fpsIdx = s2p::FindFpsPresetIndex(snap.targetFps);
+    g_audioEnabled = snap.audioEnabled;
+    g_dimSurface = snap.dimLaptop;
+    g_dimSuppressAuto = false;
+
+    SaveSetting(L"ActiveProfile", static_cast<int>(g_activeProfile));
+    SaveSetting(L"CodecIdx", g_codecIdx);
+    SaveSetting(L"StreamAdvanced", g_streamAdvanced ? 1 : 0);
+    SaveSetting(L"BitrateMbps", static_cast<int>(snap.bitrateMbps));
+    SaveSetting(L"BitrateIdx", g_brIdx);
+    SaveSetting(L"FpsSetting", static_cast<int>(snap.targetFps));
+    SaveSetting(L"FpsIdx", g_fpsIdx);
+    SaveSetting(L"AudioEnabled", g_audioEnabled ? 1 : 0);
+    SaveSetting(L"DimSurfaceOnExternal", g_dimSurface ? 1 : 0);
+
+    const int prevMode = std::clamp<int>(snap.displayMode, 0, 3);
+    if (g_engine) {
+        g_engine->SetAudioEnabled(g_audioEnabled);
+        if (g_modeIdx != prevMode) {
+            g_modeIdx = prevMode;
+            SaveSetting(L"ModeIdx", g_modeIdx);
+            if (g_engine->IsConnected()) {
+                SwitchDisplayModeWhileConnected();
+            }
+        } else {
+            ApplyLiveStreamReconfigureIfConnected();
+        }
+        SyncSurfacePowerAndDim(g_engine->GetStatus());
+    } else {
+        g_modeIdx = prevMode;
+        SaveSetting(L"ModeIdx", g_modeIdx);
+    }
+    ShowToast(Tr(L"Netzteil erkannt: Vorheriges Profil wiederhergestellt",
+                 L"AC power detected: Previous profile restored"));
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+void CheckBatteryProfileSwitch(HWND hwnd) {
+    if (g_closing.load()) return;
+    const bool onBattery = s2p::QuerySystemOnBattery();
+    const s2p::BatteryProfileSnapshot current = BuildCurrentBatterySnapshot();
+    s2p::BatteryProfileSnapshot restore{};
+    const auto action = g_batterySwitcher.Evaluate(g_autoBatteryProfile, onBattery, current, restore);
+    if (action == s2p::BatterySwitchAction::EnterBatteryProfile) {
+        ApplyDesktopProfileUi(s2p::DesktopProfileId::BatteryMobile);
+        ShowToast(Tr(L"Akkubetrieb erkannt: Profil Akku/Mobil aktiviert",
+                     L"Battery power detected: Battery/Mobile profile active"));
+        if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    } else if (action == s2p::BatterySwitchAction::RestoreAcProfile) {
+        ApplyBatteryAcRestoreUi(restore);
+    }
+}
+
 void SendWolForCurrentOrFirstPc() {
     if (!g_engine) return;
     auto list = g_engine->GetTrustedPcs();
@@ -969,6 +1060,19 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, IDM_SHOW, Tr(L"Fenster öffnen", L"Open Window"));
     AppendMenuW(menu, MF_STRING, IDM_TOGGLE,
                 (g_engine && g_engine->IsConnected()) ? Tr(L"Trennen", L"Disconnect") : Tr(L"Verbinden", L"Connect"));
+
+    const bool en = s2p::lang::IsEnglish();
+    HMENU profMenu = CreatePopupMenu();
+    const s2p::DesktopProfileId profIds[3] = {
+        s2p::DesktopProfileId::WorkText, s2p::DesktopProfileId::VideoCinema, s2p::DesktopProfileId::BatteryMobile
+    };
+    for (auto pid : profIds) {
+        const UINT flags = MF_STRING | ((g_activeProfile == pid) ? MF_CHECKED : MF_UNCHECKED);
+        AppendMenuW(profMenu, flags, static_cast<UINT_PTR>(IDM_PROFILE_BASE + static_cast<int>(pid)),
+                    s2p::DesktopProfileShortLabel(pid, en));
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(profMenu), Tr(L"Profil", L"Profile"));
+
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log öffnen", L"Open Diagnostic Log"));
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner öffnen", L"Open Log Folder"));
     const bool updAvail = g_pendingUpdate.valid && g_pendingUpdate.updateAvailable;
@@ -1226,6 +1330,7 @@ void CancelActivePinPrompt() {
 std::vector<std::wstring> GetCodecOptions() {
     const bool en = s2p::lang::IsEnglish();
     return {
+        en ? L"Auto-Hybrid (GPU <-> Lossless)" : L"Auto-Hybrid (GPU <-> Kristallklar)",
         en ? L"H.264 (AMF Direct)" : L"H.264 (AMF Direct)",
         en ? L"HEVC / H.265 (Crisp · Recommended)" : L"HEVC / H.265 (Scharf · Empfohlen)",
         en ? L"Delta Lossless (QOI · Crisp Text)" : L"Delta Lossless (QOI · Kristallklar)",
@@ -1357,7 +1462,18 @@ void RenderSenderUi(HWND hwnd, HDC targetDc) {
     if (g_activeTab == 0) {
         // ==================== TAB 0: DASHBOARD ====================
         g_ui.DrawTextBox(g_surface, Tr(L"Dashboard & Schnellsteuerung", L"Dashboard & Quick Control"),
-                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+                         D2D1::RectF(left, y, left + cw - 150.0f, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        if (st.connected && st.encrypted) {
+            g_ui.DrawPillBadge(g_surface,
+                               D2D1::RectF(left + cw - 138.0f, y + 1.0f, left + cw, y + 25.0f),
+                               st.encryptionLabel.empty() ? L"AES-256-GCM" : st.encryptionLabel,
+                               pal.success, D2D1::ColorF(pal.success.r, pal.success.g, pal.success.b, 0.16f), true);
+        } else if (!g_encryptionEnabled) {
+            g_ui.DrawPillBadge(g_surface,
+                               D2D1::RectF(left + cw - 138.0f, y + 1.0f, left + cw, y + 25.0f),
+                               Tr(L"Unverschlüsselt", L"Unencrypted"),
+                               pal.warning, D2D1::ColorF(pal.warning.r, pal.warning.g, pal.warning.b, 0.16f), false);
+        }
         y += 32.0f;
 
         // 1-Click Desktop Profiles Bar
@@ -1845,6 +1961,35 @@ void RenderSenderUi(HWND hwnd, HDC targetDc) {
             y += 198.0f;
         }
 
+        // Card: Sicherheit, Audio & Akku-Automatik (v2.1)
+        {
+            D2D1_RECT_F secRc{ left, y, left + cw, y + 158.0f };
+            g_ui.DrawCard(g_surface, secRc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Sicherheit, Audio & Akku-Automatik", L"Security, Audio & Battery Automation"),
+                             D2D1::RectF(secRc.left + 14.0f, secRc.top + 10.0f, secRc.right - 14.0f, secRc.top + 32.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+
+            float ty = secRc.top + 40.0f;
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_ENCRYPT,
+                                  D2D1::RectF(secRc.left + 12.0f, ty, secRc.right - 12.0f, ty + 36.0f),
+                                  Tr(L"LAN-Verschlüsselung (ECDH + AES-256-GCM)", L"LAN Encryption (ECDH + AES-256-GCM)"),
+                                  Tr(L"Schützt Video, Audio, KVM & Dateien (ab nächster Verbindung)", L"Protects video, audio, KVM & files (next connection)"),
+                                  g_encryptionEnabled);
+            ty += 38.0f;
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUDIOCOMP,
+                                  D2D1::RectF(secRc.left + 12.0f, ty, secRc.right - 12.0f, ty + 36.0f),
+                                  Tr(L"Audio-Kompression (4-Bit IMA-ADPCM)", L"Audio Compression (4-Bit IMA-ADPCM)"),
+                                  Tr(L"Spart ~74% WLAN-Bandbreite ohne spürbare Latenz", L"Saves ~74% Wi-Fi bandwidth without extra latency"),
+                                  g_audioCompression);
+            ty += 38.0f;
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUTOBAT,
+                                  D2D1::RectF(secRc.left + 12.0f, ty, secRc.right - 12.0f, ty + 36.0f),
+                                  Tr(L"Akku-Automatik (Bei Akkubetrieb auf Akku/Mobil wechseln)", L"Auto Battery Profile (Switch to Battery/Mobile on DC)"),
+                                  Tr(L"Stellt bei Netzanschluss vorheriges Profil wieder her", L"Restores previous profile when plugged back into AC"),
+                                  g_autoBatteryProfile);
+            y += 170.0f;
+        }
+
         // Card: Interactive Hotkeys
         {
             D2D1_RECT_F hkRc{ left, y, left + cw, y + 196.0f };
@@ -1888,36 +2033,45 @@ void RenderSenderUi(HWND hwnd, HDC targetDc) {
         y += 34.0f;
 
         {
-            D2D1_RECT_F dc{ left, y, left + cw, y + 114.0f };
+            D2D1_RECT_F dc{ left, y, left + cw, y + 124.0f };
             g_ui.DrawCard(g_surface, dc);
             std::wostringstream summary;
             summary << L"Version: v" << s2p::FormatAppVersion(s2p::CurrentAppVersion())
                     << L"  |  " << (st.driverActive ? Tr(L"Virtual Display Treiber aktiv", L"VDD Active") : Tr(L"Virtual Display Treiber inaktiv", L"VDD Inactive"))
+                    << L"  |  " << (st.encrypted ? (st.encryptionLabel.empty() ? L"AES-256-GCM" : st.encryptionLabel)
+                                                 : (g_encryptionEnabled ? Tr(L"TLS/GCM bereit", L"AES-GCM ready") : Tr(L"Unverschlüsselt", L"Unencrypted")))
                     << L"\r\nStatus: " << st.stateText;
             if (!st.streams.empty()) {
                 const auto& s0 = st.streams[0];
                 summary << L"\r\nStream #0: " << s0.width << L"×" << s0.height << L" · " << s0.codecName
                         << L" · " << std::fixed << std::setprecision(1) << s0.fps << L" FPS · Enc "
-                        << s0.avgEncodeMs << L" ms · Send " << s0.avgSendMs << L" ms · Jitter " << s0.networkJitterMs << L" ms";
+                        << s0.avgEncodeMs << L" ms · Jitter " << s0.networkJitterMs << L" ms · FEC L"
+                        << static_cast<int>(st.fecLevel);
+                if (st.fileQosLimitBps > 0) {
+                    summary << L" · QoS " << (st.fileQosLimitBps / (1024ull * 1024ull)) << L" MB/s";
+                }
             }
             g_ui.DrawTextBox(g_surface, summary.str(),
-                             D2D1::RectF(dc.left + 14.0f, dc.top + 10.0f, dc.right - 14.0f, dc.top + 64.0f),
+                             D2D1::RectF(dc.left + 14.0f, dc.top + 10.0f, dc.right - 14.0f, dc.top + 74.0f),
                              g_surface.FontBody(), pal.textPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
-            const float bw = (cw - 28.0f - 24.0f) * 0.25f;
+            const float bw = (cw - 28.0f - 32.0f) * 0.2f;
             float bx = dc.left + 14.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOGDIR, D2D1::RectF(bx, dc.top + 70.0f, bx + bw, dc.top + 102.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOGDIR, D2D1::RectF(bx, dc.top + 80.0f, bx + bw, dc.top + 112.0f),
                             Tr(L"Log-Ordner", L"Log Folder"), s2p::d2d::ButtonKind::Secondary, true, s2p::d2d::IconKind::Folder);
             bx += bw + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOG, D2D1::RectF(bx, dc.top + 70.0f, bx + bw, dc.top + 102.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOG, D2D1::RectF(bx, dc.top + 80.0f, bx + bw, dc.top + 112.0f),
                             Tr(L"Log öffnen", L"Open Log"), s2p::d2d::ButtonKind::Secondary);
             bx += bw + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_COPY_LOG, D2D1::RectF(bx, dc.top + 70.0f, bx + bw, dc.top + 102.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_COPY_LOG, D2D1::RectF(bx, dc.top + 80.0f, bx + bw, dc.top + 112.0f),
                             Tr(L"Log kopieren", L"Copy Log"), s2p::d2d::ButtonKind::Secondary);
             bx += bw + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, dc.top + 70.0f, dc.right - 14.0f, dc.top + 102.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_DIAG_ZIP, D2D1::RectF(bx, dc.top + 80.0f, bx + bw, dc.top + 112.0f),
+                            Tr(L"Diagnose-ZIP", L"Export ZIP"), s2p::d2d::ButtonKind::AccentSoft, true, s2p::d2d::IconKind::Download);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, dc.top + 80.0f, dc.right - 14.0f, dc.top + 112.0f),
                             Tr(L"Firewall UDP", L"Firewall UDP"), s2p::d2d::ButtonKind::Secondary);
-            y += 126.0f;
+            y += 136.0f;
         }
 
         {
@@ -2039,7 +2193,7 @@ void HandleUiClick(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
                 SaveLastIp(g_ipText);
             }
         } else if (res.dropdownId == ID_DROP_CODEC) {
-            g_codecIdx = std::clamp(idx, 0, 3);
+            g_codecIdx = std::clamp(idx, 0, 4);
             g_activeProfile = s2p::DesktopProfileId::Custom;
             SaveSetting(L"ActiveProfile", 0);
             ApplyLiveStreamReconfigureIfConnected();
@@ -2306,6 +2460,54 @@ void HandleUiClick(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
         ShowToast(Tr(L"Firewall-Prüfung (UDP 48218) gestartet", L"Firewall rule check (UDP 48218) started"));
         break;
 
+    case ID_TOG_ENCRYPT:
+        g_encryptionEnabled = !g_encryptionEnabled;
+        SaveSetting(L"EncryptionEnabled", g_encryptionEnabled ? 1 : 0);
+        ShowToast(Tr(L"LAN-Verschlüsselung ab nächster Verbindung aktiv",
+                     L"LAN encryption takes effect on next connection"));
+        break;
+    case ID_TOG_AUDIOCOMP:
+        g_audioCompression = !g_audioCompression;
+        SaveSetting(L"AudioCompression", g_audioCompression ? 1 : 0);
+        if (g_engine) g_engine->SetAudioCompression(g_audioCompression);
+        break;
+    case ID_TOG_AUTOBAT:
+        g_autoBatteryProfile = !g_autoBatteryProfile;
+        SaveSetting(L"AutoBatteryProfile", g_autoBatteryProfile ? 1 : 0);
+        CheckBatteryProfileSwitch(hwnd);
+        break;
+    case ID_BTN_DIAG_ZIP: {
+        std::wostringstream rep;
+        rep << L"Role: Sender (Laptop)\r\nVersion: " << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"\r\n";
+        int batPct = -1;
+        const bool onBat = s2p::QuerySystemOnBattery(&batPct);
+        rep << L"Power: " << (onBat ? L"Battery" : L"AC") << L" (" << batPct << L"%)\r\n";
+        rep << L"EncryptionEnabled: " << (g_encryptionEnabled ? 1 : 0)
+            << L" | AudioCompression: " << (g_audioCompression ? 1 : 0)
+            << L" | AutoBattery: " << (g_autoBatteryProfile ? 1 : 0) << L"\r\n";
+        if (g_engine) {
+            const auto st = g_engine->GetStatus();
+            rep << L"State: " << st.stateText << L" | Connected: " << (st.connected ? 1 : 0)
+                << L" | Encrypted: " << (st.encrypted ? 1 : 0)
+                << L" | FEC Level: " << static_cast<int>(st.fecLevel)
+                << L" | QoS Limit: " << st.fileQosLimitBps << L" B/s\r\n";
+            for (const auto& s : st.streams) {
+                rep << L"Stream #" << s.index << L": " << s.width << L"x" << s.height
+                    << L" | " << s.codecName << L" | " << s.fps << L" FPS | Enc "
+                    << s.avgEncodeMs << L" ms | Jitter " << s.networkJitterMs << L" ms\r\n";
+            }
+        }
+        std::wstring zipPath;
+        if (s2p::ExportDiagnosticBundle(L"Sender", GetIniPath(), rep.str(), zipPath)) {
+            std::wstring arg = L"/select,\"" + zipPath + L"\"";
+            ShellExecuteW(hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            ShowToast(Tr(L"Diagnose-ZIP erstellt", L"Diagnostic ZIP exported"));
+        } else {
+            ShowToast(Tr(L"Diagnose-ZIP fehlgeschlagen", L"Failed to export diagnostic ZIP"), true);
+        }
+        break;
+    }
+
     case ID_MODAL_BACKDROP:
     case ID_MODAL_CLOSE:
         g_trustedModalOpen = false;
@@ -2454,7 +2656,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_modeIdx = std::clamp(LoadSetting(L"ModeIdx", 0), 0, 3);
         g_streamAdvanced = (LoadSetting(L"StreamAdvanced", 0) != 0);
-        g_codecIdx = std::clamp(LoadSetting(L"CodecIdx", 0), 0, 3);
+        g_codecIdx = std::clamp(LoadSetting(L"CodecIdx", 0), 0, 4);
         g_brIdx = s2p::ResolveSavedBitratePresetIndex(LoadSetting(L"BitrateMbps", -1), LoadSetting(L"BitrateIdx", -1));
         int savedFps = LoadSetting(L"FpsSetting", -1);
         g_fpsIdx = (savedFps >= 0) ? s2p::FindFpsPresetIndex(static_cast<uint32_t>(savedFps))
@@ -2469,6 +2671,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_autoReconnect = (LoadSetting(L"AutoReconnect", 1) != 0);
         g_allowRemote = (LoadSetting(L"AllowRemoteConnect", 1) != 0);
         g_autoUpdate = (LoadSetting(L"AutoUpdateCheck", 1) != 0);
+        g_encryptionEnabled = (LoadSetting(L"EncryptionEnabled", 1) != 0);
+        g_audioCompression = (LoadSetting(L"AudioCompression", 1) != 0);
+        g_autoBatteryProfile = (LoadSetting(L"AutoBatteryProfile", 1) != 0);
         g_skippedUpdateTag = TrimWide(LoadSettingStr(L"SkippedUpdateTag"));
         g_autostart = s2p::IsAutostartEnabled(s2p::kAutostartSenderValueName);
         g_hotkeys = s2p::LoadSenderHotkeys(GetIniPath());
@@ -2477,6 +2682,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_engine->SetKvmEnabled(g_kvmEnabled);
             g_engine->SetClipboardEnabled(g_clipboardEnabled);
             g_engine->SetAudioEnabled(g_audioEnabled);
+            g_engine->SetAudioCompression(g_audioCompression);
             g_engine->SetAllowRemoteConnect(g_allowRemote);
         }
 
@@ -2484,6 +2690,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ApplySenderHotkeys(hwnd);
         DragAcceptFiles(hwnd, TRUE);
         SetTimer(hwnd, TIMER_TELEMETRY, 300, nullptr);
+        SetTimer(hwnd, TIMER_BATTERY, 1500, nullptr);
+        CheckBatteryProfileSwitch(hwnd);
         if (!AddTrayIcon(hwnd)) {
             g_trayRetryCount = 0;
             SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, nullptr);
@@ -2614,8 +2822,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMPOWERSTATUSCHANGE) {
+            CheckBatteryProfileSwitch(hwnd);
+        }
+        return TRUE;
+
     case WM_TIMER:
         s2p::Logger::Instance().TouchUiHeartbeat();
+        if (wp == TIMER_BATTERY) {
+            CheckBatteryProfileSwitch(hwnd);
+            return 0;
+        }
         if (wp == TIMER_TRAY_RETRY) {
             ++g_trayRetryCount;
             if (AddTrayIcon(hwnd) || g_trayRetryCount >= 60) {
@@ -2767,8 +2985,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_activeProfile = static_cast<s2p::DesktopProfileId>(hmsg->profileId);
                 SaveSetting(L"ActiveProfile", static_cast<int>(hmsg->profileId));
             }
-            if (hmsg->codec == s2p::CodecType::H264 || hmsg->codec == s2p::CodecType::HEVC ||
-                hmsg->codec == s2p::CodecType::HEVC10 || hmsg->codec == s2p::CodecType::DeltaLossless) {
+            if (hmsg->codec == s2p::CodecType::Auto || hmsg->codec == s2p::CodecType::H264 ||
+                hmsg->codec == s2p::CodecType::HEVC || hmsg->codec == s2p::CodecType::HEVC10 ||
+                hmsg->codec == s2p::CodecType::DeltaLossless) {
                 g_codecIdx = IdxFromCodec(hmsg->codec);
                 SaveSetting(L"CodecIdx", g_codecIdx);
             }
@@ -2909,6 +3128,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int cmd = LOWORD(wp);
         if (cmd == IDM_SHOW) ShowMainWindow(hwnd);
         else if (cmd == IDM_TOGGLE) OnToggleConnect();
+        else if (cmd >= IDM_PROFILE_BASE + 1 && cmd <= IDM_PROFILE_BASE + 3) {
+            ApplyDesktopProfileUi(static_cast<s2p::DesktopProfileId>(cmd - IDM_PROFILE_BASE));
+        }
         else if (cmd == IDM_OPEN_LOG) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         else if (cmd == IDM_OPEN_LOGDIR) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogDirectory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         else if (cmd == IDM_CHECK_UPDATE) {
@@ -2965,6 +3187,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, TIMER_TELEMETRY);
         KillTimer(hwnd, TIMER_TRAY_RETRY);
         KillTimer(hwnd, TIMER_UPDATE_CHECK);
+        KillTimer(hwnd, TIMER_BATTERY);
         UnregisterHotKey(hwnd, HOTKEY_ID_KVM);
         UnregisterHotKey(hwnd, HOTKEY_ID_CONNECT);
         UnregisterHotKey(hwnd, HOTKEY_ID_DIM);

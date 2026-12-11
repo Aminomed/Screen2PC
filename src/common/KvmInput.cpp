@@ -395,14 +395,31 @@ bool KvmInput::InjectMouse(const KvmMouseEvent& ev, const RECT& targetDesktopRec
     return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 
-bool KvmInput::InjectKey(const KvmKeyEvent& ev) {
-    if (ev.vk == 0 && ev.scanCode == 0) return false;
+INPUT KvmInput::BuildKeyInput(const KvmKeyEvent& ev) {
     INPUT in{};
     in.type = INPUT_KEYBOARD;
-    in.ki.wVk = ev.vk;
-    in.ki.wScan = ev.scanCode;
-    in.ki.dwFlags = (ev.isExtended ? KEYEVENTF_EXTENDEDKEY : 0) |
-                    (ev.isDown ? 0 : KEYEVENTF_KEYUP);
+    if ((ev.flags & kKeyFlagUnicodeChar) != 0 && ev.scanCode != 0) {
+        in.ki.wVk = 0;
+        in.ki.wScan = ev.scanCode;
+        in.ki.dwFlags = KEYEVENTF_UNICODE | (ev.isDown ? 0u : KEYEVENTF_KEYUP);
+    } else if ((ev.flags & kKeyFlagUseScancode) != 0 && ev.scanCode != 0) {
+        in.ki.wVk = 0;
+        in.ki.wScan = ev.scanCode;
+        in.ki.dwFlags = KEYEVENTF_SCANCODE |
+                        (ev.isExtended ? KEYEVENTF_EXTENDEDKEY : 0u) |
+                        (ev.isDown ? 0u : KEYEVENTF_KEYUP);
+    } else {
+        in.ki.wVk = ev.vk;
+        in.ki.wScan = ev.scanCode;
+        in.ki.dwFlags = (ev.isExtended ? KEYEVENTF_EXTENDEDKEY : 0u) |
+                        (ev.isDown ? 0u : KEYEVENTF_KEYUP);
+    }
+    return in;
+}
+
+bool KvmInput::InjectKey(const KvmKeyEvent& ev) {
+    if (ev.vk == 0 && ev.scanCode == 0) return false;
+    INPUT in = BuildKeyInput(ev);
     return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 

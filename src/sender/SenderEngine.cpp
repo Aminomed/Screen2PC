@@ -582,8 +582,16 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
     }
     helloReq.senderVersion = CurrentAppVersionTuple();
 
+    EcdhKeyPair ecdh;
+    const bool ecdhOk = cfg.encryptionEnabled && ecdh.Generate();
+    HelloCryptoExt cryptoExt{};
+    ecdh.FillCryptoExt(ecdhOk, cryptoExt);
+    std::vector<uint8_t> helloBuf(sizeof(helloReq) + sizeof(cryptoExt));
+    std::memcpy(helloBuf.data(), &helloReq, sizeof(helloReq));
+    std::memcpy(helloBuf.data() + sizeof(helloReq), &cryptoExt, sizeof(cryptoExt));
+
     Logger::Instance().SetThreadBreadcrumb("Connect", L"Send HelloSender");
-    if (!m_controlSock.SendPacket(MsgType::HelloSender, &helloReq, sizeof(helloReq))) {
+    if (!m_controlSock.SendPacket(MsgType::HelloSender, helloBuf.data(), static_cast<uint32_t>(helloBuf.size()))) {
         Logger::Instance().Error("SND-CONN", L"Handshake senden fehlgeschlagen.");
         abortAndCleanup(L"Verbindung fehlgeschlagen", L"Handshake senden fehlgeschlagen.");
         Logger::Instance().ClearThreadBreadcrumb("Connect");
@@ -747,6 +755,7 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
     std::memcpy(&helloResp, payload.data(), sizeof(helloResp));
     helloResp.pcName[_countof(helloResp.pcName) - 1] = L'\0';
 
+    size_t extOffset = sizeof(HelloReceiverPayload);
     // Persist authenticated PC in sender.ini [TrustedDevices] so it can trigger remote connections later
     {
         std::wstring trustedIniPath;
@@ -756,12 +765,13 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
         }
         uint8_t pcMac[6]{};
         uint8_t pcDevId[16]{};
-        if (payload.size() >= sizeof(HelloReceiverPayload) + sizeof(HelloReceiverIdentityExt)) {
+        if (payload.size() >= extOffset + sizeof(HelloReceiverIdentityExt)) {
             HelloReceiverIdentityExt ext{};
-            std::memcpy(&ext, payload.data() + sizeof(HelloReceiverPayload), sizeof(ext));
+            std::memcpy(&ext, payload.data() + extOffset, sizeof(ext));
             if (ext.magic == kHelloReceiverExtMagic) {
                 std::memcpy(pcMac, ext.receiverMac, 6);
                 std::memcpy(pcDevId, ext.receiverDeviceId, 16);
+                extOffset += sizeof(HelloReceiverIdentityExt);
             }
         }
         uint8_t arpMac[6]{};
@@ -772,6 +782,34 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
             std::wstring pcNameW = helloResp.pcName[0] ? std::wstring(helloResp.pcName) : Utf8ToWide(cfg.targetIp);
             SaveTrustedDevice(trustedIniPath, pcNameW, pcMac, pcDevId, cfg.targetIp);
         }
+    }
+
+    std::shared_ptr<SessionCrypto> sessionCrypto;
+    if (ecdhOk && payload.size() >= extOffset + sizeof(HelloCryptoExt)) {
+        HelloCryptoExt rxCrypto{};
+        std::memcpy(&rxCrypto, payload.data() + extOffset, sizeof(rxCrypto));
+        if (EcdhKeyPair::IsValidCryptoExt(rxCrypto) && (rxCrypto.flags & 1u) != 0) {
+            sessionCrypto = ecdh.DeriveSessionCrypto(rxCrypto.ecdhPub, rxCrypto.nonce, true);
+            if (!sessionCrypto || !sessionCrypto->IsValid()) {
+                Logger::Instance().Error("SND-CRY", L"ECDH session key derivation failed.");
+                abortAndCleanup(L"Verschluesselung fehlgeschlagen", L"ECDH-Schluesselableitung fehlgeschlagen.");
+                Logger::Instance().ClearThreadBreadcrumb("Connect");
+                return false;
+            }
+        }
+    }
+    const bool linkEncrypted = (sessionCrypto && sessionCrypto->IsValid());
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto = sessionCrypto;
+    }
+    if (linkEncrypted) {
+        m_controlSock.SetCrypto(sessionCrypto, CryptoChannel::ControlTcp, true);
+        Logger::Instance().Info("SND-CRY", L"LAN AES-256-GCM encryption negotiated (ECDH P-256).");
+    } else {
+        Logger::Instance().Info("SND-CRY", cfg.encryptionEnabled
+            ? L"Peer did not enable encryption (running in compatibility mode)."
+            : L"LAN encryption disabled by local setting.");
     }
 
     if (helloResp.monitorCount == 0) {
@@ -814,7 +852,7 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
         uint32_t effFps = ResolveWorkerEffectiveFps(cfg.targetFps, monHz, streamCount);
         AutoBitratePlan brPlan = ResolveStreamBitratePlan(
             cfg.bitrateMbps, captureOutputs[i].width, captureOutputs[i].height,
-            effFps, (cfg.codec == CodecType::HEVC || cfg.codec == CodecType::HEVC10), i, streamCount);
+            effFps, (cfg.codec == CodecType::Auto || cfg.codec == CodecType::HEVC || cfg.codec == CodecType::HEVC10), i, streamCount);
         startReq.streams[i].monitorIndex = targetPcMon;
         startReq.streams[i].width = captureOutputs[i].width;
         startReq.streams[i].height = captureOutputs[i].height;
@@ -854,6 +892,14 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
 
     // Set recv timeout for packet reads after WaitReadable wakes
     m_controlSock.SetTimeouts(2000, 1500);
+
+    {
+        std::lock_guard<std::mutex> fm(m_fecMutex);
+        m_adaptiveFec.Reset();
+    }
+    m_fecLevel.store(static_cast<uint8_t>(FecRedundancyLevel::Normal), std::memory_order_relaxed);
+    m_fileQosLimitBps.store(0, std::memory_order_relaxed);
+    m_fileTransfer.SetMaxSendBytesPerSec(0);
 
     // Spawn per-monitor capture/encode/stream workers
     std::vector<std::unique_ptr<StreamWorker>> newWorkers;
@@ -898,6 +944,16 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
     m_connected = true;
     m_connecting = false;
     m_clipboard.SetEnabled(m_clipboardEnabled.load());
+    m_clipboard.SetFileCopyCallback([this](const std::vector<std::wstring>& paths) {
+        if (m_clipboardEnabled.load() && m_connected.load() && m_fileTransfer.IsConnected()) {
+            m_fileTransfer.QueueClipboardPaths(paths);
+        }
+    });
+    m_fileTransfer.SetClipboardFilesReceivedCallback([this](const std::vector<std::wstring>& localPaths) {
+        if (m_clipboardEnabled.load()) {
+            m_clipboard.ApplyRemoteFiles(localPaths);
+        }
+    });
     m_clipboard.Start([this](uint32_t kind, uint64_t hash64, const std::vector<uint8_t>& data) {
         SendClipboardData(kind, hash64, data);
     });
@@ -905,7 +961,7 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
     {
         TcpSocket fileSock;
         if (fileSock.Connect(cfg.targetIp, kPortFileTransfer, 2000, &m_stop)) {
-            m_fileTransfer.Start(std::move(fileSock));
+            m_fileTransfer.Start(std::move(fileSock), L"", sessionCrypto, true);
         } else {
             Logger::Instance().Warn("FILE-TX", L"Could not connect dedicated file transfer port 48214.");
         }
@@ -917,6 +973,8 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
         m_status.connected = true;
         m_status.remoteAppVersion = helloResp.receiverVersion;
         m_status.usingExternalDisplays = m_usingExternalDisplays.load();
+        m_status.encrypted = linkEncrypted;
+        m_status.encryptionLabel = linkEncrypted ? L"AES-256-GCM" : L"";
         m_status.peerName = helloResp.pcName;
         m_status.peerIp = cfg.targetIp;
         m_status.stateText = L"Verbunden mit " + m_status.peerName + L" (" +
@@ -932,6 +990,9 @@ bool SenderEngine::ConnectInternal(const SenderConfig& cfg, bool preserveVirtual
         m_realtimeUdpThread = std::thread(&SenderEngine::RealtimeUdpLoop, this);
     }
 
+    m_audioCompression.store(cfg.audioCompression);
+    m_audioSender.SetCrypto(sessionCrypto);
+    m_audioSender.SetCompressionEnabled(cfg.audioCompression);
     m_audioSender.SetEnabled(m_audioEnabled.load());
     m_audioSender.Start(cfg.targetIp, kPortAudioUdp);
 
@@ -1211,7 +1272,9 @@ bool SenderEngine::ReconfigureStream(CodecType codec, uint32_t bitrateMbps, uint
         for (auto& w : m_workers) {
             uint32_t effFps = ResolveWorkerEffectiveFps(targetFps, w->refreshHz, streamCount);
             AutoBitratePlan brPlan = ResolveStreamBitratePlan(
-                bitrateMbps, w->width, w->height, effFps, (codec == CodecType::HEVC || codec == CodecType::HEVC10), w->streamIndex, streamCount);
+                bitrateMbps, w->width, w->height, effFps,
+                (codec == CodecType::Auto || codec == CodecType::HEVC || codec == CodecType::HEVC10),
+                w->streamIndex, streamCount);
             w->desiredCodec.store(static_cast<uint8_t>(codec));
             w->desiredBitrateMbps.store(bitrateMbps);
             w->desiredTargetFps.store(targetFps);
@@ -1321,10 +1384,11 @@ void SenderEngine::ControlLoop() {
                         curBitrate = m_cfg.bitrateMbps;
                         nextFps = m_cfg.targetFps;
                     }
-                    if (ctrl.codec != 0 && ctrl.codec != 0xFF) {
+                    if (ctrl.codec != 0xFF) {
                         CodecType reqC = static_cast<CodecType>(ctrl.codec);
-                        if (reqC == CodecType::H264 || reqC == CodecType::HEVC ||
-                            reqC == CodecType::HEVC10 || reqC == CodecType::DeltaLossless) {
+                        if (reqC == CodecType::Auto || reqC == CodecType::H264 ||
+                            reqC == CodecType::HEVC || reqC == CodecType::HEVC10 ||
+                            reqC == CodecType::DeltaLossless) {
                             nextCodec = reqC;
                         }
                     }
@@ -1348,6 +1412,33 @@ void SenderEngine::ControlLoop() {
                     if (cbCopy) {
                         cbCopy(nextCodec, nextFps, ctrl.profileId, ctrl.audioControl, ctrl.dimControl);
                     }
+                } else if (hdr.type == static_cast<uint16_t>(MsgType::NetworkFeedback) &&
+                           payload.size() >= sizeof(NetworkFeedbackPayload)) {
+                    NetworkFeedbackPayload fb{};
+                    std::memcpy(&fb, payload.data(), sizeof(fb));
+                    const NetworkQualityLevel qLvl = (fb.qualityLevel <= 2)
+                        ? static_cast<NetworkQualityLevel>(fb.qualityLevel)
+                        : NetworkQualityLevel::Warning;
+                    const double jitterMs = static_cast<double>(fb.jitterMsX10) / 10.0;
+
+                    FecRedundancyLevel nextFec = FecRedundancyLevel::Normal;
+                    {
+                        std::lock_guard<std::mutex> fl(m_fecMutex);
+                        nextFec = m_adaptiveFec.Update(qLvl, jitterMs, fb.fecRecoveredDelta, fb.fecDroppedDelta);
+                    }
+                    m_fecLevel.store(static_cast<uint8_t>(nextFec), std::memory_order_relaxed);
+
+                    double totalStreamMbps = 0.0;
+                    {
+                        std::lock_guard<std::mutex> wl(m_workersMutex);
+                        for (const auto& w : m_workers) {
+                            std::lock_guard<std::mutex> sl(w->statsMutex);
+                            totalStreamMbps += w->stats.mbps;
+                        }
+                    }
+                    const uint64_t qosLimit = ComputeAdaptiveTransferLimitBps(true, qLvl, jitterMs, totalStreamMbps);
+                    m_fileTransfer.SetMaxSendBytesPerSec(qosLimit);
+                    m_fileQosLimitBps.store(qosLimit, std::memory_order_relaxed);
                 }
             } else {
                 int err = WSAGetLastError();
@@ -1431,22 +1522,40 @@ bool SenderEngine::DispatchKvmMouse(const KvmMouseEvent& ev) {
 
 void SenderEngine::RealtimeUdpLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    uint8_t buf[256]{};
+    std::shared_ptr<SessionCrypto> sessionCrypto;
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        sessionCrypto = m_sessionCrypto;
+    }
+    const bool expectEncrypted = (sessionCrypto && sessionCrypto->IsValid());
+    uint8_t buf[512]{};
+    std::vector<uint8_t> plainBuf;
     while (!m_stop && m_realtimeUdpSock.IsValid()) {
         std::string senderIp;
         uint16_t senderPort = 0;
         int n = m_realtimeUdpSock.RecvFrom(buf, sizeof(buf), senderIp, senderPort, 100);
         if (n <= 0) continue;
-        if (static_cast<size_t>(n) < sizeof(PacketHeader) + sizeof(KvmMouseEvent)) continue;
+
+        const uint8_t* pktPtr = buf;
+        size_t pktLen = static_cast<size_t>(n);
+        if (expectEncrypted) {
+            if (!sessionCrypto->DecryptUdpDatagram(
+                    CryptoChannel::RealtimeUdp, /*expectFromSender=*/false, buf, pktLen, plainBuf)) {
+                continue; // Reject plaintext or spoofed UDP when encrypted
+            }
+            pktPtr = plainBuf.data();
+            pktLen = plainBuf.size();
+        }
+        if (pktLen < sizeof(PacketHeader) + sizeof(KvmMouseEvent)) continue;
 
         PacketHeader hdr{};
-        std::memcpy(&hdr, buf, sizeof(hdr));
+        std::memcpy(&hdr, pktPtr, sizeof(hdr));
         if (hdr.magic != kProtocolMagic || hdr.version != kProtocolVersion) continue;
         if (hdr.type != static_cast<uint16_t>(MsgType::KvmMouse) || hdr.payloadSize != sizeof(KvmMouseEvent)) continue;
         if (!m_kvmEnabled.load()) continue;
 
         KvmMouseEvent ev{};
-        std::memcpy(&ev, buf + sizeof(PacketHeader), sizeof(ev));
+        std::memcpy(&ev, pktPtr + sizeof(PacketHeader), sizeof(ev));
 
         if (ev.action == kMouseMove) {
             if (hdr.reserved != 0) {
@@ -1489,6 +1598,15 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     Logger::Instance().Info("SND-WRK", L"Starting worker for monitor " + std::to_wstring(w->targetPcMonitor) +
                             L" (" + std::to_wstring(w->width) + L"x" + std::to_wstring(w->height) + L")");
 
+    std::shared_ptr<SessionCrypto> sessionCrypto;
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        sessionCrypto = m_sessionCrypto;
+    }
+    const CryptoChannel streamCh = (w->streamIndex == 0) ? CryptoChannel::Stream0Tcp : CryptoChannel::Stream1Tcp;
+    const CryptoChannel videoUdpCh = (w->streamIndex == 0) ? CryptoChannel::VideoUdp0 : CryptoChannel::VideoUdp1;
+    std::vector<uint8_t> encCursorBuf;
+
     TcpSocket sock;
     bool connected = false;
     for (int attempt = 0; attempt < 10 && !m_stop && !w->stop; ++attempt) {
@@ -1506,6 +1624,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     // Tight 64KB SNDBUF eliminates kernel TCP queue bloat so Latest-Frame-Wins backpressure works immediately
     sock.TuneLowLatency(64 * 1024, 64 * 1024);
     sock.SetTimeouts(6000, 6000);
+    if (sessionCrypto && sessionCrypto->IsValid()) {
+        sock.SetCrypto(sessionCrypto, streamCh, true);
+    }
 
     Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"DxgiCapture::Init");
     DxgiCapture capture;
@@ -1532,8 +1653,10 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->stats.height = w->height;
     }
 
-    CodecType activeCodec = w->codec;
-    if (activeCodec == CodecType::Auto) activeCodec = CodecType::H264;
+    bool isHybridMode = (w->codec == CodecType::Auto);
+    CodecType hybridVideoCodec = CodecType::HEVC;
+    CodecType activeCodec = isHybridMode ? hybridVideoCodec : w->codec;
+    HybridCodecController hybridCtrl;
 
     LARGE_INTEGER qpcFreqLi{};
     QueryPerformanceFrequency(&qpcFreqLi);
@@ -1547,7 +1670,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     uint32_t rawBitrateSetting = w->desiredBitrateMbps.load();
     bool autoBitrate = (rawBitrateSetting == kBitrateAutoMbps);
     AutoBitratePlan brPlan = ResolveStreamBitratePlan(
-        rawBitrateSetting, w->width, w->height, effFps, (activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10), w->streamIndex, sessionStreams);
+        rawBitrateSetting, w->width, w->height, effFps,
+        (isHybridMode || activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10),
+        w->streamIndex, sessionStreams);
     uint32_t minBitrateMbps = brPlan.minMbps;
     uint32_t configBitrateMbps = brPlan.maxMbps;
     uint32_t liveBitrateMbps = brPlan.startMbps;
@@ -1564,8 +1689,13 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         Logger::Instance().Trace("SND-WRK", L"notifyCodecFallback stream=" + std::to_wstring(w->streamIndex) +
                                             L" resolvedCodec=" + std::to_wstring(static_cast<int>(resolvedCodec)));
         w->desiredCodec.store(static_cast<uint8_t>(resolvedCodec));
-        if (w->streamIndex == 0 && m_hudControlCb) {
-            m_hudControlCb(resolvedCodec, w->desiredTargetFps.load(), 0, 0, 0);
+        HudStreamControlCallback cbCopy;
+        {
+            std::lock_guard<std::mutex> lk(m_cfgIoMutex);
+            cbCopy = m_hudControlCb;
+        }
+        if (w->streamIndex == 0 && cbCopy) {
+            cbCopy(resolvedCodec, w->desiredTargetFps.load(), 0, 0, 0);
         }
         ReconfigureStreamPayload req{};
         req.streamIndex = w->streamIndex;
@@ -1579,7 +1709,23 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
     };
 
     H264Encoder h264;
-    if (isVideoCodec(activeCodec)) {
+    if (isHybridMode) {
+        Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"H264Encoder::Init Auto-Hybrid");
+        if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
+            hybridVideoCodec = CodecType::HEVC;
+            activeCodec = CodecType::HEVC;
+        } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
+            Logger::Instance().Warn("SND-WRK", L"Auto-Hybrid HEVC init failed; using H.264 for motion.");
+            hybridVideoCodec = CodecType::H264;
+            activeCodec = CodecType::H264;
+        } else {
+            Logger::Instance().Warn("SND-WRK", L"Auto-Hybrid video init failed; falling back to DeltaLossless.");
+            isHybridMode = false;
+            activeCodec = CodecType::DeltaLossless;
+            notifyCodecFallback(CodecType::DeltaLossless, liveBitrateMbps, effFps);
+        }
+        Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
+    } else if (isVideoCodec(activeCodec)) {
         const CodecType requestedCodec = activeCodec;
         Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"H264Encoder::Init codec=" + std::to_wstring(static_cast<int>(activeCodec)));
         Logger::Instance().Trace("SND-WRK", L"Calling H264Encoder::Init stream=" + std::to_wstring(w->streamIndex) +
@@ -1618,6 +1764,19 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         return h264.IsHardware() ? L"H.264 (GPU)" : L"H.264 (CPU)";
     };
 
+    auto activeLabel = [&]() -> std::wstring {
+        if (isHybridMode) {
+            if (hybridCtrl.Mode() == HybridActiveMode::Lossless) {
+                return L"Auto (Lossless)";
+            }
+            return (hybridVideoCodec == CodecType::HEVC) ? L"Auto (HEVC)" : L"Auto (H.264)";
+        }
+        if (isVideoCodec(activeCodec)) {
+            return h264Label();
+        }
+        return L"Delta Lossless";
+    };
+
     DeltaEncoder delta;
     GpuDeltaAnalyzer gpuDelta;
     std::vector<uint8_t> encodedPayload;
@@ -1642,13 +1801,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->stats.autoBitrate = autoBitrate;
         w->stats.autoFps = autoFps;
         w->stats.targetFps = liveTargetFps;
-        if (isVideoCodec(activeCodec)) {
-            w->stats.codecName = h264Label();
-            w->stats.hardwareAccelerated = h264.IsHardware();
-        } else {
-            w->stats.codecName = L"Delta Lossless";
-            w->stats.hardwareAccelerated = false;
-        }
+        w->stats.codecName = activeLabel();
+        w->stats.hardwareAccelerated = (activeCodec != CodecType::DeltaLossless) ? h264.IsHardware() : false;
     }
 
     UdpSocket videoUdpSock;
@@ -1694,6 +1848,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         asyncSendThread = std::thread([&]() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             std::vector<std::vector<uint8_t>> udpShards;
+            std::vector<uint8_t> encUdpShard;
             std::vector<uint8_t> tcpFrameBuf;
             while (true) {
                 std::vector<std::vector<uint8_t>> cursorsToSend;
@@ -1748,6 +1903,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
 
                     if (videoUdpReady && pktOpt->payload.size() <= kUdpVideoMaxPayloadBytes) {
                         size_t parityCnt = 0;
+                        const FecRedundancyLevel fecLvl = static_cast<FecRedundancyLevel>(
+                            std::min<uint8_t>(2u, m_fecLevel.load(std::memory_order_relaxed)));
                         if (udpFecSender.BuildPackets(w->streamIndex,
                                                       pktOpt->header.frameIndex,
                                                       pktOpt->isKeyframe,
@@ -1755,14 +1912,26 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                                                       pktOpt->payload.data(),
                                                       pktOpt->payload.size(),
                                                       udpShards,
-                                                      &parityCnt)) {
+                                                      &parityCnt,
+                                                      fecLvl)) {
                             sentOverUdp = true;
                             for (const auto& shard : udpShards) {
-                                if (!videoUdpSock.SendTo(w->peerIp, peerVideoUdpPort, shard.data(), shard.size())) {
-                                    sentOverUdp = false;
-                                    break;
+                                if (sessionCrypto && sessionCrypto->IsValid()) {
+                                    if (!sessionCrypto->EncryptUdpDatagram(
+                                            videoUdpCh, true, shard.data(), shard.size(), encUdpShard) ||
+                                        !videoUdpSock.SendTo(w->peerIp, peerVideoUdpPort,
+                                                             encUdpShard.data(), encUdpShard.size())) {
+                                        sentOverUdp = false;
+                                        break;
+                                    }
+                                    wireBytes += encUdpShard.size();
+                                } else {
+                                    if (!videoUdpSock.SendTo(w->peerIp, peerVideoUdpPort, shard.data(), shard.size())) {
+                                        sentOverUdp = false;
+                                        break;
+                                    }
+                                    wireBytes += shard.size();
                                 }
-                                wireBytes += shard.size();
                             }
                         }
                     }
@@ -1836,7 +2005,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         pkt.header.height = capture.Height();
         pkt.header.codec = static_cast<uint8_t>(pktCodec);
         pkt.header.flags = static_cast<uint8_t>((isKeyframe ? kFrameFlagKeyframe : kFrameFlagNone) |
-                                                ((pktCodec == CodecType::HEVC10) ? kFrameFlag10Bit : kFrameFlagNone));
+                                                ((pktCodec == CodecType::HEVC10) ? kFrameFlag10Bit : kFrameFlagNone) |
+                                                (isHybridMode ? kFrameFlagHybridMode : kFrameFlagNone));
         pkt.header.dataSize = static_cast<uint32_t>(payloadBytes.size());
         pkt.payload = payloadBytes;
 
@@ -1905,8 +2075,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->height = ch;
         activeD3dDevice = curDev;
         if (autoBitrate) {
+            CodecType rateCodec = isHybridMode ? hybridVideoCodec : activeCodec;
             brPlan = ResolveStreamBitratePlan(
-                rawBitrateSetting, cw, ch, effFps, (activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10), w->streamIndex, sessionStreams);
+                rawBitrateSetting, cw, ch, effFps,
+                (isHybridMode || rateCodec == CodecType::HEVC || rateCodec == CodecType::HEVC10),
+                w->streamIndex, sessionStreams);
             minBitrateMbps = brPlan.minMbps;
             configBitrateMbps = brPlan.maxMbps;
             liveBitrateMbps = std::clamp(liveBitrateMbps, minBitrateMbps, configBitrateMbps);
@@ -1918,7 +2091,21 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->remoteKeyframeReqCount.store(0, std::memory_order_relaxed);
         delta.Reset();
         gpuDelta.Shutdown();
-        if (isVideoCodec(activeCodec)) {
+        if (isHybridMode) {
+            hybridCtrl.Reset();
+            if (h264.Init(capture.Device(), capture.Context(), cw, ch, effFps, liveBitrateMbps, true, hybridVideoCodec)) {
+                activeCodec = hybridVideoCodec;
+            } else if (hybridVideoCodec == CodecType::HEVC &&
+                       h264.Init(capture.Device(), capture.Context(), cw, ch, effFps, liveBitrateMbps, true, CodecType::H264)) {
+                hybridVideoCodec = CodecType::H264;
+                activeCodec = CodecType::H264;
+            } else {
+                Logger::Instance().Warn("SND-WRK", L"Auto-Hybrid encoder re-init failed after reset/resize; switching to DeltaLossless.");
+                h264.Shutdown();
+                isHybridMode = false;
+                activeCodec = CodecType::DeltaLossless;
+            }
+        } else if (isVideoCodec(activeCodec)) {
             if (!h264.Init(capture.Device(), capture.Context(), cw, ch, effFps, liveBitrateMbps, true, activeCodec)) {
                 Logger::Instance().Warn("SND-WRK", L"Video encoder re-init failed after reset/resize; switching to DeltaLossless.");
                 h264.Shutdown();
@@ -1934,13 +2121,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             w->stats.autoBitrate = autoBitrate;
             w->stats.autoFps = autoFps;
             w->stats.targetFps = liveTargetFps;
-            if (isVideoCodec(activeCodec)) {
-                w->stats.codecName = h264Label();
-                w->stats.hardwareAccelerated = h264.IsHardware();
-            } else {
-                w->stats.codecName = L"Delta Lossless";
-                w->stats.hardwareAccelerated = false;
-            }
+            w->stats.codecName = activeLabel();
+            w->stats.hardwareAccelerated = (activeCodec != CodecType::DeltaLossless) ? h264.IsHardware() : false;
         }
         pendingDirtyRects.clear();
         pendingMoveRects.clear();
@@ -1961,16 +2143,21 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         if (!w->reconfigPending.exchange(false)) return;
 
         CodecType newCodec = static_cast<CodecType>(w->desiredCodec.load());
-        if (newCodec == CodecType::Auto) newCodec = CodecType::H264;
+        const bool wasHybrid = isHybridMode;
+        bool newHybrid = (newCodec == CodecType::Auto);
+        CodecType resolvedVideoTarget = newHybrid ? CodecType::HEVC : newCodec;
+
         uint32_t newRawBitrate = w->desiredBitrateMbps.load();
         const uint32_t newRawFps = w->desiredTargetFps.load();
         bool newAutoFps = (newRawFps == 0);
         uint32_t newEffFps = ResolveWorkerEffectiveFps(newRawFps, w->refreshHz, sessionStreams);
         bool newAutoBitrate = (newRawBitrate == kBitrateAutoMbps);
         AutoBitratePlan newPlan = ResolveStreamBitratePlan(
-            newRawBitrate, w->width, w->height, newEffFps, (newCodec == CodecType::HEVC || newCodec == CodecType::HEVC10), w->streamIndex, sessionStreams);
+            newRawBitrate, w->width, w->height, newEffFps,
+            (resolvedVideoTarget == CodecType::HEVC || resolvedVideoTarget == CodecType::HEVC10),
+            w->streamIndex, sessionStreams);
 
-        const bool codecChanged = (newCodec != activeCodec);
+        const bool codecChanged = (newHybrid != wasHybrid) || (!newHybrid && newCodec != activeCodec);
         const bool fpsChanged = (newEffFps != effFps);
         const bool bitrateChanged = (newRawBitrate != rawBitrateSetting ||
                                      newPlan.maxMbps != configBitrateMbps ||
@@ -1996,7 +2183,26 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         smoothedSendMs = 0.0;
 
         if (codecChanged) {
-            if (newCodec == CodecType::DeltaLossless) {
+            if (newHybrid) {
+                delta.Reset();
+                gpuDelta.Shutdown();
+                hybridCtrl.Reset();
+                if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
+                    isHybridMode = true;
+                    hybridVideoCodec = CodecType::HEVC;
+                    activeCodec = CodecType::HEVC;
+                } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
+                    isHybridMode = true;
+                    hybridVideoCodec = CodecType::H264;
+                    activeCodec = CodecType::H264;
+                } else {
+                    isHybridMode = false;
+                    activeCodec = CodecType::DeltaLossless;
+                    notifyCodecFallback(CodecType::DeltaLossless, liveBitrateMbps, effFps);
+                }
+                sentInitialFrame = false;
+            } else if (newCodec == CodecType::DeltaLossless) {
+                isHybridMode = false;
                 h264.Shutdown();
                 delta.Reset();
                 gpuDelta.Shutdown();
@@ -2006,6 +2212,7 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 pendingMoveRects.clear();
                 forceFullDirtyRect = true;
             } else {
+                isHybridMode = false;
                 delta.Reset();
                 gpuDelta.Shutdown();
                 Logger::Instance().SetThreadBreadcrumb(slotName.c_str(), L"LiveReconfig H264Encoder::Init codec=" + std::to_wstring(static_cast<int>(newCodec)));
@@ -2033,10 +2240,12 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 Logger::Instance().ClearThreadBreadcrumb(slotName.c_str());
                 sentInitialFrame = false;
             }
-        } else if (isVideoCodec(activeCodec)) {
+        } else if (isHybridMode || isVideoCodec(activeCodec)) {
+            CodecType encCodec = isHybridMode ? hybridVideoCodec : activeCodec;
             if (fpsChanged) {
-                if (!h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, activeCodec)) {
+                if (!h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, encCodec)) {
                     h264.Shutdown();
+                    isHybridMode = false;
                     activeCodec = CodecType::DeltaLossless;
                 }
                 sentInitialFrame = false;
@@ -2057,13 +2266,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         w->stats.autoBitrate = autoBitrate;
         w->stats.autoFps = autoFps;
         w->stats.targetFps = liveTargetFps;
-        if (isVideoCodec(activeCodec)) {
-            w->stats.codecName = h264Label();
-            w->stats.hardwareAccelerated = h264.IsHardware();
-        } else {
-            w->stats.codecName = L"Delta Lossless";
-            w->stats.hardwareAccelerated = false;
-        }
+        w->stats.codecName = activeLabel();
+        w->stats.hardwareAccelerated = (activeCodec != CodecType::DeltaLossless) ? h264.IsHardware() : false;
         Logger::Instance().Info("SND-CFG",
             L"Live reconfigure monitor #" + std::to_wstring(w->targetPcMonitor + 1) +
             L": " + w->stats.codecName + L", " +
@@ -2093,6 +2297,9 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
 
             sock.TuneLowLatency(64 * 1024, 64 * 1024);
             sock.SetTimeouts(6000, 6000);
+            if (sessionCrypto && sessionCrypto->IsValid()) {
+                sock.SetCrypto(sessionCrypto, streamCh, true);
+            }
             w->forceKeyframe.store(true);
             sentInitialFrame = false;
             forceFullDirtyRect = true;
@@ -2108,7 +2315,11 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             nextEncodeQpc = 0;
             smoothedEncMs = 0.0;
             smoothedSendMs = 0.0;
-            if (activeCodec == CodecType::DeltaLossless) {
+            if (isHybridMode) {
+                hybridCtrl.Reset();
+                delta.Reset();
+                gpuDelta.Shutdown();
+            } else if (activeCodec == CodecType::DeltaLossless) {
                 delta.Reset();
                 gpuDelta.Shutdown();
             }
@@ -2120,7 +2331,8 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
         applyLiveReconfigureIfNeeded();
 
         const uint32_t acqTimeoutMs = std::max<uint32_t>(1u, std::min<uint32_t>(4u, 350u / std::max<uint32_t>(30u, effFps)));
-        const bool collectDirty = (activeCodec == CodecType::DeltaLossless);
+        const bool collectDirty = (activeCodec == CodecType::DeltaLossless) ||
+                                  (isHybridMode && hybridCtrl.Mode() == HybridActiveMode::Lossless);
 
         bool hasNewImage = false;
         std::vector<DeltaRect> dirtyRects;
@@ -2163,7 +2375,15 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 udpCur.hdr = MakeHeader(MsgType::CursorUpdate, sizeof(CursorUpdateHeader),
                                         ++m_cursorUdpSeq);
                 udpCur.body = ch;
-                m_realtimeUdpSock.SendTo(w->peerIp, kPortRealtimeUdp, &udpCur, sizeof(udpCur));
+                if (sessionCrypto && sessionCrypto->IsValid()) {
+                    if (sessionCrypto->EncryptUdpDatagram(
+                            CryptoChannel::RealtimeUdp, true, &udpCur, sizeof(udpCur), encCursorBuf)) {
+                        m_realtimeUdpSock.SendTo(w->peerIp, kPortRealtimeUdp,
+                                                 encCursorBuf.data(), encCursorBuf.size());
+                    }
+                } else {
+                    m_realtimeUdpSock.SendTo(w->peerIp, kPortRealtimeUdp, &udpCur, sizeof(udpCur));
+                }
             } else if (static_cast<size_t>(ch.dataSize) <= kMaxFrameBytes - sizeof(CursorUpdateHeader)) {
                 std::vector<uint8_t> cPkt(sizeof(CursorUpdateHeader) + ch.dataSize);
                 std::memcpy(cPkt.data(), &ch, sizeof(CursorUpdateHeader));
@@ -2304,143 +2524,276 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
             LARGE_INTEGER encStartLi{}, encEndLi{};
             QueryPerformanceCounter(&encStartLi);
 
-            if (isVideoCodec(activeCodec)) {
-                // Zero-Encode Idle-Skip: run the lightweight 64x64 GPU tile diff shader (~3.6 KB readback)
-                // so static desktop frames skip AMF/MFT encoding and Wi-Fi transmission completely!
+            if (isHybridMode) {
                 if (capture.Device() && capture.Context() &&
                     (!gpuDelta.IsInitialized() || gpuDelta.Width() != capture.Width() || gpuDelta.Height() != capture.Height())) {
                     gpuDelta.Init(capture.Device(), capture.Context(), capture.Width(), capture.Height());
                 }
+                if (!sentInitialFrame) {
+                    hybridCtrl.Reset();
+                }
+
+                const HybridActiveMode prevMode = hybridCtrl.Mode();
+                uint32_t changedTiles = 1;
+                uint32_t totalTiles = std::max<uint32_t>(
+                    1u, ((capture.Width() + 63u) / 64u) * ((capture.Height() + 63u) / 64u));
                 if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
-                    if (!needKey && sentInitialFrame) {
-                        if (!gpuDelta.HasAnyChange(capture.FrameTexture())) {
-                            gpuReportedIdle = true;
-                            pendingImageUpdate = false;
-                            pendingDirtyRects.clear();
-                            pendingMoveRects.clear();
-                            forceFullDirtyRect = false;
-                        }
-                    } else {
+                    gpuDelta.AnalyzeChangedTiles(capture.FrameTexture(),
+                                                 changedTiles,
+                                                 totalTiles,
+                                                 prevMode == HybridActiveMode::Video);
+                }
+
+                const uint32_t reportChanged = (!sentInitialFrame || needKey) ? totalTiles : changedTiles;
+                HybridDecision hdec = hybridCtrl.Update(GetTickCount64(), true, reportChanged, totalTiles);
+                if (hdec.switchedToLossless) {
+                    delta.Reset();
+                    forceFullDirtyRect = true;
+                } else if (hdec.switchedToVideo) {
+                    if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
                         gpuDelta.SyncPrevTexture(capture.FrameTexture());
                     }
+                    h264.RequestKeyframe();
                 }
 
-                if (!gpuReportedIdle) {
-                    if (needKey) h264.RequestKeyframe();
-                    encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
-                    if (!encodeOk && !sentInitialFrame && !h264.WasLastCallWarmup()) {
-                        const uint32_t failThreshold = (activeCodec == CodecType::HEVC10) ? 1u : 4u;
-                        if (++consecutiveH264Fails >= failThreshold) {
-                            const CodecType prevCodec = activeCodec;
-                            if (h264.IsHardware()) {
-                                Logger::Instance().Warn("SND-WRK", L"GPU video encode failed at runtime; trying fallback encoder.");
-                                if (activeCodec == CodecType::HEVC10 &&
-                                    h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
-                                    activeCodec = CodecType::HEVC;
-                                    {
-                                        std::lock_guard<std::mutex> sl(w->statsMutex);
-                                        w->stats.codecName = h264Label();
-                                        w->stats.hardwareAccelerated = h264.IsHardware();
-                                    }
-                                    consecutiveH264Fails = 0;
-                                } else if ((activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10) &&
-                                           h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
-                                    activeCodec = CodecType::H264;
-                                    {
-                                        std::lock_guard<std::mutex> sl(w->statsMutex);
-                                        w->stats.codecName = h264Label();
-                                        w->stats.hardwareAccelerated = h264.IsHardware();
-                                    }
-                                    consecutiveH264Fails = 0;
-                                } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, false, activeCodec)) {
-                                    std::lock_guard<std::mutex> sl(w->statsMutex);
-                                    w->stats.codecName = h264Label();
-                                    w->stats.hardwareAccelerated = false;
-                                    consecutiveH264Fails = 0;
-                                } else {
-                                    activeCodec = CodecType::DeltaLossless;
-                                    std::lock_guard<std::mutex> sl(w->statsMutex);
-                                    w->stats.codecName = L"Delta Lossless";
-                                    w->stats.hardwareAccelerated = false;
-                                }
-                            } else {
-                                Logger::Instance().Warn("SND-WRK", L"Video encode failed at runtime; switching to Delta Lossless.");
-                                activeCodec = CodecType::DeltaLossless;
-                                std::lock_guard<std::mutex> sl(w->statsMutex);
-                                w->stats.codecName = L"Delta Lossless";
-                                w->stats.hardwareAccelerated = false;
-                            }
-                            if (activeCodec != prevCodec) {
-                                notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
-                                if (activeCodec != CodecType::DeltaLossless) {
-                                    h264.RequestKeyframe();
-                                    encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
-                                }
-                            }
-                        }
-                    } else if (encodeOk) {
-                        consecutiveH264Fails = 0;
-                    }
-                }
-            }
-
-            if (activeCodec == CodecType::DeltaLossless) {
-                encodedCodec = CodecType::DeltaLossless;
-                if (capture.Device() && capture.Context() &&
-                    (!gpuDelta.IsInitialized() || gpuDelta.Width() != capture.Width() || gpuDelta.Height() != capture.Height())) {
-                    gpuDelta.Init(capture.Device(), capture.Context(), capture.Width(), capture.Height());
+                if (hdec.switchedToLossless || hdec.switchedToVideo) {
+                    std::lock_guard<std::mutex> sl(w->statsMutex);
+                    w->stats.codecName = activeLabel();
+                    w->stats.hardwareAccelerated = (hdec.mode == HybridActiveMode::Video) ? h264.IsHardware() : false;
                 }
 
-                std::vector<DeltaRect> gpuDirtyRects;
-                bool usedGpuAnalyzer = false;
-                if (!forceFullDirtyRect && !needKey && pendingMoveRects.empty() &&
-                    gpuDelta.IsInitialized() && capture.FrameTexture()) {
-                    usedGpuAnalyzer = gpuDelta.AnalyzeDirty(capture.FrameTexture(), false, gpuDirtyRects, cpuBgra, cpuStride);
-                }
-
-                if (usedGpuAnalyzer) {
-                    if (gpuDirtyRects.empty()) {
+                if (hdec.mode == HybridActiveMode::Video) {
+                    activeCodec = hybridVideoCodec;
+                    encodedCodec = hybridVideoCodec;
+                    if (!hdec.switchedToVideo && !needKey && sentInitialFrame && changedTiles == 0) {
                         gpuReportedIdle = true;
                         pendingImageUpdate = false;
                         pendingDirtyRects.clear();
                         pendingMoveRects.clear();
                         forceFullDirtyRect = false;
                     } else {
-                        // Keep Delta Lossless strictly 100% lossless (no 2x2 subsampling) so text stays
-                        // razor-sharp even while scrolling webpages; DLT3 QOI handles large dirty areas fast.
-                        bool usedFastMotion = false;
-                        encodeOk = delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
-                                                cpuStride, gpuDirtyRects, false, encodedPayload, isKeyframe,
-                                                {}, /*allowFastMotion=*/false, &usedFastMotion);
+                        if (needKey) {
+                            if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                                gpuDelta.SyncPrevTexture(capture.FrameTexture());
+                            }
+                            h264.RequestKeyframe();
+                        }
+                        encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
+                        if (!encodeOk && !sentInitialFrame && !h264.WasLastCallWarmup()) {
+                            const uint32_t failThreshold = 4u;
+                            if (++consecutiveH264Fails >= failThreshold) {
+                                if (hybridVideoCodec == CodecType::HEVC &&
+                                    h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
+                                    hybridVideoCodec = CodecType::H264;
+                                    activeCodec = CodecType::H264;
+                                    encodedCodec = CodecType::H264;
+                                    consecutiveH264Fails = 0;
+                                    h264.RequestKeyframe();
+                                    encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
+                                } else {
+                                    isHybridMode = false;
+                                    activeCodec = CodecType::DeltaLossless;
+                                    encodedCodec = CodecType::DeltaLossless;
+                                    notifyCodecFallback(CodecType::DeltaLossless, liveBitrateMbps, effFps);
+                                }
+                                std::lock_guard<std::mutex> sl(w->statsMutex);
+                                w->stats.codecName = activeLabel();
+                                w->stats.hardwareAccelerated = isHybridMode ? h264.IsHardware() : false;
+                            }
+                        } else if (encodeOk) {
+                            consecutiveH264Fails = 0;
+                        }
                     }
                 } else {
-                    std::vector<DeltaRect> mergedHints;
-                    std::vector<DeltaRect> copyRegions;
-
-                    if (!forceFullDirtyRect && !needKey && (!pendingDirtyRects.empty() || !pendingMoveRects.empty())) {
-                        mergedHints = DeltaEncoder::MergeAndBoundRects(
-                            pendingDirtyRects, capture.Width(), capture.Height(), 32);
-                        copyRegions = mergedHints;
-                        for (const auto& m : pendingMoveRects) {
-                            copyRegions.push_back(DeltaRect{m.dstX, m.dstY, m.w, m.h});
+                    activeCodec = CodecType::DeltaLossless;
+                    encodedCodec = CodecType::DeltaLossless;
+                    const bool forceKey = forceFullDirtyRect || needKey || hdec.switchedToLossless;
+                    if (!forceKey && sentInitialFrame && changedTiles == 0) {
+                        gpuReportedIdle = true;
+                        pendingImageUpdate = false;
+                        pendingDirtyRects.clear();
+                        pendingMoveRects.clear();
+                        forceFullDirtyRect = false;
+                    } else {
+                        std::vector<DeltaRect> gpuDirtyRects;
+                        bool usedGpuAnalyzer = false;
+                        if (!forceKey && pendingMoveRects.empty() && gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                            usedGpuAnalyzer = gpuDelta.AnalyzeDirty(capture.FrameTexture(), false, gpuDirtyRects, cpuBgra, cpuStride);
+                        }
+                        if (usedGpuAnalyzer) {
+                            if (gpuDirtyRects.empty()) {
+                                gpuReportedIdle = true;
+                                pendingImageUpdate = false;
+                                pendingDirtyRects.clear();
+                                pendingMoveRects.clear();
+                                forceFullDirtyRect = false;
+                            } else {
+                                bool usedFastMotion = false;
+                                encodeOk = delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
+                                                        cpuStride, gpuDirtyRects, false, encodedPayload, isKeyframe,
+                                                        {}, /*allowFastMotion=*/false, &usedFastMotion);
+                            }
+                        } else {
+                            bool copied = false;
+                            std::vector<DeltaRect> copyHints;
+                            if (!forceKey && !pendingDirtyRects.empty()) {
+                                copyHints = DeltaEncoder::MergeAndBoundRects(pendingDirtyRects, capture.Width(), capture.Height(), 32);
+                                copied = capture.CopyFrameToCpuRegions(cpuBgra, cpuStride, copyHints);
+                            } else {
+                                copied = capture.CopyFrameToCpu(cpuBgra, cpuStride, nullptr);
+                            }
+                            if (copied) {
+                                if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                                    gpuDelta.SyncPrevTexture(capture.FrameTexture());
+                                }
+                                bool usedFastMotion = false;
+                                encodeOk = delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
+                                                        cpuStride, copyHints, forceKey, encodedPayload, isKeyframe,
+                                                        {}, /*allowFastMotion=*/false, &usedFastMotion);
+                            }
+                        }
+                        losslessSettleActive = encodeOk;
+                    }
+                }
+            } else {
+                if (isVideoCodec(activeCodec)) {
+                    // Zero-Encode Idle-Skip: run the lightweight 64x64 GPU tile diff shader (~3.6 KB readback)
+                    // so static desktop frames skip AMF/MFT encoding and Wi-Fi transmission completely!
+                    if (capture.Device() && capture.Context() &&
+                        (!gpuDelta.IsInitialized() || gpuDelta.Width() != capture.Width() || gpuDelta.Height() != capture.Height())) {
+                        gpuDelta.Init(capture.Device(), capture.Context(), capture.Width(), capture.Height());
+                    }
+                    if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                        if (!needKey && sentInitialFrame) {
+                            if (!gpuDelta.HasAnyChange(capture.FrameTexture())) {
+                                gpuReportedIdle = true;
+                                pendingImageUpdate = false;
+                                pendingDirtyRects.clear();
+                                pendingMoveRects.clear();
+                                forceFullDirtyRect = false;
+                            }
+                        } else {
+                            gpuDelta.SyncPrevTexture(capture.FrameTexture());
                         }
                     }
 
-                    const bool copied = (!forceFullDirtyRect && !needKey && !copyRegions.empty())
-                                            ? capture.CopyFrameToCpuRegions(cpuBgra, cpuStride, copyRegions)
-                                            : capture.CopyFrameToCpu(cpuBgra, cpuStride, nullptr);
-
-                    if (copied) {
-                        if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
-                            gpuDelta.SyncPrevTexture(capture.FrameTexture());
+                    if (!gpuReportedIdle) {
+                        if (needKey) h264.RequestKeyframe();
+                        encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
+                        if (!encodeOk && !sentInitialFrame && !h264.WasLastCallWarmup()) {
+                            const uint32_t failThreshold = (activeCodec == CodecType::HEVC10) ? 1u : 4u;
+                            if (++consecutiveH264Fails >= failThreshold) {
+                                const CodecType prevCodec = activeCodec;
+                                if (h264.IsHardware()) {
+                                    Logger::Instance().Warn("SND-WRK", L"GPU video encode failed at runtime; trying fallback encoder.");
+                                    if (activeCodec == CodecType::HEVC10 &&
+                                        h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::HEVC)) {
+                                        activeCodec = CodecType::HEVC;
+                                        {
+                                            std::lock_guard<std::mutex> sl(w->statsMutex);
+                                            w->stats.codecName = h264Label();
+                                            w->stats.hardwareAccelerated = h264.IsHardware();
+                                        }
+                                        consecutiveH264Fails = 0;
+                                    } else if ((activeCodec == CodecType::HEVC || activeCodec == CodecType::HEVC10) &&
+                                               h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, true, CodecType::H264)) {
+                                        activeCodec = CodecType::H264;
+                                        {
+                                            std::lock_guard<std::mutex> sl(w->statsMutex);
+                                            w->stats.codecName = h264Label();
+                                            w->stats.hardwareAccelerated = h264.IsHardware();
+                                        }
+                                        consecutiveH264Fails = 0;
+                                    } else if (h264.Init(capture.Device(), capture.Context(), w->width, w->height, effFps, liveBitrateMbps, false, activeCodec)) {
+                                        std::lock_guard<std::mutex> sl(w->statsMutex);
+                                        w->stats.codecName = h264Label();
+                                        w->stats.hardwareAccelerated = false;
+                                        consecutiveH264Fails = 0;
+                                    } else {
+                                        activeCodec = CodecType::DeltaLossless;
+                                        std::lock_guard<std::mutex> sl(w->statsMutex);
+                                        w->stats.codecName = L"Delta Lossless";
+                                        w->stats.hardwareAccelerated = false;
+                                    }
+                                } else {
+                                    Logger::Instance().Warn("SND-WRK", L"Video encode failed at runtime; switching to Delta Lossless.");
+                                    activeCodec = CodecType::DeltaLossless;
+                                    std::lock_guard<std::mutex> sl(w->statsMutex);
+                                    w->stats.codecName = L"Delta Lossless";
+                                    w->stats.hardwareAccelerated = false;
+                                }
+                                if (activeCodec != prevCodec) {
+                                    notifyCodecFallback(activeCodec, liveBitrateMbps, effFps);
+                                    if (activeCodec != CodecType::DeltaLossless) {
+                                        h264.RequestKeyframe();
+                                        encodeOk = h264.EncodeTexture(capture.FrameTexture(), NowUs(), encodedPayload, isKeyframe);
+                                    }
+                                }
+                            }
+                        } else if (encodeOk) {
+                            consecutiveH264Fails = 0;
                         }
-                        const std::vector<DeltaRect> emptyHints;
-                        const auto& hints = (forceFullDirtyRect || needKey) ? emptyHints : mergedHints;
-                        bool usedFastMotion = false;
-                        encodeOk = delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
-                                                cpuStride, hints, needKey, encodedPayload, isKeyframe,
-                                                (forceFullDirtyRect || needKey) ? std::vector<DeltaMoveRect>{} : pendingMoveRects,
-                                                /*allowFastMotion=*/false, &usedFastMotion);
+                    }
+                }
+
+                if (activeCodec == CodecType::DeltaLossless) {
+                    encodedCodec = CodecType::DeltaLossless;
+                    if (capture.Device() && capture.Context() &&
+                        (!gpuDelta.IsInitialized() || gpuDelta.Width() != capture.Width() || gpuDelta.Height() != capture.Height())) {
+                        gpuDelta.Init(capture.Device(), capture.Context(), capture.Width(), capture.Height());
+                    }
+
+                    std::vector<DeltaRect> gpuDirtyRects;
+                    bool usedGpuAnalyzer = false;
+                    if (!forceFullDirtyRect && !needKey && pendingMoveRects.empty() &&
+                        gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                        usedGpuAnalyzer = gpuDelta.AnalyzeDirty(capture.FrameTexture(), false, gpuDirtyRects, cpuBgra, cpuStride);
+                    }
+
+                    if (usedGpuAnalyzer) {
+                        if (gpuDirtyRects.empty()) {
+                            gpuReportedIdle = true;
+                            pendingImageUpdate = false;
+                            pendingDirtyRects.clear();
+                            pendingMoveRects.clear();
+                            forceFullDirtyRect = false;
+                        } else {
+                            // Keep Delta Lossless strictly 100% lossless (no 2x2 subsampling) so text stays
+                            // razor-sharp even while scrolling webpages; DLT3 QOI handles large dirty areas fast.
+                            bool usedFastMotion = false;
+                            encodeOk = delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
+                                                    cpuStride, gpuDirtyRects, false, encodedPayload, isKeyframe,
+                                                    {}, /*allowFastMotion=*/false, &usedFastMotion);
+                        }
+                    } else {
+                        std::vector<DeltaRect> mergedHints;
+                        std::vector<DeltaRect> copyRegions;
+
+                        if (!forceFullDirtyRect && !needKey && (!pendingDirtyRects.empty() || !pendingMoveRects.empty())) {
+                            mergedHints = DeltaEncoder::MergeAndBoundRects(
+                                pendingDirtyRects, capture.Width(), capture.Height(), 32);
+                            copyRegions = mergedHints;
+                            for (const auto& m : pendingMoveRects) {
+                                copyRegions.push_back(DeltaRect{m.dstX, m.dstY, m.w, m.h});
+                            }
+                        }
+
+                        const bool copied = (!forceFullDirtyRect && !needKey && !copyRegions.empty())
+                                                ? capture.CopyFrameToCpuRegions(cpuBgra, cpuStride, copyRegions)
+                                                : capture.CopyFrameToCpu(cpuBgra, cpuStride, nullptr);
+
+                        if (copied) {
+                            if (gpuDelta.IsInitialized() && capture.FrameTexture()) {
+                                gpuDelta.SyncPrevTexture(capture.FrameTexture());
+                            }
+                            const std::vector<DeltaRect> emptyHints;
+                            const auto& hints = (forceFullDirtyRect || needKey) ? emptyHints : mergedHints;
+                            bool usedFastMotion = false;
+                            encodeOk = delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
+                                                    cpuStride, hints, needKey, encodedPayload, isKeyframe,
+                                                    (forceFullDirtyRect || needKey) ? std::vector<DeltaMoveRect>{} : pendingMoveRects,
+                                                    /*allowFastMotion=*/false, &usedFastMotion);
+                        }
                     }
                 }
             }
@@ -2484,6 +2837,43 @@ void SenderEngine::RunStreamWorker(StreamWorker* w) {
                 }
             }
         } else if (socketReady && sentInitialFrame && !pendingImageUpdate) {
+            // Auto-Hybrid idle settle: upgrade still Video frame to pixel-perfect DLT3 Lossless after 220 ms
+            if (isHybridMode && hybridCtrl.Mode() == HybridActiveMode::Video && capture.FrameTexture()) {
+                const uint32_t totalTiles = std::max<uint32_t>(
+                    1u, ((capture.Width() + 63u) / 64u) * ((capture.Height() + 63u) / 64u));
+                HybridDecision hdec = hybridCtrl.Update(GetTickCount64(), false, 0, totalTiles);
+                if (hdec.switchedToLossless) {
+                    if (capture.Device() && capture.Context() &&
+                        (!gpuDelta.IsInitialized() || gpuDelta.Width() != capture.Width() || gpuDelta.Height() != capture.Height())) {
+                        gpuDelta.Init(capture.Device(), capture.Context(), capture.Width(), capture.Height());
+                    }
+                    std::vector<DeltaRect> settleRects;
+                    bool copied = capture.CopyFrameToCpu(cpuBgra, cpuStride, nullptr);
+                    if (copied) {
+                        if (gpuDelta.IsInitialized()) {
+                            gpuDelta.SyncPrevTexture(capture.FrameTexture());
+                        }
+                        delta.Reset();
+                        encodedPayload.clear();
+                        bool isKeyframe = false;
+                        bool usedFastMotion = false;
+                        if (delta.Encode(cpuBgra.data(), capture.Width(), capture.Height(),
+                                         cpuStride, settleRects, true, encodedPayload, isKeyframe,
+                                         {}, /*allowFastMotion=*/false, &usedFastMotion) &&
+                            !encodedPayload.empty() &&
+                            encodedPayload.size() <= kMaxFrameBytes - sizeof(VideoFrameHeader)) {
+                            queueVideoPacket(CodecType::DeltaLossless, isKeyframe, encodedPayload);
+                            activeCodec = CodecType::DeltaLossless;
+                            losslessSettleActive = true;
+                            ++windowFrames;
+                            std::lock_guard<std::mutex> sl(w->statsMutex);
+                            w->stats.codecName = activeLabel();
+                            w->stats.hardwareAccelerated = false;
+                        }
+                    }
+                }
+            }
+
             // Lossless Settle pass after brief stillness following fast-motion 2x2 compression (DeltaLossless)
             const int64_t settleDelayQpc = (qpcFreq * 120) / 1000;
             const bool dueSettle = (lastMotionQpc > 0 && (nowQpc - lastMotionQpc) >= settleDelayQpc);
@@ -2595,6 +2985,17 @@ void SenderEngine::CleanupSessionResources(bool preserveVirtualDisplays) {
     m_audioSender.Stop();
     m_clipboard.Stop();
     m_fileTransfer.Stop();
+    m_fileTransfer.SetMaxSendBytesPerSec(0);
+    {
+        std::lock_guard<std::mutex> cm(m_cryptoMutex);
+        m_sessionCrypto.reset();
+    }
+    {
+        std::lock_guard<std::mutex> fm(m_fecMutex);
+        m_adaptiveFec.Reset();
+    }
+    m_fecLevel.store(static_cast<uint8_t>(FecRedundancyLevel::Normal), std::memory_order_relaxed);
+    m_fileQosLimitBps.store(0, std::memory_order_relaxed);
     m_controlSock.Close();
     m_realtimeUdpSock.Close();
     if (m_realtimeUdpThread.joinable()) {
@@ -2683,6 +3084,8 @@ void SenderEngine::DisconnectInternal(bool preserveVirtualDisplays) {
     if (!preserveVirtualDisplays) {
         m_status.connected = false;
         m_status.usingExternalDisplays = false;
+        m_status.encrypted = false;
+        m_status.encryptionLabel.clear();
         if (m_status.lastError.empty()) {
             m_status.stateText = L"Getrennt";
         }
@@ -2719,6 +3122,8 @@ SenderStatus SenderEngine::GetStatus() const {
         m_cachedDriverActive.store(s_asyncDriverActive.load());
     }
     s.driverActive = m_cachedDriverActive.load();
+    s.fecLevel = m_fecLevel.load(std::memory_order_relaxed);
+    s.fileQosLimitBps = m_fileQosLimitBps.load(std::memory_order_relaxed);
     s.fileStats = m_fileTransfer.GetStats();
     s.streams.clear();
     std::lock_guard<std::mutex> wl(m_workersMutex);

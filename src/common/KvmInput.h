@@ -81,6 +81,7 @@ public:
 
     // Pure user-mode injection via Win32 SendInput (zero kernel hooks/drivers).
     static bool InjectMouse(const KvmMouseEvent& ev, const RECT& targetDesktopRect);
+    static INPUT BuildKeyInput(const KvmKeyEvent& ev);
     static bool InjectKey(const KvmKeyEvent& ev);
 };
 

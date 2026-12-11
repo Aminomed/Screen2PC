@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace s2p {
@@ -20,8 +21,19 @@ struct DeltaMoveRect {
     uint32_t h;
 };
 
+struct DeltaSliceExecutor;
+
 class DeltaEncoder {
 public:
+    DeltaEncoder();
+    ~DeltaEncoder();
+
+    DeltaEncoder(const DeltaEncoder&) = delete;
+    DeltaEncoder& operator=(const DeltaEncoder&) = delete;
+
+    static bool IsAvx2Enabled();
+    static uint32_t SliceWorkerCount();
+
     void Reset();
 
     // Coalesces and bounds arbitrary dirty rectangles so we never have to discard
@@ -47,6 +59,12 @@ public:
                 bool* outUsedFastMotion = nullptr);
 
 private:
+    struct SliceScratch {
+        std::vector<uint8_t> raw;
+        std::vector<uint8_t> compressed;
+        std::vector<uint32_t> lz4Hash;
+    };
+
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     std::vector<uint8_t> m_prevFrame; // tight width*height*4
@@ -55,10 +73,18 @@ private:
     std::vector<uint8_t> m_scratchMove;
     std::vector<uint32_t> m_lz4Hash;
     std::vector<uint8_t> m_dirtyGrid;
+    std::vector<SliceScratch> m_sliceScratch;
+    std::unique_ptr<DeltaSliceExecutor> m_pool;
 };
 
 class DeltaDecoder {
 public:
+    DeltaDecoder();
+    ~DeltaDecoder();
+
+    DeltaDecoder(const DeltaDecoder&) = delete;
+    DeltaDecoder& operator=(const DeltaDecoder&) = delete;
+
     void Reset();
 
     // Decodes payload into internal persistent BGRA framebuffer (tight width*height*4).
@@ -81,8 +107,10 @@ private:
     std::vector<uint8_t> m_frame;
     std::vector<uint8_t> m_scratchDecomp;
     std::vector<uint8_t> m_scratchMove;
+    std::vector<std::vector<uint8_t>> m_sliceDecomp;
     DeltaRect m_lastBounds{0, 0, 0, 0};
     bool m_lastFastMotion = false;
+    std::unique_ptr<DeltaSliceExecutor> m_pool;
 };
 
 } // namespace s2p

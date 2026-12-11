@@ -30,12 +30,14 @@ struct ReceiverHotkeys {
     HotkeyBinding toggleFullscreen{ 0, VK_F11 };
     HotkeyBinding exitFullscreenKvm{ 0, VK_ESCAPE };
     HotkeyBinding toggleHud{ MOD_CONTROL | MOD_ALT, 'H' };
+    HotkeyBinding panicRelease{ MOD_CONTROL | MOD_ALT, VK_BACK };
 };
 
 std::wstring FormatHotkey(const HotkeyBinding& b);
 bool ParseHotkey(const std::wstring& s, HotkeyBinding& out);
 bool MatchesKeyEvent(const HotkeyBinding& b, uint32_t vk, bool ctrl, bool alt, bool shift, bool win);
 std::vector<bool> FindHotkeyConflicts(const std::vector<HotkeyBinding>& bindings);
+bool HasReceiverHotkeyConflict(const ReceiverHotkeys& hk);
 
 SenderHotkeys LoadSenderHotkeys(const std::wstring& iniPath);
 void SaveSenderHotkeys(const std::wstring& iniPath, const SenderHotkeys& hk);

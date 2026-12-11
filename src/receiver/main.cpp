@@ -27,6 +27,8 @@
 #include "../common/ColorProfile.h"
 #include "../common/D2DUi.h"
 #include "../common/DesktopProfiles.h"
+#include "../common/DiagnosticBundle.h"
+#include "../common/DisplayTopology.h"
 #include "../common/Hotkeys.h"
 #include "../common/KvmInput.h"
 #include "../common/Lang.h"
@@ -111,8 +113,9 @@ constexpr int ID_SLD_SCROLL_SPEED   = 202;
 constexpr int ID_TOG_CLIPBOARD      = 203;
 constexpr int ID_TOG_HUD_VISIBLE    = 204;
 constexpr int ID_TOG_HUD_AUTOHIDE   = 205;
-constexpr int ID_HOTKEY_ROW_BASE    = 210; // 210..213
-constexpr int ID_BTN_HK_RESET       = 214;
+constexpr int ID_DROP_KVM_KB        = 206;
+constexpr int ID_HOTKEY_ROW_BASE    = 210; // 210..214
+constexpr int ID_BTN_HK_RESET       = 215;
 
 constexpr int ID_DROP_THEME         = 220;
 constexpr int ID_DROP_LANG          = 221;
@@ -121,10 +124,13 @@ constexpr int ID_TOG_AUTOUPDATE     = 223;
 constexpr int ID_BTN_UPDATE         = 224;
 constexpr int ID_BTN_FIREWALL       = 225;
 constexpr int ID_BTN_TRUSTED        = 226;
+constexpr int ID_TOG_ENCRYPT        = 227;
 
 constexpr int ID_BTN_OPEN_LOGDIR    = 240;
 constexpr int ID_BTN_OPEN_LOG       = 241;
 constexpr int ID_BTN_COPY_LOG       = 242;
+constexpr int ID_BTN_DIAG_ZIP       = 243;
+constexpr int ID_EDGE_MAP_BASE      = 250; // 250..254 (Off, Left, Right, Top, Bottom)
 
 constexpr int ID_MODAL_BACKDROP     = 300;
 constexpr int ID_MODAL_CLOSE        = 301;
@@ -146,6 +152,9 @@ constexpr int IDC_PINP_CODE         = 603;
 constexpr int IDC_PINP_CHK_REMEMBER = 604;
 constexpr int IDC_PINP_BTN_REJECT   = 605;
 
+// Global panic-release hotkey ID (hook-free RegisterHotKey)
+constexpr int HOTKEY_ID_PANIC_RELEASE = 1001;
+
 // Tray menu IDs
 constexpr int IDM_SHOW                = 3001;
 constexpr int IDM_EXIT                = 3002;
@@ -153,6 +162,7 @@ constexpr int IDM_CHECK_UPDATE        = 3003;
 constexpr int IDM_OPEN_LOG            = 3004;
 constexpr int IDM_OPEN_LOGDIR         = 3005;
 constexpr int IDM_SHOW_STREAMS        = 3006;
+constexpr int IDM_PROFILE_BASE        = 3010; // 3011..3013
 constexpr int IDM_REMOTE_CONNECT_BASE = 3100;
 constexpr int kMaxTrayRemoteLaptops   = 12;
 
@@ -214,11 +224,13 @@ std::vector<s2p::AudioOutputDevice> g_audioDevices;
 s2p::EdgeKvmMode g_edgeKvmMode = s2p::EdgeKvmMode::Off;
 uint32_t g_mouseSpeedPct = 150;
 uint32_t g_scrollSpeedPct = 200;
+bool g_encryptionEnabled = true;
+s2p::KvmKeyboardMode g_kvmKbMode = s2p::KvmKeyboardMode::ScancodeLaptop;
 bool g_autoUpdate = true;
 bool g_autostart = false;
 
 s2p::ReceiverHotkeys g_hotkeys{};
-int g_recordingHotkeyIdx = -1; // -1 none, 0..3 slot
+int g_recordingHotkeyIdx = -1; // -1 none, 0..4 slot
 
 uint32_t g_selectedColorMon = 0;
 bool g_colorIniDirty = false;
@@ -238,6 +250,7 @@ uint64_t g_remoteStatusUntilMs = 0;
 D2D1_RECT_F g_rcDropLaptops{};
 D2D1_RECT_F g_rcDropAudioDev{};
 D2D1_RECT_F g_rcDropEdgeKvm{};
+D2D1_RECT_F g_rcDropKvmKb{};
 D2D1_RECT_F g_rcDropTheme{};
 D2D1_RECT_F g_rcDropLang{};
 
@@ -591,6 +604,16 @@ void ShowMainWindow(HWND hwnd, bool flashIfBackground) {
     }
 }
 
+void ApplyReceiverPanicHotkey(HWND hwnd) {
+    if (!hwnd) return;
+    UnregisterHotKey(hwnd, HOTKEY_ID_PANIC_RELEASE);
+    if (g_hotkeys.panicRelease.IsValid() && !s2p::HasReceiverHotkeyConflict(g_hotkeys)) {
+        RegisterHotKey(hwnd, HOTKEY_ID_PANIC_RELEASE,
+                       g_hotkeys.panicRelease.modifiers | MOD_NOREPEAT,
+                       g_hotkeys.panicRelease.vk);
+    }
+}
+
 void ShowTrayMenu(HWND hwnd) {
     POINT pt{};
     GetCursorPos(&pt);
@@ -612,6 +635,19 @@ void ShowTrayMenu(HWND hwnd) {
     bool hasHidden = g_engine && g_engine->HasHiddenStreamWindows();
     AppendMenuW(menu, MF_STRING | (hasHidden ? MF_ENABLED : MF_GRAYED),
                 IDM_SHOW_STREAMS, Tr(L"Streamfenster wieder einblenden", L"Show Stream Windows"));
+
+    const bool en = s2p::lang::IsEnglish();
+    HMENU profMenu = CreatePopupMenu();
+    const s2p::DesktopProfileId profIds[3] = {
+        s2p::DesktopProfileId::WorkText, s2p::DesktopProfileId::VideoCinema, s2p::DesktopProfileId::BatteryMobile
+    };
+    for (auto pid : profIds) {
+        const UINT flags = MF_STRING | ((g_activeProfile == pid) ? MF_CHECKED : MF_UNCHECKED);
+        AppendMenuW(profMenu, flags, static_cast<UINT_PTR>(IDM_PROFILE_BASE + static_cast<int>(pid)),
+                    s2p::DesktopProfileShortLabel(pid, en));
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(profMenu), Tr(L"Profil", L"Profile"));
+
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log öffnen", L"Open Diagnostic Log"));
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner öffnen", L"Open Log Folder"));
     const bool updAvail = g_pendingUpdate.valid && g_pendingUpdate.updateAvailable;
@@ -924,7 +960,18 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
     if (g_activeTab == 0) {
         // ==================== TAB 0: DASHBOARD ====================
         g_ui.DrawTextBox(g_surface, Tr(L"Dashboard & Audio-Komfort", L"Dashboard & Quick Control"),
-                         D2D1::RectF(left, y, left + cw, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+                         D2D1::RectF(left, y, left + cw - 150.0f, y + 26.0f), g_surface.FontTitle(), pal.textPrimary);
+        if (st.sessionActive && st.encrypted) {
+            g_ui.DrawPillBadge(g_surface,
+                               D2D1::RectF(left + cw - 138.0f, y + 1.0f, left + cw, y + 25.0f),
+                               st.encryptionLabel.empty() ? L"AES-256-GCM" : st.encryptionLabel,
+                               pal.success, D2D1::ColorF(pal.success.r, pal.success.g, pal.success.b, 0.16f), true);
+        } else if (!g_encryptionEnabled) {
+            g_ui.DrawPillBadge(g_surface,
+                               D2D1::RectF(left + cw - 138.0f, y + 1.0f, left + cw, y + 25.0f),
+                               Tr(L"Unverschlüsselt", L"Unencrypted"),
+                               pal.warning, D2D1::ColorF(pal.warning.r, pal.warning.g, pal.warning.b, 0.16f), false);
+        }
         y += 32.0f;
 
         // 1-Click Desktop Profiles
@@ -1160,6 +1207,101 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
             y += 180.0f;
         }
 
+        // Spatial Monitor Topology & Interactive Edge-KVM Map
+        {
+            D2D1_RECT_F tc{ left, y, left + cw, y + 198.0f };
+            g_ui.DrawCard(g_surface, tc);
+            g_ui.DrawTextBox(g_surface, Tr(L"Monitor-Topologie & Edge-KVM Übergangskante", L"Monitor Topology & Edge-KVM Transition Edge"),
+                             D2D1::RectF(tc.left + 14.0f, tc.top + 10.0f, tc.right - 14.0f, tc.top + 32.0f),
+                             g_surface.FontHeading(), pal.textPrimary);
+
+            D2D1_RECT_F canvas{ tc.left + 14.0f, tc.top + 38.0f, tc.right - 14.0f, tc.top + 144.0f };
+            g_ui.DrawCard(g_surface, canvas, true, false, false, 6.0f);
+
+            std::vector<s2p::MonitorDesc> topo = st.localMonitors;
+            if (topo.empty()) {
+                s2p::MonitorDesc fallback{};
+                fallback.index = 0;
+                fallback.right = 1920;
+                fallback.bottom = 1080;
+                fallback.width = 1920;
+                fallback.height = 1080;
+                fallback.isPrimary = true;
+                topo.push_back(fallback);
+            }
+            auto boxes = s2p::ComputeMonitorDiagramLayout(
+                topo, canvas.left, canvas.top, canvas.right - canvas.left, canvas.bottom - canvas.top,
+                12.0f, (g_selectedColorMon < 32u) ? (1u << g_selectedColorMon) : 0xFFFFFFFFu);
+
+            float minX = canvas.right, minY = canvas.bottom, maxX = canvas.left, maxY = canvas.top;
+            for (const auto& box : boxes) {
+                minX = std::min(minX, box.x);
+                minY = std::min(minY, box.y);
+                maxX = std::max(maxX, box.x + box.w);
+                maxY = std::max(maxY, box.y + box.h);
+
+                D2D1_RECT_F brc{ box.x, box.y, box.x + box.w, box.y + box.h };
+                D2D1_ROUNDED_RECT rrc{ brc, 5.0f, 5.0f };
+                D2D1_COLOR_F fillCol = box.isSelected
+                    ? D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.24f)
+                    : D2D1::ColorF(pal.textSecondary.r, pal.textSecondary.g, pal.textSecondary.b, 0.12f);
+                rt->FillRoundedRectangle(rrc, g_surface.Brush(fillCol));
+                rt->DrawRoundedRectangle(rrc, g_surface.Brush(box.isSelected ? pal.accent : pal.border), box.isSelected ? 2.0f : 1.0f);
+
+                std::wstring lbl = L"#" + std::to_wstring(box.monitorIndex + 1) + (box.isPrimary ? L" ★" : L"");
+                if (box.monitorIndex < topo.size() && box.h >= 34.0f && box.w >= 62.0f) {
+                    const auto& m = topo[box.monitorIndex];
+                    const int mw = (m.right > m.left) ? (m.right - m.left) : static_cast<int>(m.width);
+                    const int mh = (m.bottom > m.top) ? (m.bottom - m.top) : static_cast<int>(m.height);
+                    lbl += L"\r\n" + std::to_wstring(mw) + L"×" + std::to_wstring(mh);
+                }
+                g_ui.DrawTextBox(g_surface, lbl, brc, g_surface.FontCaption(),
+                                 box.isSelected ? pal.textPrimary : pal.textSecondary,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                if (box.monitorIndex < 8u) {
+                    g_ui.AddHit({ ID_MON_CARD_BASE + static_cast<int>(box.monitorIndex),
+                                  static_cast<int>(box.monitorIndex),
+                                  s2p::d2d::HitKind::Button, brc, 0, 0, true });
+                }
+            }
+
+            if (!boxes.empty() && g_edgeKvmMode != s2p::EdgeKvmMode::Off) {
+                D2D1_POINT_2F p0{}, p1{};
+                if (g_edgeKvmMode == s2p::EdgeKvmMode::Left) {
+                    p0 = D2D1::Point2F(minX - 4.0f, minY);
+                    p1 = D2D1::Point2F(minX - 4.0f, maxY);
+                } else if (g_edgeKvmMode == s2p::EdgeKvmMode::Right) {
+                    p0 = D2D1::Point2F(maxX + 4.0f, minY);
+                    p1 = D2D1::Point2F(maxX + 4.0f, maxY);
+                } else if (g_edgeKvmMode == s2p::EdgeKvmMode::Top) {
+                    p0 = D2D1::Point2F(minX, minY - 4.0f);
+                    p1 = D2D1::Point2F(maxX, minY - 4.0f);
+                } else {
+                    p0 = D2D1::Point2F(minX, maxY + 4.0f);
+                    p1 = D2D1::Point2F(maxX, maxY + 4.0f);
+                }
+                rt->DrawLine(p0, p1, g_surface.Brush(pal.accent), 3.5f);
+            }
+
+            const wchar_t* edgeBtns[5] = {
+                Tr(L"Edge: Aus", L"Edge: Off"),
+                Tr(L"Kante: Links", L"Edge: Left"),
+                Tr(L"Kante: Rechts", L"Edge: Right"),
+                Tr(L"Kante: Oben", L"Edge: Top"),
+                Tr(L"Kante: Unten", L"Edge: Bottom")
+            };
+            const float ebw = (cw - 28.0f - 32.0f) * 0.2f;
+            float ebx = tc.left + 14.0f;
+            for (int i = 0; i < 5; ++i) {
+                const bool activeEdge = (static_cast<int>(g_edgeKvmMode) == i);
+                g_ui.DrawButton(g_surface, ID_EDGE_MAP_BASE + i,
+                                D2D1::RectF(ebx, tc.top + 154.0f, ebx + ebw, tc.top + 186.0f),
+                                edgeBtns[i], activeEdge ? s2p::d2d::ButtonKind::Primary : s2p::d2d::ButtonKind::Secondary);
+                ebx += ebw + 8.0f;
+            }
+            y += 210.0f;
+        }
+
         // Inline Color / HDR Calibration Card
         {
             s2p::MonitorColorConfig cfg = g_engine ? g_engine->GetMonitorColorConfig(g_selectedColorMon) : s2p::MonitorColorConfig{};
@@ -1338,7 +1480,7 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
 
         // Card: KVM & Quick-HUD
         {
-            D2D1_RECT_F kc{ left, y, left + cw, y + 188.0f };
+            D2D1_RECT_F kc{ left, y, left + cw, y + 230.0f };
             g_ui.DrawCard(g_surface, kc);
             g_ui.DrawTextBox(g_surface, Tr(L"KVM & In-Stream Quick-HUD (100% Hook-Frei)", L"KVM & In-Stream Quick-HUD (100% Hook-Free)"),
                              D2D1::RectF(kc.left + 14.0f, kc.top + 10.0f, kc.right - 14.0f, kc.top + 32.0f),
@@ -1375,14 +1517,27 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
                                   D2D1::RectF(kc.left + 22.0f + half, kc.top + 134.0f, kc.right - 12.0f, kc.top + 172.0f),
                                   Tr(L"Quick-HUD Auto-Hide", L"Quick-HUD Auto-Hide"),
                                   Tr(L"Am oberen Rand einklappen", L"Collapse at top edge"), g_hudAutoHide);
-            y += 200.0f;
+
+            const wchar_t* kbLbls[2] = {
+                Tr(L"Tastatur: Scancode (Laptop-Layout)", L"Keyboard: Scancode (Laptop layout)"),
+                Tr(L"Tastatur: Unicode (PC-Layout)", L"Keyboard: Unicode (PC layout)")
+            };
+            const int kbIdx = std::clamp<int>(static_cast<int>(g_kvmKbMode), 0, 1);
+            g_rcDropKvmKb = D2D1::RectF(kc.left + 14.0f, kc.top + 182.0f, kc.left + 14.0f + half, kc.top + 214.0f);
+            g_ui.DrawDropdown(g_surface, ID_DROP_KVM_KB, g_rcDropKvmKb, kbLbls[kbIdx]);
+            g_ui.DrawTextBox(g_surface,
+                             Tr(L"Scancode: 1:1 Tastenposition · Unicode: exaktes PC-Layout (z.B. Umlaute).",
+                                L"Scancode: physical key pos · Unicode: exact PC-side character mapping."),
+                             D2D1::RectF(kc.left + 22.0f + half, kc.top + 180.0f, kc.right - 14.0f, kc.top + 216.0f),
+                             g_surface.FontCaption(), pal.textSecondary);
+            y += 242.0f;
         }
 
-        // Card: Configurable Hotkeys (Stream Window)
+        // Card: Configurable Hotkeys (Stream Window & Global Panic Release)
         {
-            D2D1_RECT_F hkRc{ left, y, left + cw, y + 232.0f };
+            D2D1_RECT_F hkRc{ left, y, left + cw, y + 270.0f };
             g_ui.DrawCard(g_surface, hkRc);
-            g_ui.DrawTextBox(g_surface, Tr(L"Stream-Fenster Tastenkürzel", L"Stream Window Hotkeys"),
+            g_ui.DrawTextBox(g_surface, Tr(L"Tastenkürzel (Stream & Notfall-Freigabe)", L"Hotkeys (Stream & Panic Release)"),
                              D2D1::RectF(hkRc.left + 14.0f, hkRc.top + 10.0f, hkRc.right - 150.0f, hkRc.top + 32.0f),
                              g_surface.FontHeading(), pal.textPrimary);
             g_ui.DrawButton(g_surface, ID_BTN_HK_RESET,
@@ -1390,17 +1545,19 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
                             Tr(L"Standard", L"Reset"), s2p::d2d::ButtonKind::Secondary);
 
             std::vector<s2p::HotkeyBinding> list = {
-                g_hotkeys.toggleKvm, g_hotkeys.toggleFullscreen, g_hotkeys.exitFullscreenKvm, g_hotkeys.toggleHud
+                g_hotkeys.toggleKvm, g_hotkeys.toggleFullscreen, g_hotkeys.exitFullscreenKvm,
+                g_hotkeys.toggleHud, g_hotkeys.panicRelease
             };
             auto conflicts = s2p::FindHotkeyConflicts(list);
-            const wchar_t* labels[4] = {
+            const wchar_t* labels[5] = {
                 Tr(L"KVM (Maus/Tastatur) umschalten", L"Toggle KVM capture"),
                 Tr(L"Vollbild / Fenster wechseln", L"Toggle Fullscreen"),
                 Tr(L"Vollbild & KVM verlassen", L"Exit Fullscreen & KVM"),
-                Tr(L"Quick-HUD ein-/ausblenden", L"Toggle Quick-HUD")
+                Tr(L"Quick-HUD ein-/ausblenden", L"Toggle Quick-HUD"),
+                Tr(L"Notfall-KVM-Freigabe (Global)", L"Emergency KVM Panic Release (Global)")
             };
             float hy = hkRc.top + 42.0f;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 bool rec = (g_recordingHotkeyIdx == i);
                 std::wstring keyTxt = rec ? Tr(L"Taste drücken...", L"Press key...") : s2p::FormatHotkey(list[i]);
                 g_ui.DrawHotkeyRow(g_surface, ID_HOTKEY_ROW_BASE + i,
@@ -1413,12 +1570,12 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
                                 L"Click a pill and press a key combination (ESC cancels)."),
                              D2D1::RectF(hkRc.left + 14.0f, hkRc.bottom - 28.0f, hkRc.right - 14.0f, hkRc.bottom - 8.0f),
                              g_surface.FontCaption(), pal.textSecondary);
-            y += 244.0f;
+            y += 282.0f;
         }
 
         // Card: Darstellung, System, Firewall & Trusted Laptops
         {
-            D2D1_RECT_F sc{ left, y, left + cw, y + 186.0f };
+            D2D1_RECT_F sc{ left, y, left + cw, y + 226.0f };
             g_ui.DrawCard(g_surface, sc);
             g_ui.DrawTextBox(g_surface, Tr(L"Darstellung, System & Sicherheit", L"Appearance, System & Security"),
                              D2D1::RectF(sc.left + 14.0f, sc.top + 10.0f, sc.right - 14.0f, sc.top + 32.0f),
@@ -1442,6 +1599,12 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
             g_ui.DrawToggleSwitch(g_surface, ID_TOG_AUTOUPDATE,
                                   D2D1::RectF(sc.left + 22.0f + half, sc.top + 86.0f, sc.right - 12.0f, sc.top + 122.0f),
                                   Tr(L"Automatisch auf Updates prüfen", L"Auto-check for updates"), L"", g_autoUpdate);
+            g_ui.DrawToggleSwitch(g_surface, ID_TOG_ENCRYPT,
+                                  D2D1::RectF(sc.left + 12.0f, sc.top + 128.0f, sc.right - 12.0f, sc.top + 166.0f),
+                                  Tr(L"LAN-Verschlüsselung (ECDH + AES-256-GCM)", L"LAN Encryption (ECDH + AES-256-GCM)"),
+                                  Tr(L"Verschlüsselt Video, Audio, KVM & Dateitransfer (ab nächster Session)",
+                                     L"Encrypts video, audio, KVM & file transfers (next session)"),
+                                  g_encryptionEnabled);
 
             const float bw3 = (cw - 28.0f - 16.0f) / 3.0f;
             float bx = sc.left + 14.0f;
@@ -1449,15 +1612,15 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
             std::wstring updLbl = g_updateBusy.load() ? Tr(L"Prüfe...", L"Checking...")
                 : (updAvail ? (L"Update: v" + s2p::FormatAppVersion(g_pendingUpdate.version))
                             : Tr(L"Updates prüfen", L"Check updates"));
-            g_ui.DrawButton(g_surface, ID_BTN_UPDATE, D2D1::RectF(bx, sc.top + 134.0f, bx + bw3, sc.top + 168.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_UPDATE, D2D1::RectF(bx, sc.top + 176.0f, bx + bw3, sc.top + 210.0f),
                             updLbl, updAvail ? s2p::d2d::ButtonKind::Primary : s2p::d2d::ButtonKind::Secondary, !g_updateBusy.load());
             bx += bw3 + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, sc.top + 134.0f, bx + bw3, sc.top + 168.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, sc.top + 176.0f, bx + bw3, sc.top + 210.0f),
                             Tr(L"Firewall-Ports", L"Firewall Ports"), s2p::d2d::ButtonKind::Secondary);
             bx += bw3 + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_TRUSTED, D2D1::RectF(bx, sc.top + 134.0f, sc.right - 14.0f, sc.top + 168.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_TRUSTED, D2D1::RectF(bx, sc.top + 176.0f, sc.right - 14.0f, sc.top + 210.0f),
                             Tr(L"Vertraute Laptops", L"Trusted Laptops"), s2p::d2d::ButtonKind::Secondary, true, s2p::d2d::IconKind::Shield);
-            y += 198.0f;
+            y += 238.0f;
         }
     } else {
         // ==================== TAB 4: DIAGNOSE ====================
@@ -1466,10 +1629,13 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
         y += 34.0f;
 
         {
-            D2D1_RECT_F dc{ left, y, left + cw, y + 118.0f };
+            D2D1_RECT_F dc{ left, y, left + cw, y + 128.0f };
             g_ui.DrawCard(g_surface, dc);
             std::wostringstream sum;
-            sum << L"Version: v" << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"  |  " << st.stateText << L"\r\nPC-IPs: ";
+            sum << L"Version: v" << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"  |  " << st.stateText
+                << L"  |  " << (st.encrypted ? (st.encryptionLabel.empty() ? L"AES-256-GCM" : st.encryptionLabel)
+                                             : (g_encryptionEnabled ? Tr(L"AES-GCM bereit", L"AES-GCM ready") : Tr(L"Unverschlüsselt", L"Unencrypted")))
+                << L"\r\nPC-IPs: ";
             for (size_t i = 0; i < st.localIps.size(); ++i) {
                 if (i > 0) sum << L", ";
                 sum << s2p::Utf8ToWide(st.localIps[i]);
@@ -1478,27 +1644,33 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
                 const auto& s0 = st.streams[0];
                 sum << L"\r\nStream #0: " << s0.width << L"×" << s0.height << L" · " << s0.codecName
                     << L" · " << std::fixed << std::setprecision(1) << s0.fps << L" FPS · Dec "
-                    << s0.avgDecodeMs << L" ms · Jitter " << s0.networkJitterMs << L" ms · FEC "
-                    << s0.fecPacketsRecovered << L" / " << s0.fecFramesDropped;
+                    << s0.avgDecodeMs << L" ms · Jitter " << s0.networkJitterMs << L" ms · FEC L"
+                    << static_cast<int>(st.fecLevel) << L" (" << s0.fecPacketsRecovered << L"/" << s0.fecFramesDropped << L")";
+                if (st.fileQosLimitBps > 0) {
+                    sum << L" · QoS " << (st.fileQosLimitBps / (1024ull * 1024ull)) << L" MB/s";
+                }
             }
             g_ui.DrawTextBox(g_surface, sum.str(),
-                             D2D1::RectF(dc.left + 14.0f, dc.top + 10.0f, dc.right - 14.0f, dc.top + 68.0f),
+                             D2D1::RectF(dc.left + 14.0f, dc.top + 10.0f, dc.right - 14.0f, dc.top + 76.0f),
                              g_surface.FontBody(), pal.textPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
-            const float bw = (cw - 28.0f - 24.0f) * 0.25f;
+            const float bw = (cw - 28.0f - 32.0f) * 0.2f;
             float bx = dc.left + 14.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOGDIR, D2D1::RectF(bx, dc.top + 74.0f, bx + bw, dc.top + 106.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOGDIR, D2D1::RectF(bx, dc.top + 84.0f, bx + bw, dc.top + 116.0f),
                             Tr(L"Log-Ordner", L"Log Folder"), s2p::d2d::ButtonKind::Secondary, true, s2p::d2d::IconKind::Folder);
             bx += bw + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOG, D2D1::RectF(bx, dc.top + 74.0f, bx + bw, dc.top + 106.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_OPEN_LOG, D2D1::RectF(bx, dc.top + 84.0f, bx + bw, dc.top + 116.0f),
                             Tr(L"Log öffnen", L"Open Log"), s2p::d2d::ButtonKind::Secondary);
             bx += bw + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_COPY_LOG, D2D1::RectF(bx, dc.top + 74.0f, bx + bw, dc.top + 106.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_COPY_LOG, D2D1::RectF(bx, dc.top + 84.0f, bx + bw, dc.top + 116.0f),
                             Tr(L"Log kopieren", L"Copy Log"), s2p::d2d::ButtonKind::Secondary);
             bx += bw + 8.0f;
-            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, dc.top + 74.0f, dc.right - 14.0f, dc.top + 106.0f),
+            g_ui.DrawButton(g_surface, ID_BTN_DIAG_ZIP, D2D1::RectF(bx, dc.top + 84.0f, bx + bw, dc.top + 116.0f),
+                            Tr(L"Diagnose-ZIP", L"Export ZIP"), s2p::d2d::ButtonKind::AccentSoft, true, s2p::d2d::IconKind::Download);
+            bx += bw + 8.0f;
+            g_ui.DrawButton(g_surface, ID_BTN_FIREWALL, D2D1::RectF(bx, dc.top + 84.0f, dc.right - 14.0f, dc.top + 116.0f),
                             Tr(L"Firewall", L"Firewall"), s2p::d2d::ButtonKind::Secondary);
-            y += 130.0f;
+            y += 140.0f;
         }
 
         {
@@ -1678,6 +1850,10 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
             g_edgeKvmMode = static_cast<s2p::EdgeKvmMode>(std::clamp(idx, 0, 4));
             SaveUintPref(L"EdgeKvmMode", static_cast<uint32_t>(g_edgeKvmMode));
             if (g_engine) g_engine->SetEdgeKvmMode(g_edgeKvmMode);
+        } else if (res.dropdownId == ID_DROP_KVM_KB) {
+            g_kvmKbMode = static_cast<s2p::KvmKeyboardMode>(std::clamp(idx, 0, 1));
+            SaveUintPref(L"KvmKeyboardMode", static_cast<uint32_t>(g_kvmKbMode));
+            if (g_engine) g_engine->SetKvmKeyboardMode(g_kvmKbMode);
         } else if (res.dropdownId == ID_DROP_THEME) {
             g_themeMode = std::clamp(idx, 0, 2);
             SaveUintPref(L"ThemeMode", static_cast<uint32_t>(g_themeMode));
@@ -1738,6 +1914,13 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
                           { Tr(L"Aus", L"Off"), Tr(L"Linker Rand", L"Left edge"), Tr(L"Rechter Rand", L"Right edge"),
                             Tr(L"Oberer Rand", L"Top edge"), Tr(L"Unterer Rand", L"Bottom edge") },
                           static_cast<int>(g_edgeKvmMode));
+        return;
+    }
+    if (id == ID_DROP_KVM_KB) {
+        g_ui.OpenDropdown(ID_DROP_KVM_KB, g_rcDropKvmKb,
+                          { Tr(L"Scancode (Laptop-Layout)", L"Scancode (Laptop layout)"),
+                            Tr(L"Unicode (PC-Layout)", L"Unicode (PC layout)") },
+                          static_cast<int>(g_kvmKbMode));
         return;
     }
     if (id == ID_DROP_THEME) {
@@ -1898,6 +2081,7 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
         g_recordingHotkeyIdx = -1;
         s2p::SaveReceiverHotkeys(GetReceiverIniPath(), g_hotkeys);
         if (g_engine) g_engine->SetReceiverHotkeys(g_hotkeys);
+        ApplyReceiverPanicHotkey(hwnd);
         ShowToast(Tr(L"Standard-Tastenkürzel wiederhergestellt", L"Default hotkeys restored"));
         break;
 
@@ -1918,6 +2102,13 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
             KillTimer(hwnd, TIMER_UPDATE_CHECK);
             g_nextPeriodicUpdateMs = 0;
         }
+        break;
+    case ID_TOG_ENCRYPT:
+        g_encryptionEnabled = !g_encryptionEnabled;
+        SaveBoolPref(L"EncryptionEnabled", g_encryptionEnabled);
+        if (g_engine) g_engine->SetEncryptionEnabled(g_encryptionEnabled);
+        ShowToast(Tr(L"LAN-Verschlüsselung ab nächster Session aktiv",
+                     L"LAN encryption takes effect on next session"));
         break;
     case ID_BTN_SIDEBAR_UPDATE:
     case ID_BTN_UPDATE:
@@ -1959,6 +2150,34 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
             }
             CloseClipboard();
             ShowToast(Tr(L"Diagnose-Protokoll kopiert", L"Diagnostics log copied"));
+        }
+        break;
+    }
+    case ID_BTN_DIAG_ZIP: {
+        std::wostringstream rep;
+        rep << L"Role: Receiver (PC)\r\nVersion: " << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"\r\n";
+        rep << L"EncryptionEnabled: " << (g_encryptionEnabled ? 1 : 0)
+            << L" | EdgeKvmMode: " << static_cast<int>(g_edgeKvmMode)
+            << L" | KvmKeyboardMode: " << static_cast<int>(g_kvmKbMode) << L"\r\n";
+        if (g_engine) {
+            const auto st = g_engine->GetStatus();
+            rep << L"State: " << st.stateText << L" | SessionActive: " << (st.sessionActive ? 1 : 0)
+                << L" | Encrypted: " << (st.encrypted ? 1 : 0)
+                << L" | FEC Level: " << static_cast<int>(st.fecLevel)
+                << L" | QoS Limit: " << st.fileQosLimitBps << L" B/s\r\n";
+            for (const auto& s : st.streams) {
+                rep << L"Stream #" << s.index << L": " << s.width << L"x" << s.height
+                    << L" | " << s.codecName << L" | " << s.fps << L" FPS | Dec "
+                    << s.avgDecodeMs << L" ms | Jitter " << s.networkJitterMs << L" ms\r\n";
+            }
+        }
+        std::wstring zipPath;
+        if (s2p::ExportDiagnosticBundle(L"Receiver", GetReceiverIniPath(), rep.str(), zipPath)) {
+            std::wstring arg = L"/select,\"" + zipPath + L"\"";
+            ShellExecuteW(hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            ShowToast(Tr(L"Diagnose-ZIP erstellt", L"Diagnostic ZIP exported"));
+        } else {
+            ShowToast(Tr(L"Diagnose-ZIP fehlgeschlagen", L"Failed to export diagnostic ZIP"), true);
         }
         break;
     }
@@ -2007,7 +2226,11 @@ void HandleUiInteraction(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
         break;
 
     default:
-        if (id >= ID_HOTKEY_ROW_BASE && id <= ID_HOTKEY_ROW_BASE + 3) {
+        if (id >= ID_EDGE_MAP_BASE && id <= ID_EDGE_MAP_BASE + 4) {
+            g_edgeKvmMode = static_cast<s2p::EdgeKvmMode>(id - ID_EDGE_MAP_BASE);
+            SaveUintPref(L"EdgeKvmMode", static_cast<uint32_t>(g_edgeKvmMode));
+            if (g_engine) g_engine->SetEdgeKvmMode(g_edgeKvmMode);
+        } else if (id >= ID_HOTKEY_ROW_BASE && id <= ID_HOTKEY_ROW_BASE + 4) {
             int slot = id - ID_HOTKEY_ROW_BASE;
             g_recordingHotkeyIdx = (g_recordingHotkeyIdx == slot) ? -1 : slot;
         } else if (id >= ID_BTN_HIST_EXPL_BASE && id < ID_BTN_HIST_EXPL_BASE + 20) {
@@ -2084,10 +2307,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (g_recordingHotkeyIdx == 1) g_hotkeys.toggleFullscreen = nb;
         else if (g_recordingHotkeyIdx == 2) g_hotkeys.exitFullscreenKvm = nb;
         else if (g_recordingHotkeyIdx == 3) g_hotkeys.toggleHud = nb;
+        else if (g_recordingHotkeyIdx == 4) g_hotkeys.panicRelease = nb;
 
         g_recordingHotkeyIdx = -1;
         s2p::SaveReceiverHotkeys(GetReceiverIniPath(), g_hotkeys);
         if (g_engine) g_engine->SetReceiverHotkeys(g_hotkeys);
+        ApplyReceiverPanicHotkey(hwnd);
         ShowToast(Tr(L"Tastenkürzel gespeichert: ", L"Hotkey saved: ") + s2p::FormatHotkey(nb));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -2099,6 +2324,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_wmShowExisting != 0) ChangeWindowMessageFilterEx(hwnd, g_wmShowExisting, MSGFLT_ALLOW, nullptr);
 
         g_surface.Init(hwnd, ResolveDarkTheme());
+        ApplyReceiverPanicHotkey(hwnd);
         RefreshAudioDeviceList();
         RefreshRemoteLaptopList();
         DragAcceptFiles(hwnd, TRUE);
@@ -2114,6 +2340,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, TIMER_UPDATE_CHECK, s2p::kAutoUpdateInitialDelayMs, nullptr);
         }
         return 0;
+
+    case WM_HOTKEY:
+        if (wp == HOTKEY_ID_PANIC_RELEASE) {
+            if (g_engine) g_engine->ForcePanicReleaseAll();
+            ShowToast(Tr(L"KVM Notfall-Freigabe ausgelöst", L"Emergency KVM release triggered"));
+            return 0;
+        }
+        break;
 
     case WM_ERASEBKGND:
         return 1;
@@ -2493,6 +2727,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (cmd == IDM_SHOW) ShowMainWindow(hwnd);
         else if (cmd == IDM_SHOW_STREAMS && g_engine) g_engine->ShowHiddenStreamWindows();
+        else if (cmd >= IDM_PROFILE_BASE + 1 && cmd <= IDM_PROFILE_BASE + 3) {
+            auto profId = static_cast<s2p::DesktopProfileId>(cmd - IDM_PROFILE_BASE);
+            if (g_engine) g_engine->ApplyDesktopProfile(profId);
+            ShowToast(std::wstring(Tr(L"Profil aktiviert: ", L"Profile active: ")) +
+                      s2p::DesktopProfileShortLabel(profId, s2p::lang::IsEnglish()));
+        }
         else if (cmd == IDM_OPEN_LOG) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         else if (cmd == IDM_OPEN_LOGDIR) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogDirectory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         else if (cmd == IDM_CHECK_UPDATE) {
@@ -2534,6 +2774,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, TIMER_TELEMETRY);
         KillTimer(hwnd, TIMER_TRAY_RETRY);
         KillTimer(hwnd, TIMER_UPDATE_CHECK);
+        UnregisterHotKey(hwnd, HOTKEY_ID_PANIC_RELEASE);
         DismissPinPopupWindow();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_trayIconAdded = false;
@@ -2624,6 +2865,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     g_edgeKvmMode = static_cast<s2p::EdgeKvmMode>(std::clamp<int>(static_cast<int>(LoadUintPref(L"EdgeKvmMode", 0)), 0, 4));
     g_mouseSpeedPct = std::clamp<uint32_t>(LoadUintPref(L"KvmMouseSpeedPct", 150), 50u, 300u);
     g_scrollSpeedPct = std::clamp<uint32_t>(LoadUintPref(L"KvmScrollSpeedPct", 200), 50u, 400u);
+    g_encryptionEnabled = LoadBoolPref(L"EncryptionEnabled", 1);
+    g_kvmKbMode = static_cast<s2p::KvmKeyboardMode>(std::clamp<int>(static_cast<int>(LoadUintPref(L"KvmKeyboardMode", 0)), 0, 1));
     g_autoUpdate = LoadBoolPref(L"AutoUpdateCheck", 1);
     g_skippedUpdateTag = LoadStrPref(L"SkippedUpdateTag", L"");
     g_autostart = s2p::IsAutostartEnabled();
@@ -2644,6 +2887,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     engine.SetEdgeKvmMode(g_edgeKvmMode);
     engine.SetKvmMouseSpeedPct(g_mouseSpeedPct);
     engine.SetKvmScrollSpeedPct(g_scrollSpeedPct);
+    engine.SetEncryptionEnabled(g_encryptionEnabled);
+    engine.SetKvmKeyboardMode(g_kvmKbMode);
     engine.SetReceiverHotkeys(g_hotkeys);
     engine.SetActiveProfile(g_activeProfile);
 

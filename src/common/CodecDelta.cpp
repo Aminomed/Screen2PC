@@ -1,10 +1,280 @@
 #include "CodecDelta.h"
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#include <immintrin.h>
+#endif
 
 namespace s2p {
 
+struct DeltaSliceExecutor {
+    uint32_t workerCount = 1;
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cvStart;
+    std::condition_variable cvDone;
+    bool exitFlag = false;
+    uint64_t generation = 0;
+    size_t taskCount = 0;
+    std::atomic<size_t> nextTask{ 0 };
+    std::atomic<size_t> remaining{ 0 };
+    std::function<void(size_t, size_t)> activeFn;
+
+    DeltaSliceExecutor() {
+        uint32_t hc = std::thread::hardware_concurrency();
+        workerCount = std::clamp<uint32_t>(hc == 0 ? 2u : hc, 1u, 4u);
+    }
+
+    ~DeltaSliceExecutor() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            exitFlag = true;
+            ++generation;
+        }
+        cvStart.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void EnsureStarted() {
+        if (!workers.empty() || workerCount <= 1) return;
+        for (uint32_t slot = 1; slot < workerCount; ++slot) {
+            workers.emplace_back([this, slot]() { WorkerLoop(slot); });
+        }
+    }
+
+    void WorkerLoop(size_t slot) {
+        uint64_t seenGen = 0;
+        for (;;) {
+            std::function<void(size_t, size_t)> fnCopy;
+            size_t countCopy = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cvStart.wait(lk, [&]() { return exitFlag || generation != seenGen; });
+                if (exitFlag) break;
+                seenGen = generation;
+                fnCopy = activeFn;
+                countCopy = taskCount;
+            }
+            while (true) {
+                size_t idx = nextTask.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= countCopy) break;
+                fnCopy(idx, slot);
+            }
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(mtx);
+                cvDone.notify_one();
+            }
+        }
+    }
+
+    template <typename Fn>
+    void Run(size_t count, Fn&& fn) {
+        if (count == 0) return;
+        if (count == 1 || workerCount <= 1) {
+            for (size_t i = 0; i < count; ++i) fn(i, 0);
+            return;
+        }
+        EnsureStarted();
+        const size_t activeWorkers = workers.size();
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            activeFn = std::forward<Fn>(fn);
+            taskCount = count;
+            nextTask.store(0, std::memory_order_release);
+            remaining.store(activeWorkers, std::memory_order_release);
+            ++generation;
+        }
+        cvStart.notify_all();
+
+        while (true) {
+            size_t idx = nextTask.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= count) break;
+            activeFn(idx, 0);
+        }
+
+        std::unique_lock<std::mutex> lk(mtx);
+        cvDone.wait(lk, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+        activeFn = nullptr;
+    }
+};
+
 namespace {
+
+bool DetectAvx2Runtime() {
+#if defined(_M_X64) || defined(_M_IX86)
+    int cpuInfo[4]{};
+    __cpuid(cpuInfo, 0);
+    if (cpuInfo[0] < 7) return false;
+    __cpuid(cpuInfo, 1);
+    const bool hasOsXsave = (cpuInfo[2] & (1 << 27)) != 0;
+    const bool hasAvx     = (cpuInfo[2] & (1 << 28)) != 0;
+    if (!hasOsXsave || !hasAvx) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ull) != 0x6ull) return false;
+    __cpuidex(cpuInfo, 7, 0);
+    return (cpuInfo[1] & (1 << 5)) != 0;
+#else
+    return false;
+#endif
+}
+
+bool HasAvx2Support() {
+    static const bool s_avx2 = DetectAvx2Runtime();
+    return s_avx2;
+}
+
+#if defined(_M_X64) || defined(_M_IX86)
+__declspec(noinline) bool RowsDifferAvx2(const uint8_t* a, const uint8_t* b, size_t bytes) {
+    size_t i = 0;
+    while (i + 32 <= bytes) {
+        __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+        __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+        __m256i eq = _mm256_cmpeq_epi8(va, vb);
+        if (_mm256_movemask_epi8(eq) != -1) {
+            _mm256_zeroupper();
+            return true;
+        }
+        i += 32;
+    }
+    _mm256_zeroupper();
+    if (i < bytes) {
+        return std::memcmp(a + i, b + i, bytes - i) != 0;
+    }
+    return false;
+}
+
+__declspec(noinline) void XorAndCopyRowAvx2(const uint8_t* srcRow,
+                                            uint8_t* prevRow,
+                                            uint8_t* xorRow,
+                                            size_t rowBytes) {
+    size_t b = 0;
+    while (b + 32 <= rowBytes) {
+        __m256i sv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcRow + b));
+        __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevRow + b));
+        __m256i xv = _mm256_xor_si256(sv, pv);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(xorRow + b), xv);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(prevRow + b), sv);
+        b += 32;
+    }
+    _mm256_zeroupper();
+    for (; b + 8 <= rowBytes; b += 8) {
+        uint64_t sv, pv;
+        std::memcpy(&sv, srcRow + b, 8);
+        std::memcpy(&pv, prevRow + b, 8);
+        uint64_t xv = sv ^ pv;
+        std::memcpy(xorRow + b, &xv, 8);
+        std::memcpy(prevRow + b, &sv, 8);
+    }
+    for (; b < rowBytes; ++b) {
+        xorRow[b] = srcRow[b] ^ prevRow[b];
+        prevRow[b] = srcRow[b];
+    }
+}
+
+__declspec(noinline) void XorApplyRowAvx2(uint8_t* dstRow, const uint8_t* xorRow, size_t rowBytes) {
+    size_t b = 0;
+    while (b + 32 <= rowBytes) {
+        __m256i dv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dstRow + b));
+        __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xorRow + b));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dstRow + b), _mm256_xor_si256(dv, xv));
+        b += 32;
+    }
+    _mm256_zeroupper();
+    for (; b + 8 <= rowBytes; b += 8) {
+        uint64_t dv, xv;
+        std::memcpy(&dv, dstRow + b, 8);
+        std::memcpy(&xv, xorRow + b, 8);
+        dv ^= xv;
+        std::memcpy(dstRow + b, &dv, 8);
+    }
+    for (; b < rowBytes; ++b) {
+        dstRow[b] ^= xorRow[b];
+    }
+}
+#endif
+
+inline bool RowsDifferFast(const uint8_t* a, const uint8_t* b, size_t bytes, bool useAvx2) {
+#if defined(_M_X64) || defined(_M_IX86)
+    if (useAvx2 && bytes >= 32) {
+        return RowsDifferAvx2(a, b, bytes);
+    }
+#else
+    (void)useAvx2;
+#endif
+    return std::memcmp(a, b, bytes) != 0;
+}
+
+inline void XorAndCopyRowFast(const uint8_t* srcRow, uint8_t* prevRow, uint8_t* xorRow, size_t rowBytes, bool useAvx2) {
+#if defined(_M_X64) || defined(_M_IX86)
+    if (useAvx2 && rowBytes >= 32) {
+        XorAndCopyRowAvx2(srcRow, prevRow, xorRow, rowBytes);
+        return;
+    }
+#else
+    (void)useAvx2;
+#endif
+    size_t b = 0;
+    for (; b + 8 <= rowBytes; b += 8) {
+        uint64_t sv, pv;
+        std::memcpy(&sv, srcRow + b, 8);
+        std::memcpy(&pv, prevRow + b, 8);
+        uint64_t xv = sv ^ pv;
+        std::memcpy(xorRow + b, &xv, 8);
+        std::memcpy(prevRow + b, &sv, 8);
+    }
+    for (; b < rowBytes; ++b) {
+        xorRow[b] = srcRow[b] ^ prevRow[b];
+        prevRow[b] = srcRow[b];
+    }
+}
+
+inline void XorApplyRowFast(uint8_t* dstRow, const uint8_t* xorRow, size_t rowBytes, bool useAvx2) {
+#if defined(_M_X64) || defined(_M_IX86)
+    if (useAvx2 && rowBytes >= 32) {
+        XorApplyRowAvx2(dstRow, xorRow, rowBytes);
+        return;
+    }
+#else
+    (void)useAvx2;
+#endif
+    size_t b = 0;
+    for (; b + 8 <= rowBytes; b += 8) {
+        uint64_t dv, xv;
+        std::memcpy(&dv, dstRow + b, 8);
+        std::memcpy(&xv, xorRow + b, 8);
+        dv ^= xv;
+        std::memcpy(dstRow + b, &dv, 8);
+    }
+    for (; b < rowBytes; ++b) {
+        dstRow[b] ^= xorRow[b];
+    }
+}
+
+bool AreRectsDisjoint(const std::vector<DeltaRect>& rects) {
+    for (size_t i = 0; i < rects.size(); ++i) {
+        const auto& a = rects[i];
+        const uint64_t ax1 = static_cast<uint64_t>(a.x) + a.w;
+        const uint64_t ay1 = static_cast<uint64_t>(a.y) + a.h;
+        for (size_t j = i + 1; j < rects.size(); ++j) {
+            const auto& b = rects[j];
+            const uint64_t bx1 = static_cast<uint64_t>(b.x) + b.w;
+            const uint64_t by1 = static_cast<uint64_t>(b.y) + b.h;
+            if (a.x < bx1 && ax1 > b.x && a.y < by1 && ay1 > b.y) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 constexpr uint32_t kDeltaMagicV1 = 0x444C5431; // "DLT1" (legacy RLE)
 constexpr uint32_t kDeltaMagicV2 = 0x444C5432; // "DLT2" (LZ4 + XOR + MoveRects + FastMotion)
@@ -557,6 +827,18 @@ std::vector<DeltaRect> DeltaEncoder::MergeAndBoundRects(const std::vector<DeltaR
     return out;
 }
 
+DeltaEncoder::DeltaEncoder() : m_pool(std::make_unique<DeltaSliceExecutor>()) {}
+DeltaEncoder::~DeltaEncoder() = default;
+
+bool DeltaEncoder::IsAvx2Enabled() {
+    return HasAvx2Support();
+}
+
+uint32_t DeltaEncoder::SliceWorkerCount() {
+    uint32_t hc = std::thread::hardware_concurrency();
+    return std::clamp<uint32_t>(hc == 0 ? 2u : hc, 1u, 4u);
+}
+
 void DeltaEncoder::Reset() {
     m_width = 0;
     m_height = 0;
@@ -582,6 +864,7 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
         return false;
     }
 
+    const bool useAvx2 = HasAvx2Support();
     const bool dimChanged = (width != m_width || height != m_height ||
                              m_prevFrame.size() != static_cast<size_t>(width) * height * 4);
     outIsKeyframe = forceKeyframe || dimChanged;
@@ -631,7 +914,7 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
                     for (uint32_t row = 0; row < th; ++row) {
                         const uint8_t* curRow = bgraFrame + static_cast<size_t>(py + row) * strideBytes + static_cast<size_t>(px) * 4;
                         const uint8_t* prevRow = m_prevFrame.data() + (static_cast<size_t>(py + row) * width + px) * 4;
-                        if (std::memcmp(curRow, prevRow, rowBytes) != 0) {
+                        if (RowsDifferFast(curRow, prevRow, rowBytes, useAvx2)) {
                             dirty = true;
                             break;
                         }
@@ -704,7 +987,31 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
 
     const bool preferQoi = (outIsKeyframe ||
                            (!useFastMotion && totalArea > 0 && (dirtyArea * 100ULL >= totalArea * 20ULL)));
-    bool usedAnyQoi = false;
+
+    const uint32_t workers = m_pool ? m_pool->workerCount : 1u;
+    std::vector<DeltaRect> workRects;
+    workRects.reserve(rects.size() + 4);
+    for (const auto& r : rects) {
+        const uint64_t area = static_cast<uint64_t>(r.w) * r.h;
+        if (workers > 1 && r.h >= 256 && area >= 256ULL * 256ULL) {
+            const uint32_t nSlices = std::min<uint32_t>(workers, r.h / 128u);
+            if (nSlices >= 2) {
+                uint32_t curY = r.y;
+                const uint32_t baseH = r.h / nSlices;
+                uint32_t remH = r.h % nSlices;
+                for (uint32_t s = 0; s < nSlices; ++s) {
+                    uint32_t sh = baseH + (remH > 0 ? 1u : 0u);
+                    if (remH > 0) --remH;
+                    if (sh > 0) {
+                        workRects.push_back(DeltaRect{ r.x, curY, r.w, sh });
+                        curY += sh;
+                    }
+                }
+                continue;
+            }
+        }
+        workRects.push_back(r);
+    }
 
     outPayload.clear();
     outPayload.resize(sizeof(DeltaBlobHeaderV2) + validMoves.size() * sizeof(DeltaMoveRectWire));
@@ -720,7 +1027,13 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
         std::memcpy(outPayload.data() + sizeof(DeltaBlobHeaderV2) + i * sizeof(DeltaMoveRectWire), &mw, sizeof(mw));
     }
 
-    for (const auto& r : rects) {
+    auto encodeSingleRect = [&](const DeltaRect& r,
+                                std::vector<uint8_t>& scratchRaw,
+                                std::vector<uint8_t>& scratchCompressed,
+                                std::vector<uint32_t>& lz4Hash,
+                                DeltaRectHeaderV2& outRh,
+                                bool& outUsedQoi) {
+        outUsedQoi = false;
         const size_t fullBytes = static_cast<size_t>(r.w) * r.h * 4;
         DeltaRectFlags encoding = outIsKeyframe ? kRectEncodingRawLz4 : kRectEncodingXorLz4;
         size_t uncompBytes = fullBytes;
@@ -732,8 +1045,8 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
             uint32_t sw = (r.w + 1) / 2;
             uint32_t sh = (r.h + 1) / 2;
             uncompBytes = static_cast<size_t>(sw) * sh * 4;
-            m_scratchRaw.resize(uncompBytes);
-            uint32_t* dstPx = reinterpret_cast<uint32_t*>(m_scratchRaw.data());
+            scratchRaw.resize(uncompBytes);
+            uint32_t* dstPx = reinterpret_cast<uint32_t*>(scratchRaw.data());
 
             for (uint32_t sy = 0; sy < sh; ++sy) {
                 uint32_t y0 = std::min(r.h - 1, sy * 2);
@@ -754,85 +1067,119 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
                     dstPrev[col] = subRow[col / 2];
                 }
             }
-            CompressLz4Block(m_scratchRaw.data(), uncompBytes, m_scratchCompressed, m_lz4Hash);
-            payloadData = m_scratchCompressed.data();
-            payloadLen = m_scratchCompressed.size();
+            CompressLz4Block(scratchRaw.data(), uncompBytes, scratchCompressed, lz4Hash);
+            payloadData = scratchCompressed.data();
+            payloadLen = scratchCompressed.size();
         } else if (preferQoi && fullBytes >= 64) {
-            EncodeQoiRectBgra(bgraFrame, strideBytes, m_prevFrame.data(), width, r.x, r.y, r.w, r.h, m_scratchCompressed);
-            if (m_scratchCompressed.size() < fullBytes) {
+            EncodeQoiRectBgra(bgraFrame, strideBytes, m_prevFrame.data(), width, r.x, r.y, r.w, r.h, scratchCompressed);
+            if (scratchCompressed.size() < fullBytes) {
                 encoding = kRectEncodingQoi;
-                payloadData = m_scratchCompressed.data();
-                payloadLen = m_scratchCompressed.size();
-                usedAnyQoi = true;
+                payloadData = scratchCompressed.data();
+                payloadLen = scratchCompressed.size();
+                outUsedQoi = true;
             } else {
                 encoding = kRectEncodingRawUncomp;
-                m_scratchRaw.resize(fullBytes);
+                scratchRaw.resize(fullBytes);
                 for (uint32_t row = 0; row < r.h; ++row) {
                     const uint8_t* srcRow = bgraFrame + static_cast<size_t>(r.y + row) * strideBytes + static_cast<size_t>(r.x) * 4;
-                    std::memcpy(m_scratchRaw.data() + static_cast<size_t>(row) * r.w * 4, srcRow, static_cast<size_t>(r.w) * 4);
+                    std::memcpy(scratchRaw.data() + static_cast<size_t>(row) * r.w * 4, srcRow, static_cast<size_t>(r.w) * 4);
                 }
-                payloadData = m_scratchRaw.data();
+                payloadData = scratchRaw.data();
                 payloadLen = fullBytes;
             }
         } else {
             if (encoding == kRectEncodingXorLz4) {
-                m_scratchRaw.resize(fullBytes);
+                scratchRaw.resize(fullBytes);
+                const size_t rowBytes = static_cast<size_t>(r.w) * 4;
                 for (uint32_t row = 0; row < r.h; ++row) {
                     const uint8_t* srcRow = bgraFrame + static_cast<size_t>(r.y + row) * strideBytes + static_cast<size_t>(r.x) * 4;
                     uint8_t* prevRow = m_prevFrame.data() + (static_cast<size_t>(r.y + row) * width + r.x) * 4;
-                    uint8_t* xorRow = m_scratchRaw.data() + static_cast<size_t>(row) * r.w * 4;
-
-                    size_t rowBytes = static_cast<size_t>(r.w) * 4;
-                    size_t b = 0;
-                    for (; b + 8 <= rowBytes; b += 8) {
-                        uint64_t sv, pv;
-                        std::memcpy(&sv, srcRow + b, 8);
-                        std::memcpy(&pv, prevRow + b, 8);
-                        uint64_t xv = sv ^ pv;
-                        std::memcpy(xorRow + b, &xv, 8);
-                        std::memcpy(prevRow + b, &sv, 8);
-                    }
-                    for (; b < rowBytes; ++b) {
-                        xorRow[b] = srcRow[b] ^ prevRow[b];
-                        prevRow[b] = srcRow[b];
-                    }
+                    uint8_t* xorRow = scratchRaw.data() + static_cast<size_t>(row) * rowBytes;
+                    XorAndCopyRowFast(srcRow, prevRow, xorRow, rowBytes, useAvx2);
                 }
             } else {
-                m_scratchRaw.resize(fullBytes);
+                scratchRaw.resize(fullBytes);
                 for (uint32_t row = 0; row < r.h; ++row) {
                     const uint8_t* srcRow = bgraFrame + static_cast<size_t>(r.y + row) * strideBytes + static_cast<size_t>(r.x) * 4;
                     uint8_t* prevRow = m_prevFrame.data() + (static_cast<size_t>(r.y + row) * width + r.x) * 4;
-                    uint8_t* rawRow = m_scratchRaw.data() + static_cast<size_t>(row) * r.w * 4;
+                    uint8_t* rawRow = scratchRaw.data() + static_cast<size_t>(row) * r.w * 4;
                     std::memcpy(prevRow, srcRow, static_cast<size_t>(r.w) * 4);
                     std::memcpy(rawRow, srcRow, static_cast<size_t>(r.w) * 4);
                 }
             }
 
-            CompressLz4Block(m_scratchRaw.data(), uncompBytes, m_scratchCompressed, m_lz4Hash);
-            payloadData = m_scratchCompressed.data();
-            payloadLen = m_scratchCompressed.size();
+            CompressLz4Block(scratchRaw.data(), uncompBytes, scratchCompressed, lz4Hash);
+            payloadData = scratchCompressed.data();
+            payloadLen = scratchCompressed.size();
 
             if (payloadLen >= uncompBytes && encoding == kRectEncodingRawLz4) {
                 encoding = kRectEncodingRawUncomp;
-                payloadData = m_scratchRaw.data();
+                payloadData = scratchRaw.data();
                 payloadLen = uncompBytes;
             }
         }
 
-        DeltaRectHeaderV2 rh{};
-        rh.x = static_cast<uint16_t>(r.x);
-        rh.y = static_cast<uint16_t>(r.y);
-        rh.w = static_cast<uint16_t>(r.w);
-        rh.h = static_cast<uint16_t>(r.h);
-        rh.encoding = static_cast<uint8_t>(encoding);
-        rh.uncompressedBytes = static_cast<uint32_t>(uncompBytes);
-        rh.compressedBytes = static_cast<uint32_t>(payloadLen);
+        outRh = DeltaRectHeaderV2{};
+        outRh.x = static_cast<uint16_t>(r.x);
+        outRh.y = static_cast<uint16_t>(r.y);
+        outRh.w = static_cast<uint16_t>(r.w);
+        outRh.h = static_cast<uint16_t>(r.h);
+        outRh.encoding = static_cast<uint8_t>(encoding);
+        outRh.uncompressedBytes = static_cast<uint32_t>(uncompBytes);
+        outRh.compressedBytes = static_cast<uint32_t>(payloadLen);
 
-        size_t offset = outPayload.size();
-        outPayload.resize(offset + sizeof(DeltaRectHeaderV2) + payloadLen);
-        std::memcpy(outPayload.data() + offset, &rh, sizeof(rh));
-        if (payloadLen > 0 && payloadData) {
-            std::memcpy(outPayload.data() + offset + sizeof(rh), payloadData, payloadLen);
+        // If caller wants bytes in a separate buffer, guarantee scratchCompressed holds the output
+        if (payloadData != scratchCompressed.data()) {
+            scratchCompressed.assign(payloadData, payloadData + payloadLen);
+        }
+    };
+
+    bool usedAnyQoi = false;
+    const bool runParallel = (workRects.size() >= 2 &&
+                              dirtyArea >= 256ULL * 256ULL &&
+                              workers > 1 &&
+                              m_pool &&
+                              AreRectsDisjoint(workRects));
+
+    if (runParallel) {
+        if (m_sliceScratch.size() < workers) {
+            m_sliceScratch.resize(workers);
+        }
+        struct SliceOut {
+            DeltaRectHeaderV2 hdr{};
+            std::vector<uint8_t> bytes;
+            bool usedQoi = false;
+        };
+        std::vector<SliceOut> sliceOuts(workRects.size());
+
+        m_pool->Run(workRects.size(), [&](size_t idx, size_t slot) {
+            auto& sc = m_sliceScratch[slot];
+            auto& out = sliceOuts[idx];
+            encodeSingleRect(workRects[idx], sc.raw, out.bytes, sc.lz4Hash, out.hdr, out.usedQoi);
+        });
+
+        for (const auto& out : sliceOuts) {
+            if (out.usedQoi) usedAnyQoi = true;
+            const size_t offset = outPayload.size();
+            outPayload.resize(offset + sizeof(DeltaRectHeaderV2) + out.bytes.size());
+            std::memcpy(outPayload.data() + offset, &out.hdr, sizeof(out.hdr));
+            if (!out.bytes.empty()) {
+                std::memcpy(outPayload.data() + offset + sizeof(out.hdr), out.bytes.data(), out.bytes.size());
+            }
+        }
+    } else {
+        for (const auto& r : workRects) {
+            DeltaRectHeaderV2 rh{};
+            bool rectUsedQoi = false;
+            encodeSingleRect(r, m_scratchRaw, m_scratchCompressed, m_lz4Hash, rh, rectUsedQoi);
+            if (rectUsedQoi) usedAnyQoi = true;
+
+            const size_t offset = outPayload.size();
+            outPayload.resize(offset + sizeof(DeltaRectHeaderV2) + rh.compressedBytes);
+            std::memcpy(outPayload.data() + offset, &rh, sizeof(rh));
+            if (rh.compressedBytes > 0) {
+                std::memcpy(outPayload.data() + offset + sizeof(rh), m_scratchCompressed.data(), rh.compressedBytes);
+            }
         }
     }
 
@@ -840,7 +1187,7 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
     bh.magic = usedAnyQoi ? kDeltaMagicV3 : kDeltaMagicV2;
     bh.width = width;
     bh.height = height;
-    bh.rectCount = static_cast<uint32_t>(rects.size());
+    bh.rectCount = static_cast<uint32_t>(workRects.size());
     bh.moveCount = static_cast<uint16_t>(validMoves.size());
     bh.isKeyframe = outIsKeyframe ? 1 : 0;
     bh.flags = useFastMotion ? 1 : 0;
@@ -848,6 +1195,9 @@ bool DeltaEncoder::Encode(const uint8_t* bgraFrame,
 
     return true;
 }
+
+DeltaDecoder::DeltaDecoder() : m_pool(std::make_unique<DeltaSliceExecutor>()) {}
+DeltaDecoder::~DeltaDecoder() = default;
 
 void DeltaDecoder::Reset() {
     m_width = 0;
@@ -863,6 +1213,7 @@ bool DeltaDecoder::Decode(const uint8_t* payload,
                           uint32_t expectedHeight) {
     if (!payload || payloadSize < sizeof(uint32_t)) return false;
 
+    const bool useAvx2 = HasAvx2Support();
     uint32_t magic = 0;
     std::memcpy(&magic, payload, sizeof(uint32_t));
 
@@ -973,6 +1324,16 @@ bool DeltaDecoder::Decode(const uint8_t* payload,
         return false;
     }
 
+    struct DecodeTask {
+        DeltaRectHeaderV2 rh{};
+        const uint8_t* compPtr = nullptr;
+    };
+    std::vector<DecodeTask> tasks;
+    tasks.reserve(bh.rectCount);
+    std::vector<DeltaRect> taskRects;
+    taskRects.reserve(bh.rectCount);
+    uint64_t totalRectPixels = 0;
+
     for (uint32_t i = 0; i < bh.rectCount; ++i) {
         if (payloadSize - pos < sizeof(DeltaRectHeaderV2)) return false;
         DeltaRectHeaderV2 rh{};
@@ -984,10 +1345,24 @@ bool DeltaDecoder::Decode(const uint8_t* payload,
             static_cast<uint64_t>(rh.y) + rh.h > m_height) {
             return false;
         }
-
-        const size_t fullRectBytes = static_cast<size_t>(rh.w) * rh.h * 4;
         const uint8_t* compPtr = payload + pos;
         pos += rh.compressedBytes;
+
+        tasks.push_back(DecodeTask{ rh, compPtr });
+        taskRects.push_back(DeltaRect{ rh.x, rh.y, rh.w, rh.h });
+        totalRectPixels += static_cast<uint64_t>(rh.w) * rh.h;
+        minX = std::min<uint32_t>(minX, rh.x);
+        minY = std::min<uint32_t>(minY, rh.y);
+        maxX = std::max<uint32_t>(maxX, static_cast<uint32_t>(rh.x) + rh.w);
+        maxY = std::max<uint32_t>(maxY, static_cast<uint32_t>(rh.y) + rh.h);
+    }
+
+    if (pos != payloadSize) return false;
+
+    auto decodeOneTask = [&](const DecodeTask& t, std::vector<uint8_t>& scratchDecomp) -> bool {
+        const DeltaRectHeaderV2& rh = t.rh;
+        const uint8_t* compPtr = t.compPtr;
+        const size_t fullRectBytes = static_cast<size_t>(rh.w) * rh.h * 4;
 
         if (rh.encoding == kRectEncodingRawUncomp) {
             if (rh.compressedBytes != fullRectBytes || rh.uncompressedBytes != fullRectBytes) return false;
@@ -995,45 +1370,39 @@ bool DeltaDecoder::Decode(const uint8_t* payload,
                 uint8_t* dstRow = m_frame.data() + (static_cast<size_t>(rh.y + row) * m_width + rh.x) * 4;
                 std::memcpy(dstRow, compPtr + static_cast<size_t>(row) * rh.w * 4, static_cast<size_t>(rh.w) * 4);
             }
-        } else if (rh.encoding == kRectEncodingRawLz4 || rh.encoding == kRectEncodingXorLz4) {
+            return true;
+        }
+        if (rh.encoding == kRectEncodingRawLz4 || rh.encoding == kRectEncodingXorLz4) {
             if (rh.uncompressedBytes != fullRectBytes) return false;
-            m_scratchDecomp.resize(fullRectBytes);
-            if (!DecompressLz4Block(compPtr, rh.compressedBytes, m_scratchDecomp.data(), fullRectBytes)) {
+            scratchDecomp.resize(fullRectBytes);
+            if (!DecompressLz4Block(compPtr, rh.compressedBytes, scratchDecomp.data(), fullRectBytes)) {
                 return false;
             }
+            const size_t rowBytes = static_cast<size_t>(rh.w) * 4;
             if (rh.encoding == kRectEncodingRawLz4) {
                 for (uint32_t row = 0; row < rh.h; ++row) {
                     uint8_t* dstRow = m_frame.data() + (static_cast<size_t>(rh.y + row) * m_width + rh.x) * 4;
-                    std::memcpy(dstRow, m_scratchDecomp.data() + static_cast<size_t>(row) * rh.w * 4, static_cast<size_t>(rh.w) * 4);
+                    std::memcpy(dstRow, scratchDecomp.data() + static_cast<size_t>(row) * rowBytes, rowBytes);
                 }
             } else {
                 for (uint32_t row = 0; row < rh.h; ++row) {
                     uint8_t* dstRow = m_frame.data() + (static_cast<size_t>(rh.y + row) * m_width + rh.x) * 4;
-                    const uint8_t* xorRow = m_scratchDecomp.data() + static_cast<size_t>(row) * rh.w * 4;
-                    size_t rowBytes = static_cast<size_t>(rh.w) * 4;
-                    size_t b = 0;
-                    for (; b + 8 <= rowBytes; b += 8) {
-                        uint64_t dv, xv;
-                        std::memcpy(&dv, dstRow + b, 8);
-                        std::memcpy(&xv, xorRow + b, 8);
-                        dv ^= xv;
-                        std::memcpy(dstRow + b, &dv, 8);
-                    }
-                    for (; b < rowBytes; ++b) {
-                        dstRow[b] ^= xorRow[b];
-                    }
+                    const uint8_t* xorRow = scratchDecomp.data() + static_cast<size_t>(row) * rowBytes;
+                    XorApplyRowFast(dstRow, xorRow, rowBytes, useAvx2);
                 }
             }
-        } else if (rh.encoding == kRectEncodingSub2x2Lz4) {
+            return true;
+        }
+        if (rh.encoding == kRectEncodingSub2x2Lz4) {
             uint32_t sw = (rh.w + 1) / 2;
             uint32_t sh = (rh.h + 1) / 2;
             size_t subBytes = static_cast<size_t>(sw) * sh * 4;
             if (rh.uncompressedBytes != subBytes) return false;
-            m_scratchDecomp.resize(subBytes);
-            if (!DecompressLz4Block(compPtr, rh.compressedBytes, m_scratchDecomp.data(), subBytes)) {
+            scratchDecomp.resize(subBytes);
+            if (!DecompressLz4Block(compPtr, rh.compressedBytes, scratchDecomp.data(), subBytes)) {
                 return false;
             }
-            const uint32_t* subPx = reinterpret_cast<const uint32_t*>(m_scratchDecomp.data());
+            const uint32_t* subPx = reinterpret_cast<const uint32_t*>(scratchDecomp.data());
             for (uint32_t row = 0; row < rh.h; ++row) {
                 uint32_t* dstRow = reinterpret_cast<uint32_t*>(
                     m_frame.data() + (static_cast<size_t>(rh.y + row) * m_width + rh.x) * 4);
@@ -1042,26 +1411,44 @@ bool DeltaDecoder::Decode(const uint8_t* payload,
                     dstRow[col] = subRow[col / 2];
                 }
             }
-        } else if (rh.encoding == kRectEncodingQoi) {
-            if (rh.uncompressedBytes != fullRectBytes) return false;
-            if (!DecodeQoiRectBgra(compPtr,
-                                   rh.compressedBytes,
-                                   m_frame.data(),
-                                   m_width,
-                                   rh.x,
-                                   rh.y,
-                                   rh.w,
-                                   rh.h)) {
-                return false;
-            }
-        } else {
-            return false;
+            return true;
         }
+        if (rh.encoding == kRectEncodingQoi) {
+            if (rh.uncompressedBytes != fullRectBytes) return false;
+            return DecodeQoiRectBgra(compPtr,
+                                     rh.compressedBytes,
+                                     m_frame.data(),
+                                     m_width,
+                                     rh.x,
+                                     rh.y,
+                                     rh.w,
+                                     rh.h);
+        }
+        return false;
+    };
 
-        minX = std::min<uint32_t>(minX, rh.x);
-        minY = std::min<uint32_t>(minY, rh.y);
-        maxX = std::max<uint32_t>(maxX, static_cast<uint32_t>(rh.x) + rh.w);
-        maxY = std::max<uint32_t>(maxY, static_cast<uint32_t>(rh.y) + rh.h);
+    const uint32_t workers = m_pool ? m_pool->workerCount : 1u;
+    const bool runParallel = (tasks.size() >= 2 &&
+                              totalRectPixels >= 256ULL * 256ULL &&
+                              workers > 1 &&
+                              m_pool &&
+                              AreRectsDisjoint(taskRects));
+
+    if (runParallel) {
+        if (m_sliceDecomp.size() < workers) {
+            m_sliceDecomp.resize(workers);
+        }
+        std::atomic<bool> anyFail{ false };
+        m_pool->Run(tasks.size(), [&](size_t idx, size_t slot) {
+            if (!decodeOneTask(tasks[idx], m_sliceDecomp[slot])) {
+                anyFail.store(true, std::memory_order_relaxed);
+            }
+        });
+        if (anyFail.load()) return false;
+    } else {
+        for (const auto& t : tasks) {
+            if (!decodeOneTask(t, m_scratchDecomp)) return false;
+        }
     }
 
     if (maxX > minX && maxY > minY) {
@@ -1070,7 +1457,7 @@ bool DeltaDecoder::Decode(const uint8_t* payload,
         m_lastBounds = {0, 0, 0, 0};
     }
     m_lastFastMotion = (bh.flags & 1) != 0;
-    return pos == payloadSize;
+    return true;
 }
 
 } // namespace s2p

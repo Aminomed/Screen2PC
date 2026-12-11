@@ -192,6 +192,20 @@ std::vector<bool> FindHotkeyConflicts(const std::vector<HotkeyBinding>& bindings
     return conflicts;
 }
 
+bool HasReceiverHotkeyConflict(const ReceiverHotkeys& hk) {
+    const auto flags = FindHotkeyConflicts({
+        hk.toggleKvm,
+        hk.toggleFullscreen,
+        hk.exitFullscreenKvm,
+        hk.toggleHud,
+        hk.panicRelease
+    });
+    for (bool c : flags) {
+        if (c) return true;
+    }
+    return false;
+}
+
 SenderHotkeys LoadSenderHotkeys(const std::wstring& iniPath) {
     SenderHotkeys hk;
     hk.toggleKvm     = LoadHotkeyIni(iniPath, L"Sender", L"HotkeyToggleKvm", hk.toggleKvm);
@@ -212,6 +226,7 @@ ReceiverHotkeys LoadReceiverHotkeys(const std::wstring& iniPath) {
     hk.toggleFullscreen  = LoadHotkeyIni(iniPath, L"Receiver", L"HotkeyToggleFullscreen", hk.toggleFullscreen);
     hk.exitFullscreenKvm = LoadHotkeyIni(iniPath, L"Receiver", L"HotkeyExitFullscreenKvm", hk.exitFullscreenKvm);
     hk.toggleHud         = LoadHotkeyIni(iniPath, L"Receiver", L"HotkeyToggleHud", hk.toggleHud);
+    hk.panicRelease      = LoadHotkeyIni(iniPath, L"Receiver", L"HotkeyPanicRelease", hk.panicRelease);
     return hk;
 }
 
@@ -220,6 +235,7 @@ void SaveReceiverHotkeys(const std::wstring& iniPath, const ReceiverHotkeys& hk)
     SaveHotkeyIni(iniPath, L"Receiver", L"HotkeyToggleFullscreen", hk.toggleFullscreen);
     SaveHotkeyIni(iniPath, L"Receiver", L"HotkeyExitFullscreenKvm", hk.exitFullscreenKvm);
     SaveHotkeyIni(iniPath, L"Receiver", L"HotkeyToggleHud", hk.toggleHud);
+    SaveHotkeyIni(iniPath, L"Receiver", L"HotkeyPanicRelease", hk.panicRelease);
 }
 
 } // namespace s2p

@@ -25,14 +25,40 @@ TcpSocket::~TcpSocket() {
 }
 
 TcpSocket::TcpSocket(TcpSocket&& other) noexcept
-    : m_sock(other.m_sock.exchange(INVALID_SOCKET)) {}
+    : m_sock(other.m_sock.exchange(INVALID_SOCKET)) {
+    std::lock_guard<std::mutex> lk(other.m_cryptoMutex);
+    m_crypto = std::move(other.m_crypto);
+    m_cryptoChannel = other.m_cryptoChannel;
+    m_cryptoIsSender = other.m_cryptoIsSender;
+}
 
 TcpSocket& TcpSocket::operator=(TcpSocket&& other) noexcept {
     if (this != &other) {
         Close();
         m_sock.store(other.m_sock.exchange(INVALID_SOCKET));
+        std::scoped_lock lk(m_cryptoMutex, other.m_cryptoMutex);
+        m_crypto = std::move(other.m_crypto);
+        m_cryptoChannel = other.m_cryptoChannel;
+        m_cryptoIsSender = other.m_cryptoIsSender;
     }
     return *this;
+}
+
+void TcpSocket::SetCrypto(std::shared_ptr<SessionCrypto> crypto, CryptoChannel channel, bool isSender) {
+    std::lock_guard<std::mutex> lk(m_cryptoMutex);
+    m_crypto = std::move(crypto);
+    m_cryptoChannel = channel;
+    m_cryptoIsSender = isSender;
+}
+
+void TcpSocket::ClearCrypto() {
+    std::lock_guard<std::mutex> lk(m_cryptoMutex);
+    m_crypto.reset();
+}
+
+bool TcpSocket::IsEncrypted() const {
+    std::lock_guard<std::mutex> lk(m_cryptoMutex);
+    return m_crypto != nullptr && m_crypto->IsValid();
 }
 
 void TcpSocket::Close() {
@@ -290,7 +316,61 @@ bool TcpSocket::RecvAll(void* data, size_t len) {
     return true;
 }
 
+bool TcpSocket::UnwrapEncryptedIfNeeded(PacketHeader& header, std::vector<uint8_t>& payload) const {
+    std::shared_ptr<SessionCrypto> crypto;
+    CryptoChannel ch = CryptoChannel::ControlTcp;
+    bool isSender = false;
+    {
+        std::lock_guard<std::mutex> lk(m_cryptoMutex);
+        crypto = m_crypto;
+        ch = m_cryptoChannel;
+        isSender = m_cryptoIsSender;
+    }
+    if (!crypto || !crypto->IsValid()) {
+        return header.type != static_cast<uint16_t>(MsgType::EncryptedPacket);
+    }
+    if (header.type == static_cast<uint16_t>(MsgType::VersionMismatch)) {
+        return true;
+    }
+    if (header.type != static_cast<uint16_t>(MsgType::EncryptedPacket)) {
+        return false;
+    }
+    MsgType innerType{};
+    uint32_t innerReserved = 0;
+    std::vector<uint8_t> plainPayload;
+    if (!crypto->DecryptTcpPayload(ch, !isSender, payload.data(), payload.size(),
+                                   innerType, innerReserved, plainPayload)) {
+        return false;
+    }
+    header.type = static_cast<uint16_t>(innerType);
+    header.reserved = innerReserved;
+    header.payloadSize = static_cast<uint32_t>(plainPayload.size());
+    payload = std::move(plainPayload);
+    return true;
+}
+
 bool TcpSocket::SendPacket(MsgType type, const void* payload, uint32_t payloadSize, uint32_t reserved) {
+    std::shared_ptr<SessionCrypto> crypto;
+    CryptoChannel ch = CryptoChannel::ControlTcp;
+    bool isSender = false;
+    {
+        std::lock_guard<std::mutex> lk(m_cryptoMutex);
+        crypto = m_crypto;
+        ch = m_cryptoChannel;
+        isSender = m_cryptoIsSender;
+    }
+
+    thread_local std::vector<uint8_t> wrappedBuf;
+    if (crypto && crypto->IsValid() && type != MsgType::EncryptedPacket) {
+        if (!crypto->EncryptTcpPayload(ch, isSender, type, reserved, payload, payloadSize, wrappedBuf)) {
+            return false;
+        }
+        type = MsgType::EncryptedPacket;
+        payload = wrappedBuf.data();
+        payloadSize = static_cast<uint32_t>(wrappedBuf.size());
+        reserved = 0;
+    }
+
     PacketHeader hdr = MakeHeader(type, payloadSize, reserved);
     if (payloadSize == 0 || !payload) {
         return SendAll(&hdr, sizeof(hdr));
@@ -318,7 +398,7 @@ bool TcpSocket::RecvPacket(PacketHeader& outHeader, std::vector<uint8_t>& outPay
     if (outHeader.payloadSize > 0) {
         if (!RecvAll(outPayload.data(), outHeader.payloadSize)) return false;
     }
-    return true;
+    return UnwrapEncryptedIfNeeded(outHeader, outPayload);
 }
 
 bool TcpSocket::RecvPacketRaw(PacketHeader& outHeader,
@@ -350,7 +430,7 @@ bool TcpSocket::RecvPacketRaw(PacketHeader& outHeader,
     if (outHeader.payloadSize > 0) {
         if (!RecvAll(outPayload.data(), outHeader.payloadSize)) return false;
     }
-    return true;
+    return UnwrapEncryptedIfNeeded(outHeader, outPayload);
 }
 
 std::string TcpSocket::PeerIp() const {

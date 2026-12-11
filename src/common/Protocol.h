@@ -22,6 +22,8 @@ constexpr uint16_t kPortAudioUdp     = 48219; // UDP Low-Latency WASAPI Loopback
 constexpr uint32_t kVideoUdpFecMagic      = 0x53325646; // "S2VF"
 constexpr uint32_t kHelloReceiverExtMagic = 0x53324944; // "S2ID"
 constexpr uint32_t kAudioUdpMagic         = 0x53324155; // "S2AU"
+constexpr uint32_t kCryptoExtMagic        = 0x53324352; // "S2CR"
+constexpr uint32_t kEncryptedUdpMagic     = 0x53324555; // "S2EU"
 
 constexpr size_t   kMaxMonitors     = 2;
 constexpr size_t   kMaxFrameBytes   = 64 * 1024 * 1024; // 64 MB safety cap
@@ -40,6 +42,11 @@ enum class EdgeKvmMode : uint8_t {
     Right  = 2,
     Top    = 3,
     Bottom = 4
+};
+
+enum class KvmKeyboardMode : uint8_t {
+    ScancodeLaptop  = 0, // Physical scancodes (hardware/game layout matches laptop)
+    UnicodePcLayout = 1  // Translated PC layout characters (KEYEVENTF_UNICODE) for typing
 };
 
 enum class MsgType : uint16_t {
@@ -70,6 +77,7 @@ enum class MsgType : uint16_t {
     PairResult        = 23,
     ReconfigureStream = 24,
     HudStreamControl  = 25, // PC Quick-HUD -> Laptop live codec/FPS switch
+    NetworkFeedback   = 26, // PC -> Laptop periodic jitter/FEC/loss feedback for adaptive FEC & QoS
 
     // TCP Control - Shared Clipboard
     ClipboardSync     = 30,
@@ -82,7 +90,10 @@ enum class MsgType : uint16_t {
 
     // TCP Control - Pure User-Mode KVM Input (PC -> Surface)
     KvmMouse          = 40,
-    KvmKey            = 41
+    KvmKey            = 41,
+
+    // Authenticated AES-256-GCM envelope for all post-handshake TCP traffic
+    EncryptedPacket   = 240
 };
 
 enum KvmMouseAction : uint8_t {
@@ -102,10 +113,27 @@ enum KvmMouseAction : uint8_t {
 };
 
 enum FrameFlags : uint32_t {
-    kFrameFlagNone     = 0,
-    kFrameFlagKeyframe = 1 << 0,
-    kFrameFlagFullRect = 1 << 1,
-    kFrameFlag10Bit    = 1 << 2
+    kFrameFlagNone       = 0,
+    kFrameFlagKeyframe   = 1 << 0,
+    kFrameFlagFullRect   = 1 << 1,
+    kFrameFlag10Bit      = 1 << 2,
+    kFrameFlagHybridMode = 1 << 3
+};
+
+enum FileMetaFlags : uint32_t {
+    kFileFlagNone              = 0,
+    kFileFlagClipboard         = 1u << 0,
+    kFileFlagClipboardBatchLast = 1u << 1,
+    kFileFlagClipboardBatchMask = 0xFFFF0000u
+};
+
+constexpr uint16_t kAudioBitsPcm16    = 16;
+constexpr uint16_t kAudioBitsImaAdpcm4 = 4;
+
+enum KvmKeyFlags : uint8_t {
+    kKeyFlagNone        = 0,
+    kKeyFlagUseScancode = 1 << 0,
+    kKeyFlagUnicodeChar = 1 << 1
 };
 
 enum RemoteConnectStatus : uint8_t {
@@ -219,6 +247,24 @@ struct HelloReceiverIdentityExt {
     uint8_t         pad[2];
 };
 
+// Optional trailing ephemeral ECDH P-256 key exchange block for AES-256-GCM LAN encryption
+// (appended after HelloSenderPayload or HelloReceiverPayload+HelloReceiverIdentityExt)
+struct HelloCryptoExt {
+    uint32_t        magic;     // kCryptoExtMagic ("S2CR")
+    uint16_t        flags;     // bit 0 = wantEncryption
+    uint16_t        pad;
+    uint8_t         ecdhPub[64]; // Uncompressed P-256 public key (X[32] || Y[32])
+    uint8_t         nonce[16];
+};
+
+struct EncryptedUdpHeader {
+    uint32_t        magic;     // kEncryptedUdpMagic ("S2EU")
+    uint8_t         channelId; // CryptoChannel
+    uint8_t         dirFlag;   // 1 = Sender -> Receiver, 2 = Receiver -> Sender
+    uint16_t        reserved;
+    uint64_t        counter;   // Monotonic per-channel packet counter (56-bit)
+};
+
 struct VersionMismatchPayload {
     uint16_t        protocolVersion;
     uint16_t        pad;
@@ -280,14 +326,23 @@ struct HudStreamControlPayload {
     uint32_t targetFps;    // 0 = Auto, 30/60/90/120, or 0xFFFFFFFFu = keep current
 };
 
+struct NetworkFeedbackPayload {
+    uint32_t monitorIndex;
+    uint8_t  qualityLevel;      // NetworkQualityLevel (0=Good, 1=Warning, 2=Poor)
+    uint8_t  recommendedFec;    // FecRedundancyLevel (0=Minimal, 1=Normal, 2=High)
+    uint16_t jitterMsX10;       // Jitter in 0.1 ms units
+    uint32_t fecRecoveredDelta; // Packets recovered via RS-FEC since last report
+    uint32_t fecDroppedDelta;   // Unrecoverable frames dropped since last report
+};
+
 struct AudioPacketHeader {
     uint32_t magic;            // kAudioUdpMagic ("S2AU")
     uint32_t seq;              // Monotonic packet sequence number
     uint32_t sampleRate;       // 48000 Hz
     uint16_t channels;         // 2 (Stereo)
-    uint16_t bitsPerSample;    // 16 (PCM S16LE)
+    uint16_t bitsPerSample;    // 16 (PCM S16LE) or 4 (IMA-ADPCM)
     uint16_t frameCount;       // Number of audio frames (e.g. 240 = 5 ms @ 48 kHz)
-    uint16_t dataBytes;        // Payload bytes following this header (frameCount * channels * 2)
+    uint16_t dataBytes;        // Payload bytes following this header
 };
 
 struct SessionAckPayload {
@@ -390,15 +445,20 @@ struct KvmMouseEvent {
 
 struct KvmKeyEvent {
     uint16_t vk;
-    uint16_t scanCode;
+    uint16_t scanCode; // Hardware scancode or UTF-16 code unit when kKeyFlagUnicodeChar is set
     uint8_t  isDown;
     uint8_t  isExtended;
-    uint8_t  pad[2];
+    uint8_t  flags;    // KvmKeyFlags
+    uint8_t  pad;
 };
 
 #pragma pack(pop)
 
 static_assert(sizeof(HudStreamControlPayload) == 8, "HudStreamControlPayload size must remain 8 bytes");
+static_assert(sizeof(KvmKeyEvent) == 8, "KvmKeyEvent size must remain 8 bytes");
+static_assert(sizeof(HelloCryptoExt) == 88, "HelloCryptoExt size mismatch");
+static_assert(sizeof(EncryptedUdpHeader) == 16, "EncryptedUdpHeader size mismatch");
+static_assert(sizeof(NetworkFeedbackPayload) == 16, "NetworkFeedbackPayload size mismatch");
 
 inline AppVersionTuple CurrentAppVersionTuple() {
     AppVersionTuple t{};

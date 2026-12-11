@@ -12,6 +12,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "../common/Protocol.h"
 #include "../common/ColorProfile.h"
@@ -58,6 +59,9 @@ public:
     uint32_t GetKvmScrollSpeedPct() const { return m_kvmScrollSpeedPct.load(std::memory_order_relaxed); }
     void SetEdgeKvmMode(EdgeKvmMode mode) { m_edgeKvmMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed); }
     EdgeKvmMode GetEdgeKvmMode() const { return static_cast<EdgeKvmMode>(m_edgeKvmMode.load(std::memory_order_relaxed)); }
+    void SetKvmKeyboardMode(KvmKeyboardMode mode) { m_kvmKeyboardMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed); }
+    KvmKeyboardMode GetKvmKeyboardMode() const { return static_cast<KvmKeyboardMode>(m_kvmKeyboardMode.load(std::memory_order_relaxed)); }
+    void ForcePanicRelease();
 
     // Must be called from the thread that will pump messages & Present() for this window.
     bool Create(uint32_t monitorIndex,
@@ -159,6 +163,7 @@ public:
     uint32_t GetHudAudioVolumePct() const { return m_hudAudioVolumePct.load(std::memory_order_relaxed); }
     void SetHudNetworkQuality(uint8_t quality);
     void SetHudProfileLabel(const std::wstring& profileLabel);
+    void SetHudEncrypted(bool encrypted);
     void SetHotkeys(const ReceiverHotkeys& hk);
     void SetTransferToast(bool active, const std::wstring& fileName, int pct, double speedMBps);
     void NotifyOleDragState(bool active);
@@ -222,7 +227,8 @@ private:
     void ResizeSwapChain(uint32_t w, uint32_t h);
     void UpdateTitle();
     void SetKvmCapture(bool captured);
-    void ReleaseRemoteModifiers();
+    void ReleaseRemoteModifiers(bool force = false);
+    void ExecutePanicReleaseOnWindowThread();
     void UpdateCursorClip();
     void FlushRelativeMouseMove();
     void WarpSurfaceCursorToClientPoint(int32_t clientX, int32_t clientY);
@@ -259,6 +265,8 @@ private:
     std::atomic<uint32_t> m_kvmMouseSpeedPct{150};
     std::atomic<uint32_t> m_kvmScrollSpeedPct{200};
     std::atomic<uint8_t> m_edgeKvmMode{0};
+    std::atomic<uint8_t> m_kvmKeyboardMode{static_cast<uint8_t>(KvmKeyboardMode::ScancodeLaptop)};
+    std::unordered_map<uint32_t, uint16_t> m_unicodeDownMap;
     int32_t m_edgeOvershootPx = 0;
     uint64_t m_edgePushStartTick = 0;
     uint64_t m_edgeReleaseTick = 0;
@@ -348,6 +356,7 @@ private:
     std::atomic<bool> m_hudAudioMuted{false};
     std::atomic<uint32_t> m_hudAudioVolumePct{100};
     std::atomic<uint8_t> m_hudNetQuality{0};
+    std::atomic<bool> m_hudEncrypted{false};
     std::wstring m_hudProfileLabel{L"Custom"};
     bool m_hudHovered = false;
     bool m_hudTopHover = false;

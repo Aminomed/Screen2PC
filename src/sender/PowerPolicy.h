@@ -77,4 +77,39 @@ private:
     bool m_dismissing = false;
 };
 
+// Returns true when system is running on DC battery power (with battery present).
+bool QuerySystemOnBattery(int* outBatteryPercent = nullptr);
+
+struct BatteryProfileSnapshot {
+    uint8_t profileId = 0;
+    uint8_t codec = 0;
+    uint32_t bitrateMbps = 0;
+    uint32_t targetFps = 0;
+    bool streamAdvanced = false;
+    uint8_t displayMode = 0;
+    bool audioEnabled = true;
+    bool dimLaptop = false;
+};
+
+enum class BatterySwitchAction : uint8_t {
+    None = 0,
+    EnterBatteryProfile = 1,
+    RestoreAcProfile = 2
+};
+
+class BatteryProfileSwitcher {
+public:
+    BatterySwitchAction Evaluate(bool autoEnabled,
+                                 bool onBattery,
+                                 const BatteryProfileSnapshot& current,
+                                 BatteryProfileSnapshot& outRestoreSnapshot);
+    bool IsActive() const { return m_inBatteryAuto; }
+    void Reset();
+
+private:
+    bool m_inBatteryAuto = false;
+    bool m_hasSavedAc = false;
+    BatteryProfileSnapshot m_savedAc{};
+};
+
 } // namespace s2p

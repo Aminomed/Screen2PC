@@ -88,6 +88,9 @@
     <ClInclude Include="NetworkQuality.h" />
     <ClInclude Include="D2DUi.h" />
     <ClInclude Include="DisplayTopology.h" />
+    <ClInclude Include="LanCrypto.h" />
+    <ClInclude Include="HybridCodec.h" />
+    <ClInclude Include="DiagnosticBundle.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Logger.cpp" />
@@ -109,6 +112,8 @@
     <ClCompile Include="WakeOnLan.cpp" />
     <ClCompile Include="Hotkeys.cpp" />
     <ClCompile Include="D2DUi.cpp" />
+    <ClCompile Include="LanCrypto.cpp" />
+    <ClCompile Include="DiagnosticBundle.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

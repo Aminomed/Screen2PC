@@ -459,15 +459,72 @@ void D3D11Renderer::SetKvmScrollSpeedPct(uint32_t pct) {
     m_kvmScrollSpeedPct.store(KvmInput::ClampSpeedPct(pct), std::memory_order_relaxed);
 }
 
-void D3D11Renderer::ReleaseRemoteModifiers() {
-    if (!m_kvmEnabled || !m_kvmKeyCb) return;
-    const uint16_t mods[] = { VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN };
-    for (uint16_t vk : mods) {
+void D3D11Renderer::ReleaseRemoteModifiers(bool force) {
+    if ((!force && !m_kvmEnabled) || !m_kvmKeyCb) return;
+    struct ModSpec {
+        uint16_t vk;
+        uint8_t isExtended;
+    };
+    const ModSpec mods[] = {
+        { VK_LCONTROL, 0 },
+        { VK_RCONTROL, 1 },
+        { VK_LMENU,    0 },
+        { VK_RMENU,    1 },
+        { VK_LSHIFT,   0 },
+        { VK_RSHIFT,   0 },
+        { VK_LWIN,     1 },
+        { VK_RWIN,     1 }
+    };
+    for (const auto& m : mods) {
         KvmKeyEvent ev{};
-        ev.vk = vk;
-        ev.scanCode = static_cast<uint16_t>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        ev.vk = m.vk;
+        ev.scanCode = static_cast<uint16_t>(MapVirtualKeyW(m.vk, MAPVK_VK_TO_VSC));
         ev.isDown = 0;
+        ev.isExtended = m.isExtended;
+        ev.flags = (ev.scanCode != 0) ? kKeyFlagUseScancode : kKeyFlagNone;
         m_kvmKeyCb(ev);
+    }
+}
+
+void D3D11Renderer::ExecutePanicReleaseOnWindowThread() {
+    m_suppressKeyUpMask = 0;
+    m_suppressKeyUpVk = 0;
+    m_suppressEscUp = false;
+    m_escReleasedCapture = true;
+    m_unicodeDownMap.clear();
+    ReleaseRemoteModifiers(true);
+    SetKvmCapture(false);
+    if (m_kvmEnabled) {
+        m_kvmEnabled = false;
+        if (m_kvmToggleCb) {
+            m_kvmToggleCb(false);
+        }
+    }
+    if (m_fullscreen) {
+        SetFullscreen(false);
+    }
+    UpdateTitle();
+    m_needRepaint.store(true, std::memory_order_release);
+    SignalWake();
+}
+
+void D3D11Renderer::ForcePanicRelease() {
+    HWND hwnd = m_hwnd;
+    if (!hwnd) {
+        ReleaseRemoteModifiers(true);
+        m_kvmEnabled = false;
+        m_kvmCaptured = false;
+        if (m_kvmToggleCb) {
+            m_kvmToggleCb(false);
+        }
+        return;
+    }
+    if (GetCurrentThreadId() == GetWindowThreadProcessId(hwnd, nullptr)) {
+        ExecutePanicReleaseOnWindowThread();
+    } else {
+        ReleaseRemoteModifiers(true);
+        PostMessageW(hwnd, WM_APP + 120, 0, 0);
+        SignalWake();
     }
 }
 
@@ -475,6 +532,7 @@ void D3D11Renderer::SetKvmEnabled(bool enabled) {
     if (!enabled) {
         m_suppressKeyUpMask = 0;
         m_suppressKeyUpVk = 0;
+        m_unicodeDownMap.clear();
         SetKvmCapture(false);
         ReleaseRemoteModifiers();
     }
@@ -1632,6 +1690,14 @@ void D3D11Renderer::SetHudProfileLabel(const std::wstring& profileLabel) {
     }
 }
 
+void D3D11Renderer::SetHudEncrypted(bool encrypted) {
+    bool prev = m_hudEncrypted.exchange(encrypted, std::memory_order_relaxed);
+    if (prev != encrypted) {
+        m_needRepaint.store(true, std::memory_order_release);
+        SignalWake();
+    }
+}
+
 void D3D11Renderer::SetHotkeys(const ReceiverHotkeys& hk) {
     std::lock_guard<std::mutex> lock(m_hotkeysMutex);
     m_hotkeys = hk;
@@ -1823,12 +1889,16 @@ void D3D11Renderer::UpdateHudTextureIfNeeded() {
         return;
     }
 
+    const bool hudEncrypted = m_hudEncrypted.load(std::memory_order_relaxed);
     std::wostringstream ss;
     ss << std::fixed << std::setprecision(1) << stats.fps << L" FPS  |  "
        << std::setprecision(1) << stats.latencyMs << L" ms  |  "
        << std::setprecision(1) << stats.mbps << L" Mbit/s";
     if (!stats.codecLabel.empty()) {
         ss << L"  |  " << stats.codecLabel;
+    }
+    if (hudEncrypted) {
+        ss << L"  |  AES";
     }
     ss << L"  |  KVM: " << (!m_kvmEnabled ? (en ? L"OFF" : L"AUS") : (m_kvmCaptured ? (en ? L"ACTIVE" : L"AKTIV") : (en ? L"READY" : L"BEREIT")));
 
@@ -1840,6 +1910,7 @@ void D3D11Renderer::UpdateHudTextureIfNeeded() {
           << L"#" << (smoothOn ? 1 : 0) << L"#" << (audioMuted ? 1 : 0)
           << L"#" << volPct << L"#" << static_cast<unsigned>(netQual)
           << L"#" << (autoHide ? 1 : 0) << L"#" << profileLabel
+          << L"#" << (hudEncrypted ? 1 : 0)
           << L"#" << (m_hudDraggingVol ? 1 : 0) << L"#" << (en ? 1 : 0) << L"#" << dpi;
     const std::wstring key = keySs.str();
 
@@ -2885,6 +2956,9 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         return 0;
     }
+    case WM_APP + 120:
+        ExecutePanicReleaseOnWindowThread();
+        return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const bool isFirst = ((lp & (1 << 30)) == 0);
@@ -2907,6 +2981,13 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (shift) m_suppressKeyUpMask |= 0x8u;
         };
 
+        if (MatchesKeyEvent(hk.panicRelease, vk, ctrl, alt, shift, win)) {
+            if (isFirst) {
+                armSuppress(vk);
+                ExecutePanicReleaseOnWindowThread();
+            }
+            return 0;
+        }
         if ((m_fullscreen || m_kvmCaptured) && MatchesKeyEvent(hk.exitFullscreenKvm, vk, ctrl, alt, shift, win)) {
             if (isFirst) {
                 if (vk == VK_ESCAPE) {
@@ -2957,6 +3038,46 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             ev.scanCode = static_cast<uint16_t>((lp >> 16) & 0xFF);
             ev.isDown = 1;
             ev.isExtended = (lp & (1 << 24)) ? 1 : 0;
+
+            const auto kbMode = static_cast<KvmKeyboardMode>(m_kvmKeyboardMode.load(std::memory_order_relaxed));
+            bool usedUnicode = false;
+            if (kbMode == KvmKeyboardMode::UnicodePcLayout) {
+                const bool isShortcutChord = win || (ctrl && !alt) || (alt && !ctrl);
+                const bool isSpecialKey =
+                    (vk == VK_BACK || vk == VK_TAB || vk == VK_RETURN || vk == VK_ESCAPE ||
+                     vk == VK_SPACE || (vk >= VK_PRIOR && vk <= VK_DOWN) ||
+                     (vk >= VK_F1 && vk <= VK_F24) || vk == VK_INSERT || vk == VK_DELETE ||
+                     vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                     vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                     vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                     vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL);
+                if (!isShortcutChord && !isSpecialKey) {
+                    BYTE kbState[256]{};
+                    if (GetKeyboardState(kbState)) {
+                        wchar_t wbuf[8]{};
+                        HKL hkl = GetKeyboardLayout(0);
+                        int rc = ToUnicodeEx(vk, ev.scanCode, kbState, wbuf, _countof(wbuf), 0, hkl);
+                        if (rc == 1 && wbuf[0] >= 0x20 && wbuf[0] != 0x7F) {
+                            ev.scanCode = static_cast<uint16_t>(wbuf[0]);
+                            ev.flags = kKeyFlagUnicodeChar;
+                            m_unicodeDownMap[vk] = ev.scanCode;
+                            usedUnicode = true;
+                        } else if (rc < 0) {
+                            wchar_t dummy[8]{};
+                            BYTE emptyState[256]{};
+                            ToUnicodeEx(VK_SPACE, 0, emptyState, dummy, _countof(dummy), 0, hkl);
+                        }
+                    }
+                }
+            }
+            if (!usedUnicode) {
+                if (isFirst) {
+                    m_unicodeDownMap.erase(vk);
+                }
+                ev.flags = (ev.scanCode != 0 && vk != VK_PAUSE && vk != VK_NUMLOCK)
+                               ? kKeyFlagUseScancode
+                               : kKeyFlagNone;
+            }
             m_kvmKeyCb(ev);
             return 0;
         }
@@ -2997,6 +3118,16 @@ LRESULT D3D11Renderer::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             ev.scanCode = static_cast<uint16_t>((lp >> 16) & 0xFF);
             ev.isDown = 0;
             ev.isExtended = (lp & (1 << 24)) ? 1 : 0;
+            auto uit = m_unicodeDownMap.find(vk);
+            if (uit != m_unicodeDownMap.end()) {
+                ev.scanCode = uit->second;
+                ev.flags = kKeyFlagUnicodeChar;
+                m_unicodeDownMap.erase(uit);
+            } else {
+                ev.flags = (ev.scanCode != 0 && vk != VK_PAUSE && vk != VK_NUMLOCK)
+                               ? kKeyFlagUseScancode
+                               : kKeyFlagNone;
+            }
             m_kvmKeyCb(ev);
             return 0;
         }

@@ -47,6 +47,12 @@ public:
                       std::vector<uint8_t>& outCpuBgra,
                       uint32_t& outCpuStride);
 
+    // Returns tile change counts across the frame without CPU pixel readback.
+    bool AnalyzeChangedTiles(ID3D11Texture2D* curBgraTex,
+                             uint32_t& outChangedTiles,
+                             uint32_t& outTotalTiles,
+                             bool updatePrevIfChanged = true);
+
     // Fast GPU-only change check for Zero-Encode Idle-Skip in H.264 / HEVC / HEVC10:
     // returns false when 0 tiles changed (skip encode + send completely), true when changed (and updates prev GPU tex).
     bool HasAnyChange(ID3D11Texture2D* curBgraTex);

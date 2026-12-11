@@ -78,4 +78,80 @@ private:
     double m_jitterMs = 0.0;
 };
 
+enum class FecRedundancyLevel : uint8_t {
+    Minimal = 0, // Lowest Wi-Fi/LAN airtime overhead for pristine networks
+    Normal  = 1, // Balanced default RS-FEC parity
+    High    = 2  // Heavy loss protection on noisy Wi-Fi
+};
+
+inline uint64_t ComputeAdaptiveTransferLimitBps(bool streamingActive,
+                                                NetworkQualityLevel quality,
+                                                double jitterMs,
+                                                double streamMbps) {
+    if (!streamingActive) {
+        return 0; // Uncapped when no real-time video stream is running
+    }
+    if (quality == NetworkQualityLevel::Poor) {
+        return 2ULL * 1024ULL * 1024ULL; // 2 MB/s emergency cap to protect KVM/video latency
+    }
+    if (quality == NetworkQualityLevel::Warning) {
+        return 6ULL * 1024ULL * 1024ULL; // 6 MB/s during Wi-Fi jitter / FEC burst
+    }
+    if (streamMbps >= 60.0 || jitterMs >= 2.5) {
+        return 16ULL * 1024ULL * 1024ULL; // 16 MB/s headroom cap while heavy video is active
+    }
+    return 25ULL * 1024ULL * 1024ULL; // 25 MB/s smooth QoS cap on healthy LAN/Wi-Fi
+}
+
+class AdaptiveFecController {
+public:
+    static constexpr uint32_t kStepDownCleanWindowsRequired = 6;
+
+    void Reset() {
+        m_level = FecRedundancyLevel::Normal;
+        m_cleanWindows = 0;
+    }
+
+    FecRedundancyLevel Level() const { return m_level; }
+
+    FecRedundancyLevel Update(NetworkQualityLevel quality,
+                              double jitterMs,
+                              uint64_t fecRecoveredDelta,
+                              uint64_t fecDroppedDelta) {
+        // Escalate immediately when packet drops or severe jitter occur
+        if (quality == NetworkQualityLevel::Poor || fecDroppedDelta > 0) {
+            m_level = FecRedundancyLevel::High;
+            m_cleanWindows = 0;
+            return m_level;
+        }
+        if (quality == NetworkQualityLevel::Warning || fecRecoveredDelta >= 4) {
+            if (m_level == FecRedundancyLevel::Minimal) {
+                m_level = FecRedundancyLevel::Normal;
+            }
+            m_cleanWindows = 0;
+            return m_level;
+        }
+
+        // Step down slowly only after sustained clean 1-second windows (hysteresis)
+        if (quality == NetworkQualityLevel::Good && jitterMs < 3.0 &&
+            fecRecoveredDelta == 0 && fecDroppedDelta == 0) {
+            if (++m_cleanWindows >= kStepDownCleanWindowsRequired) {
+                m_cleanWindows = 0;
+                if (m_level == FecRedundancyLevel::High) {
+                    m_level = FecRedundancyLevel::Normal;
+                } else if (m_level == FecRedundancyLevel::Normal) {
+                    m_level = FecRedundancyLevel::Minimal;
+                }
+            }
+        } else {
+            m_cleanWindows = 0;
+        }
+        return m_level;
+    }
+
+private:
+    FecRedundancyLevel m_level = FecRedundancyLevel::Normal;
+    uint32_t m_cleanWindows = 0;
+};
+
 } // namespace s2p

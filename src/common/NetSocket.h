@@ -6,9 +6,12 @@
 #include <ws2tcpip.h>
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "Protocol.h"
+#include "LanCrypto.h"
 
 namespace s2p {
 
@@ -38,6 +41,10 @@ public:
     SOCKET Handle() const { return m_sock.load(); }
     void Close();
 
+    void SetCrypto(std::shared_ptr<SessionCrypto> crypto, CryptoChannel channel, bool isSender);
+    void ClearCrypto();
+    bool IsEncrypted() const;
+
     bool Connect(const std::string& host, uint16_t port, int timeoutMs = 3000, const std::atomic<bool>* cancelFlag = nullptr);
     bool Listen(uint16_t port, int backlog = 8);
     TcpSocket Accept(std::string* outPeerIp = nullptr, int timeoutMs = -1);
@@ -62,7 +69,13 @@ public:
     std::string PeerIp() const;
 
 private:
+    bool UnwrapEncryptedIfNeeded(PacketHeader& header, std::vector<uint8_t>& payload) const;
+
     std::atomic<SOCKET> m_sock{ INVALID_SOCKET };
+    mutable std::mutex m_cryptoMutex;
+    std::shared_ptr<SessionCrypto> m_crypto;
+    CryptoChannel m_cryptoChannel = CryptoChannel::ControlTcp;
+    bool m_cryptoIsSender = false;
 };
 
 class UdpSocket {
