@@ -1571,7 +1571,7 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
     }
 
     if (g_updateModalOpen && g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
-        s2p::d2d::UpdateModalIds uids{};
+        s2p::d2d::D2DUiContext::UpdateModalIds uids{};
         uids.backdropId = ID_UPD_MODAL_BACKDROP;
         uids.closeId    = ID_UPD_MODAL_CLOSE;
         uids.installId  = ID_UPD_MODAL_INSTALL;
@@ -1579,7 +1579,7 @@ void RenderReceiverUi(HWND hwnd, HDC targetDc) {
         uids.skipId     = ID_UPD_MODAL_SKIP;
         uids.githubId   = ID_UPD_MODAL_GITHUB;
 
-        s2p::d2d::UpdateModalData udata{};
+        s2p::d2d::D2DUiContext::UpdateModalData udata{};
         udata.currentVersion = s2p::FormatAppVersion(s2p::CurrentAppVersion());
         udata.newVersion     = s2p::FormatAppVersion(g_pendingUpdate.version);
         udata.tagName        = g_pendingUpdate.tagName;
@@ -2451,7 +2451,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (delayMs > 0) {
                         ++g_updateRetryCount;
                         s2p::Logger::Instance().Log(
-                            s2p::LogLevel::Info, L"Updater",
+                            s2p::LogLevel::Info, "Updater",
                             L"Startup update check failed; retrying in " + std::to_wstring(delayMs / 1000u) +
                             L"s (attempt " + std::to_wstring(g_updateRetryCount) + L"): " + res->info.error);
                         SetTimer(hwnd, TIMER_UPDATE_CHECK, delayMs, nullptr);
