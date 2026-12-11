@@ -68,8 +68,9 @@ constexpr UINT WM_APP_DIM_DISMISSED  = WM_APP + 7;
 constexpr UINT WM_REMOTE_CONNECT_REQ = WM_APP + 8;
 constexpr UINT WM_APP_HUD_SYNC       = WM_APP + 9;
 
-constexpr UINT_PTR TIMER_TELEMETRY   = 1;
-constexpr UINT_PTR TIMER_TRAY_RETRY  = 2;
+constexpr UINT_PTR TIMER_TELEMETRY    = 1;
+constexpr UINT_PTR TIMER_TRAY_RETRY   = 2;
+constexpr UINT_PTR TIMER_UPDATE_CHECK = 3;
 
 constexpr int HOTKEY_ID_KVM     = 1001;
 constexpr int HOTKEY_ID_CONNECT = 1002;
@@ -129,6 +130,13 @@ constexpr int ID_MODAL_CLOSE        = 301;
 constexpr int ID_MODAL_CLEAR_ALL    = 302;
 constexpr int ID_MODAL_WOL_BASE     = 310; // 310..339
 constexpr int ID_MODAL_DEL_BASE     = 350; // 350..379
+constexpr int ID_BTN_SIDEBAR_UPDATE = 380;
+constexpr int ID_UPD_MODAL_BACKDROP = 381;
+constexpr int ID_UPD_MODAL_CLOSE    = 382;
+constexpr int ID_UPD_MODAL_INSTALL  = 383;
+constexpr int ID_UPD_MODAL_LATER    = 384;
+constexpr int ID_UPD_MODAL_SKIP     = 385;
+constexpr int ID_UPD_MODAL_GITHUB   = 386;
 
 // PIN prompt Win32 dialog controls
 constexpr int IDC_PIN_INFO          = 501;
@@ -267,7 +275,13 @@ std::atomic<bool> g_closing{false};
 std::atomic<bool> g_connectBusy{false};
 std::atomic<bool> g_connectThreadRunning{false};
 std::atomic<bool> g_updateBusy{false};
-bool g_promptOpen = false;
+bool g_updateModalOpen = false;
+bool g_updateInstalling = false;
+std::wstring g_updateModalError;
+std::wstring g_skippedUpdateTag;
+std::wstring g_dismissedUpdateTag;
+int g_updateRetryCount = 0;
+uint64_t g_nextPeriodicUpdateMs = 0;
 s2p::UpdateReleaseInfo g_pendingUpdate{};
 
 std::mutex g_pinReqMutex;
@@ -322,6 +336,16 @@ void SaveSetting(const wchar_t* key, int val) {
 
 int LoadSetting(const wchar_t* key, int defVal) {
     return GetPrivateProfileIntW(L"Sender", key, defVal, GetIniPath().c_str());
+}
+
+void SaveSettingStr(const wchar_t* key, const std::wstring& val) {
+    WritePrivateProfileStringW(L"Sender", key, val.c_str(), GetIniPath().c_str());
+}
+
+std::wstring LoadSettingStr(const wchar_t* key, const wchar_t* defVal = L"") {
+    wchar_t buf[256]{};
+    GetPrivateProfileStringW(L"Sender", key, defVal, buf, _countof(buf), GetIniPath().c_str());
+    return std::wstring(buf);
 }
 
 void SaveLastIp(const std::wstring& ip) {
@@ -539,8 +563,11 @@ bool AddTrayIcon(HWND hwnd) {
     return g_trayIconAdded;
 }
 
+void ShowMainWindow(HWND hwnd, bool flashIfBackground = false);
+
 void StartAsyncUpdateCheck(bool userInitiated) {
     if (g_closing.load() || g_updateBusy.exchange(true)) return;
+    if (userInitiated && g_hwnd) KillTimer(g_hwnd, TIMER_UPDATE_CHECK);
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     if (g_updateThread.joinable()) g_updateThread.join();
     g_updateThread = std::thread([userInitiated]() {
@@ -556,30 +583,37 @@ void StartAsyncUpdateCheck(bool userInitiated) {
     });
 }
 
-void PromptAndApplyUpdate(HWND hwnd, const s2p::UpdateReleaseInfo& info) {
-    if (!info.valid || !info.updateAvailable || g_promptOpen || g_closing.load()) return;
-    g_promptOpen = true;
+std::wstring FormatUpdateSizeMb(uint64_t bytes) {
+    if (bytes == 0) return L"";
+    const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%.1f MB", mb);
+    return std::wstring(buf);
+}
 
-    std::wostringstream msg;
-    msg << Tr(L"Es ist ein neues Screen2PC-Update auf GitHub verfügbar!\r\n\r\nInstallierte Version: v",
-              L"A new Screen2PC update is available on GitHub!\r\n\r\nInstalled version: v")
-        << s2p::FormatAppVersion(s2p::CurrentAppVersion()) << L"\r\n"
-        << Tr(L"Neue Version:         v", L"New version:          v") << s2p::FormatAppVersion(info.version)
-        << L" (" << info.tagName << L")\r\n\r\n"
-        << Tr(L"Möchtest du das Update jetzt automatisch herunterladen, entpacken und installieren?\r\n"
-              L"(Der Virtual Display Treiber wird nur bei Änderungen aktualisiert. Die App startet automatisch neu.)",
-              L"Download, extract and install the update automatically now?\r\n"
-              L"(Virtual Display Driver is only updated if changed. The app will restart automatically.)");
+void OpenUpdateModal(HWND hwnd, const s2p::UpdateReleaseInfo& info, bool bringToFront) {
+    if (!info.valid || !info.updateAvailable || g_closing.load()) return;
+    g_pendingUpdate = info;
+    g_updateModalError.clear();
+    g_trustedModalOpen = false;
+    g_updateModalOpen = true;
+    g_ui.CloseDropdown();
+    if (bringToFront && hwnd) {
+        ShowMainWindow(hwnd, true);
+    }
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+}
 
-    int ans = MessageBoxW(hwnd, msg.str().c_str(), Tr(L"Screen2PC Update verfügbar", L"Screen2PC Update Available"),
-                          MB_YESNO | MB_ICONINFORMATION);
-    g_promptOpen = false;
-    if (ans != IDYES || g_closing.load()) return;
-    if (g_updateBusy.exchange(true)) return;
-    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+void BeginUpdateInstall(HWND hwnd) {
+    if (!g_pendingUpdate.valid || !g_pendingUpdate.updateAvailable || g_closing.load()) return;
+    if (g_updateInstalling || g_updateBusy.exchange(true)) return;
+    g_updateInstalling = true;
+    g_updateModalError.clear();
+    g_updateModalOpen = true;
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
 
     if (g_updateThread.joinable()) g_updateThread.join();
-    s2p::UpdateReleaseInfo copyInfo = info;
+    s2p::UpdateReleaseInfo copyInfo = g_pendingUpdate;
     g_updateThread = std::thread([copyInfo]() {
         auto* dlRes = new UpdateDownloadResult{};
         dlRes->ok = s2p::DownloadAndLaunchSelfUpdate(copyInfo, false, true, dlRes->error);
@@ -909,10 +943,23 @@ void OpenTrustedModal() {
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-void ShowMainWindow(HWND hwnd) {
+void ShowMainWindow(HWND hwnd, bool flashIfBackground) {
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
+    if (flashIfBackground) {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    } else {
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    }
+    if (!SetForegroundWindow(hwnd) && flashIfBackground) {
+        FLASHWINFO fw{};
+        fw.cbSize = sizeof(fw);
+        fw.hwnd = hwnd;
+        fw.dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG;
+        fw.uCount = 3;
+        FlashWindowEx(&fw);
+    }
 }
 
 void ShowTrayMenu(HWND hwnd) {
@@ -924,7 +971,11 @@ void ShowTrayMenu(HWND hwnd) {
                 (g_engine && g_engine->IsConnected()) ? Tr(L"Trennen", L"Disconnect") : Tr(L"Verbinden", L"Connect"));
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, Tr(L"Diagnose-Log öffnen", L"Open Diagnostic Log"));
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGDIR, Tr(L"Log-Ordner öffnen", L"Open Log Folder"));
-    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, Tr(L"Nach Updates suchen", L"Check for Updates"));
+    const bool updAvail = g_pendingUpdate.valid && g_pendingUpdate.updateAvailable;
+    const std::wstring updMenu = updAvail
+        ? (Tr(L"Update verfügbar: v", L"Update available: v") + s2p::FormatAppVersion(g_pendingUpdate.version))
+        : Tr(L"Nach Updates suchen", L"Check for Updates");
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, updMenu.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr(L"Beenden", L"Exit"));
     SetForegroundWindow(hwnd);
@@ -1239,8 +1290,18 @@ void RenderSenderUi(HWND hwnd, HDC targetDc) {
             ny += 40.0f;
         }
 
+        const bool hasPendingUpd = g_pendingUpdate.valid && g_pendingUpdate.updateAvailable;
+        float minCardTop = ny + 8.0f;
+        if (hasPendingUpd) {
+            const D2D1_RECT_F updBtnRc{ 12.0f, ny + 6.0f, sideW - 12.0f, ny + 40.0f };
+            const std::wstring updBtnLbl = L"Update v" + s2p::FormatAppVersion(g_pendingUpdate.version);
+            g_ui.DrawButton(g_surface, ID_BTN_SIDEBAR_UPDATE, updBtnRc, updBtnLbl,
+                            s2p::d2d::ButtonKind::AccentSoft, true, s2p::d2d::IconKind::Download);
+            minCardTop = ny + 48.0f;
+        }
+
         // Bottom Connection & Driver Status Card
-        D2D1_RECT_F cardRc{ 12.0f, std::max(ny + 8.0f, vpH - 114.0f), sideW - 12.0f, vpH - 12.0f };
+        D2D1_RECT_F cardRc{ 12.0f, std::max(minCardTop, vpH - 114.0f), sideW - 12.0f, vpH - 12.0f };
         g_ui.DrawCard(g_surface, cardRc, false, false, st.connected, 10.0f);
 
         D2D1_COLOR_F dotCol = pal.neutralDot;
@@ -1929,6 +1990,30 @@ void RenderSenderUi(HWND hwnd, HDC targetDc) {
                         Tr(L"Alle entfernen", L"Clear all"), s2p::d2d::ButtonKind::Danger, !g_trustedPcsCache.empty());
     }
 
+    if (g_updateModalOpen && g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
+        s2p::d2d::UpdateModalIds uids{};
+        uids.backdropId = ID_UPD_MODAL_BACKDROP;
+        uids.closeId    = ID_UPD_MODAL_CLOSE;
+        uids.installId  = ID_UPD_MODAL_INSTALL;
+        uids.laterId    = ID_UPD_MODAL_LATER;
+        uids.skipId     = ID_UPD_MODAL_SKIP;
+        uids.githubId   = ID_UPD_MODAL_GITHUB;
+
+        s2p::d2d::UpdateModalData udata{};
+        udata.currentVersion = s2p::FormatAppVersion(s2p::CurrentAppVersion());
+        udata.newVersion     = s2p::FormatAppVersion(g_pendingUpdate.version);
+        udata.tagName        = g_pendingUpdate.tagName;
+        udata.subtitle       = !g_pendingUpdate.releaseName.empty() ? g_pendingUpdate.releaseName : g_pendingUpdate.tagName;
+        udata.sizeText       = FormatUpdateSizeMb(g_pendingUpdate.assetSize);
+        udata.errorText      = g_updateModalError;
+        udata.isInstalling   = g_updateInstalling;
+        udata.english        = en;
+        udata.bodyText = Tr(
+            L"Eine neue Version von Screen2PC ist auf GitHub verfügbar. Klicke auf „Jetzt installieren“, um das Update automatisch herunterzuladen, zu installieren und neu zu starten.\n\n(Der Virtual Display Treiber wird nur bei Änderungen aktualisiert.)",
+            L"A new version of Screen2PC is available on GitHub. Click \"Install Now\" to automatically download, install, and restart Screen2PC.\n\n(The Virtual Display Driver is only updated if changed.)");
+        g_ui.DrawUpdateModal(g_surface, uids, udata);
+    }
+
     // 4. Floating Popups & Toasts (after clip!)
     g_ui.DrawOpenDropdownPopup(g_surface);
 
@@ -2162,10 +2247,19 @@ void HandleUiClick(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
     case ID_TOG_AUTOUPDATE:
         g_autoUpdate = !g_autoUpdate;
         SaveSetting(L"AutoUpdateCheck", g_autoUpdate ? 1 : 0);
+        if (g_autoUpdate) {
+            g_updateRetryCount = 0;
+            g_nextPeriodicUpdateMs = GetTickCount64() + s2p::kAutoUpdatePeriodicIntervalMs;
+            StartAsyncUpdateCheck(false);
+        } else {
+            KillTimer(hwnd, TIMER_UPDATE_CHECK);
+            g_nextPeriodicUpdateMs = 0;
+        }
         break;
+    case ID_BTN_SIDEBAR_UPDATE:
     case ID_BTN_UPDATE:
         if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
-            PromptAndApplyUpdate(hwnd, g_pendingUpdate);
+            OpenUpdateModal(hwnd, g_pendingUpdate, false);
         } else {
             StartAsyncUpdateCheck(true);
         }
@@ -2221,6 +2315,37 @@ void HandleUiClick(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
             g_trustedPcsCache.clear();
             ShowToast(Tr(L"Alle vertrauten PCs entfernt", L"Cleared all trusted PCs"));
         }
+        break;
+
+    case ID_UPD_MODAL_BACKDROP:
+    case ID_UPD_MODAL_CLOSE:
+    case ID_UPD_MODAL_LATER:
+        if (!g_updateInstalling) {
+            g_dismissedUpdateTag = g_pendingUpdate.tagName;
+            g_updateModalError.clear();
+            g_updateModalOpen = false;
+        }
+        break;
+    case ID_UPD_MODAL_SKIP:
+        if (!g_updateInstalling) {
+            g_skippedUpdateTag = g_pendingUpdate.tagName;
+            g_dismissedUpdateTag = g_pendingUpdate.tagName;
+            SaveSettingStr(L"SkippedUpdateTag", g_skippedUpdateTag);
+            g_updateModalError.clear();
+            g_updateModalOpen = false;
+            ShowToast(Tr(L"Version wird künftig nicht automatisch vorgeschlagen",
+                         L"This version will not auto-prompt again"));
+        }
+        break;
+    case ID_UPD_MODAL_GITHUB:
+        ShellExecuteW(hwnd, L"open",
+                      (!g_pendingUpdate.htmlUrl.empty()
+                           ? g_pendingUpdate.htmlUrl.c_str()
+                           : L"https://github.com/Aminomed/Screen2PC/releases"),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case ID_UPD_MODAL_INSTALL:
+        BeginUpdateInstall(hwnd);
         break;
 
     default:
@@ -2344,6 +2469,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_autoReconnect = (LoadSetting(L"AutoReconnect", 1) != 0);
         g_allowRemote = (LoadSetting(L"AllowRemoteConnect", 1) != 0);
         g_autoUpdate = (LoadSetting(L"AutoUpdateCheck", 1) != 0);
+        g_skippedUpdateTag = TrimWide(LoadSettingStr(L"SkippedUpdateTag"));
         g_autostart = s2p::IsAutostartEnabled(s2p::kAutostartSenderValueName);
         g_hotkeys = s2p::LoadSenderHotkeys(GetIniPath());
 
@@ -2363,7 +2489,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, nullptr);
         }
         StartAsyncDiscovery();
-        if (g_autoUpdate) StartAsyncUpdateCheck(false);
+        if (g_autoUpdate) {
+            g_updateRetryCount = 0;
+            g_nextPeriodicUpdateMs = GetTickCount64() + s2p::kAutoUpdatePeriodicIntervalMs;
+            SetTimer(hwnd, TIMER_UPDATE_CHECK, s2p::kAutoUpdateInitialDelayMs, nullptr);
+        }
         return 0;
     }
 
@@ -2419,6 +2549,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
     case WM_CHAR: {
+        if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+            if (g_updateModalOpen && !g_updateInstalling) {
+                g_dismissedUpdateTag = g_pendingUpdate.tagName;
+                g_updateModalError.clear();
+                g_updateModalOpen = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (g_trustedModalOpen) {
+                g_trustedModalOpen = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
         auto res = g_ui.HandleMessage(hwnd, msg, wp, lp, GetWindowDpiSafe(hwnd));
         if (res.clickedId != 0 || (res.dropdownId != 0 && res.dropdownIndex >= 0) || res.textSubmittedId != 0) {
             HandleUiClick(hwnd, res);
@@ -2479,6 +2623,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (wp == TIMER_UPDATE_CHECK) {
+            KillTimer(hwnd, TIMER_UPDATE_CHECK);
+            if (g_autoUpdate && !g_closing.load() && !g_updateInstalling) {
+                StartAsyncUpdateCheck(false);
+            }
+            return 0;
+        }
         if (wp == TIMER_TELEMETRY && g_engine) {
             auto st = g_engine->GetStatus();
             if (g_wasConnected && !st.connected) {
@@ -2533,6 +2684,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 !g_closing.load() && !g_userManualDisconnect && g_autoReconnect &&
                 GetTickCount64() >= g_nextReconnectTick) {
                 StartConnectAttempt(g_ipText, false);
+            }
+
+            if (g_autoUpdate && g_nextPeriodicUpdateMs != 0 && nowMs >= g_nextPeriodicUpdateMs &&
+                !g_updateBusy.load() && !g_updateInstalling && !g_closing.load()) {
+                g_nextPeriodicUpdateMs = nowMs + s2p::kAutoUpdatePeriodicIntervalMs;
+                g_updateRetryCount = 0;
+                StartAsyncUpdateCheck(false);
             }
 
             if (IsWindowVisible(hwnd)) {
@@ -2670,26 +2828,55 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* res = reinterpret_cast<UpdateCheckResult*>(lp);
         g_updateBusy = false;
         if (res && !g_closing.load()) {
-            if (res->info.valid && res->info.updateAvailable) {
-                g_pendingUpdate = res->info;
-                if (!res->userInitiated && !IsWindowVisible(hwnd)) {
-                    g_nid.uFlags = NIF_INFO;
-                    g_nid.dwInfoFlags = NIIF_INFO;
-                    wcscpy_s(g_nid.szInfoTitle, Tr(L"Screen2PC Update verfügbar", L"Screen2PC Update Available"));
-                    std::wstring tip = Tr(L"Neue Version v", L"New version v") + s2p::FormatAppVersion(res->info.version) +
-                                       Tr(L" auf GitHub verfügbar.", L" available on GitHub.");
-                    wcsncpy_s(g_nid.szInfo, tip.c_str(), _TRUNCATE);
-                    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-                    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                } else {
-                    PromptAndApplyUpdate(hwnd, res->info);
+            if (res->info.valid) {
+                g_updateRetryCount = 0;
+                if (g_autoUpdate) {
+                    g_nextPeriodicUpdateMs = GetTickCount64() + s2p::kAutoUpdatePeriodicIntervalMs;
                 }
-            } else if (res->userInitiated) {
-                if (!res->info.valid) {
-                    ShowToast(Tr(L"Update-Prüfung fehlgeschlagen", L"Update check failed"), true);
+                if (res->info.updateAvailable) {
+                    g_pendingUpdate = res->info;
+                    if (res->userInitiated ||
+                        (!g_updateModalOpen && s2p::ShouldAutoPromptUpdate(res->info, g_skippedUpdateTag, g_dismissedUpdateTag))) {
+                        OpenUpdateModal(hwnd, res->info, true);
+                    }
                 } else {
-                    ShowToast(Tr(L"Screen2PC ist aktuell (v", L"Screen2PC is up to date (v") +
-                              s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L")");
+                    g_pendingUpdate = s2p::UpdateReleaseInfo{};
+                    if (res->userInitiated) {
+                        const std::wstring upToDateMsg = Tr(L"Screen2PC ist aktuell (v", L"Screen2PC is up to date (v") +
+                                                         s2p::FormatAppVersion(s2p::CurrentAppVersion()) + L")";
+                        ShowToast(upToDateMsg);
+                        if (!IsWindowVisible(hwnd) && g_trayIconAdded) {
+                            g_nid.uFlags = NIF_INFO;
+                            g_nid.dwInfoFlags = NIIF_INFO;
+                            wcscpy_s(g_nid.szInfoTitle, L"Screen2PC Update");
+                            wcsncpy_s(g_nid.szInfo, upToDateMsg.c_str(), _TRUNCATE);
+                            Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+                            g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                        }
+                    }
+                }
+            } else {
+                if (res->userInitiated) {
+                    const std::wstring failMsg = Tr(L"Update-Prüfung fehlgeschlagen", L"Update check failed");
+                    ShowToast(failMsg, true);
+                    if (!IsWindowVisible(hwnd) && g_trayIconAdded) {
+                        g_nid.uFlags = NIF_INFO;
+                        g_nid.dwInfoFlags = NIIF_WARNING;
+                        wcscpy_s(g_nid.szInfoTitle, L"Screen2PC Update");
+                        wcsncpy_s(g_nid.szInfo, failMsg.c_str(), _TRUNCATE);
+                        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+                        g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                    }
+                } else if (g_autoUpdate) {
+                    const uint32_t delayMs = s2p::NextAutoUpdateRetryDelayMs(g_updateRetryCount);
+                    if (delayMs > 0) {
+                        ++g_updateRetryCount;
+                        s2p::Logger::Instance().Log(
+                            s2p::LogLevel::Info, L"Updater",
+                            L"Startup update check failed; retrying in " + std::to_wstring(delayMs / 1000u) +
+                            L"s (attempt " + std::to_wstring(g_updateRetryCount) + L"): " + res->info.error);
+                        SetTimer(hwnd, TIMER_UPDATE_CHECK, delayMs, nullptr);
+                    }
                 }
             }
         }
@@ -2701,14 +2888,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_UPDATE_DL_DONE: {
         auto* dlRes = reinterpret_cast<UpdateDownloadResult*>(lp);
         g_updateBusy = false;
+        g_updateInstalling = false;
         if (dlRes && dlRes->ok) {
             delete dlRes;
             DestroyWindow(hwnd);
             return 0;
         }
         if (dlRes && !g_closing.load()) {
-            MessageBoxW(hwnd, (Tr(L"Update konnte nicht gestartet werden:\r\n", L"Failed to start update:\r\n") + dlRes->error).c_str(),
-                        L"Screen2PC Update", MB_ICONERROR);
+            g_updateModalError = Tr(L"Update konnte nicht gestartet werden:\n",
+                                    L"Failed to start update:\n") + dlRes->error;
+            g_updateModalOpen = true;
+            ShowMainWindow(hwnd, true);
         }
         delete dlRes;
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -2721,7 +2911,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (cmd == IDM_TOGGLE) OnToggleConnect();
         else if (cmd == IDM_OPEN_LOG) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         else if (cmd == IDM_OPEN_LOGDIR) ShellExecuteW(hwnd, L"open", s2p::Logger::Instance().GetLogDirectory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else if (cmd == IDM_CHECK_UPDATE) StartAsyncUpdateCheck(true);
+        else if (cmd == IDM_CHECK_UPDATE) {
+            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
+                OpenUpdateModal(hwnd, g_pendingUpdate, true);
+            } else {
+                StartAsyncUpdateCheck(true);
+            }
+        }
         else if (cmd == IDM_EXIT) DestroyWindow(hwnd);
         return 0;
     }
@@ -2730,8 +2926,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp == WM_LBUTTONDBLCLK) ShowMainWindow(hwnd);
         else if (lp == WM_RBUTTONUP) ShowTrayMenu(hwnd);
         else if (lp == NIN_BALLOONUSERCLICK) {
-            ShowMainWindow(hwnd);
-            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) PromptAndApplyUpdate(hwnd, g_pendingUpdate);
+            ShowMainWindow(hwnd, true);
+            if (g_pendingUpdate.valid && g_pendingUpdate.updateAvailable) {
+                OpenUpdateModal(hwnd, g_pendingUpdate, false);
+            }
         }
         return 0;
 
@@ -2766,6 +2964,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_reconnectArmed = false;
         KillTimer(hwnd, TIMER_TELEMETRY);
         KillTimer(hwnd, TIMER_TRAY_RETRY);
+        KillTimer(hwnd, TIMER_UPDATE_CHECK);
         UnregisterHotKey(hwnd, HOTKEY_ID_KVM);
         UnregisterHotKey(hwnd, HOTKEY_ID_CONNECT);
         UnregisterHotKey(hwnd, HOTKEY_ID_DIM);

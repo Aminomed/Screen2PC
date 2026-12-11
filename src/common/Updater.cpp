@@ -218,20 +218,33 @@ struct WinHttpHandle {
     HINTERNET h = nullptr;
     WinHttpHandle() = default;
     explicit WinHttpHandle(HINTERNET v) : h(v) {}
-    ~WinHttpHandle() { if (h) WinHttpCloseHandle(h); }
+    ~WinHttpHandle() { Reset(); }
+    void Reset() {
+        if (h) {
+            WinHttpCloseHandle(h);
+            h = nullptr;
+        }
+    }
     WinHttpHandle(const WinHttpHandle&) = delete;
     WinHttpHandle& operator=(const WinHttpHandle&) = delete;
     operator HINTERNET() const { return h; }
 };
 
-bool OpenHttpsRequest(const wchar_t* url,
-                      const wchar_t* extraHeaders,
-                      WinHttpHandle& hSession,
-                      WinHttpHandle& hConnect,
-                      WinHttpHandle& hRequest,
-                      uint32_t& outStatus,
-                      std::wstring& outErr) {
+bool OpenHttpsRequestAttempt(const wchar_t* url,
+                             const wchar_t* extraHeaders,
+                             DWORD proxyAccessType,
+                             WinHttpHandle& hSession,
+                             WinHttpHandle& hConnect,
+                             WinHttpHandle& hRequest,
+                             uint32_t& outStatus,
+                             DWORD& outLastErr,
+                             std::wstring& outErr) {
     outStatus = 0;
+    outLastErr = 0;
+    hRequest.Reset();
+    hConnect.Reset();
+    hSession.Reset();
+
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
@@ -250,14 +263,15 @@ bool OpenHttpsRequest(const wchar_t* url,
     }
 
     std::wstring ua = L"Screen2PC-Updater/" + FormatAppVersion(CurrentAppVersion());
-    hSession.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    hSession.h = WinHttpOpen(ua.c_str(), proxyAccessType,
                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession.h) {
+    if (!hSession.h && proxyAccessType == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
         hSession.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSession.h) {
-        outErr = L"WinHTTP-Sitzung konnte nicht geoeffnet werden (" + std::to_wstring(GetLastError()) + L").";
+        outLastErr = GetLastError();
+        outErr = L"WinHTTP-Sitzung konnte nicht geoeffnet werden (" + std::to_wstring(outLastErr) + L").";
         return false;
     }
 
@@ -265,7 +279,8 @@ bool OpenHttpsRequest(const wchar_t* url,
 
     hConnect.h = WinHttpConnect(hSession.h, host, uc.nPort, 0);
     if (!hConnect.h) {
-        outErr = L"Verbindung zu GitHub fehlgeschlagen (" + std::to_wstring(GetLastError()) + L").";
+        outLastErr = GetLastError();
+        outErr = L"Verbindung zu GitHub fehlgeschlagen (" + std::to_wstring(outLastErr) + L").";
         return false;
     }
 
@@ -276,7 +291,8 @@ bool OpenHttpsRequest(const wchar_t* url,
                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                     WINHTTP_FLAG_SECURE);
     if (!hRequest.h) {
-        outErr = L"HTTPS-Anfrage konnte nicht erstellt werden (" + std::to_wstring(GetLastError()) + L").";
+        outLastErr = GetLastError();
+        outErr = L"HTTPS-Anfrage konnte nicht erstellt werden (" + std::to_wstring(outLastErr) + L").";
         return false;
     }
 
@@ -288,8 +304,8 @@ bool OpenHttpsRequest(const wchar_t* url,
                             extraHeaders ? static_cast<DWORD>(-1L) : 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(hRequest.h, nullptr)) {
-        DWORD err = GetLastError();
-        outErr = L"Netzwerkfehler bei GitHub-Abfrage (Code " + std::to_wstring(err) + L").";
+        outLastErr = GetLastError();
+        outErr = L"Netzwerkfehler bei GitHub-Abfrage (Code " + std::to_wstring(outLastErr) + L").";
         return false;
     }
 
@@ -300,6 +316,26 @@ bool OpenHttpsRequest(const wchar_t* url,
         outStatus = status;
     }
     return true;
+}
+
+bool OpenHttpsRequest(const wchar_t* url,
+                      const wchar_t* extraHeaders,
+                      WinHttpHandle& hSession,
+                      WinHttpHandle& hConnect,
+                      WinHttpHandle& hRequest,
+                      uint32_t& outStatus,
+                      std::wstring& outErr) {
+    DWORD lastErr = 0;
+    if (OpenHttpsRequestAttempt(url, extraHeaders, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                hSession, hConnect, hRequest, outStatus, lastErr, outErr)) {
+        return true;
+    }
+    if (lastErr == ERROR_WINHTTP_AUTODETECTION_FAILED ||
+        lastErr == ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT) {
+        return OpenHttpsRequestAttempt(url, extraHeaders, WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                       hSession, hConnect, hRequest, outStatus, lastErr, outErr);
+    }
+    return false;
 }
 
 bool HttpDownloadToFile(const wchar_t* url,

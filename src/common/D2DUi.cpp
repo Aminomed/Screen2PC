@@ -170,6 +170,14 @@ bool D2DWindowSurface::EnsureFactoriesAndFonts() {
     if (!makeFmt(L"Segoe UI", 16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_fmtTitle)) return false;
     if (!makeFmt(L"Segoe UI", 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_fmtHeading)) return false;
     if (!makeFmt(L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, m_fmtBody)) return false;
+    if (!m_fmtBodyWrap) {
+        HRESULT hr = m_dwFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                   12.5f, L"", m_fmtBodyWrap.GetAddressOf());
+        if (FAILED(hr) || !m_fmtBodyWrap) return false;
+        m_fmtBodyWrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        m_fmtBodyWrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    }
     if (!makeFmt(L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, m_fmtBodyBold)) return false;
     if (!makeFmt(L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, m_fmtCaption)) return false;
     if (!makeFmt(L"Segoe UI", 20.0f, DWRITE_FONT_WEIGHT_BOLD, m_fmtKpi)) return false;
@@ -273,6 +281,7 @@ void D2DWindowSurface::Shutdown() {
     m_fmtTitle.Reset();
     m_fmtHeading.Reset();
     m_fmtBody.Reset();
+    m_fmtBodyWrap.Reset();
     m_fmtBodyBold.Reset();
     m_fmtCaption.Reset();
     m_fmtKpi.Reset();
@@ -1367,6 +1376,140 @@ void D2DUiContext::DrawToast(D2DWindowSurface& s, const std::wstring& msg, const
     DrawStatusDot(s, rc.left + 14.0f, (rc.top + rc.bottom) * 0.5f, 4.0f, dotCol);
     D2D1_RECT_F txtRc{ rc.left + 26.0f, rc.top, rc.right - 10.0f, rc.bottom };
     DrawTextBox(s, msg, txtRc, s.FontBody(), pal.textPrimary);
+}
+
+void D2DUiContext::DrawUpdateModal(D2DWindowSurface& s,
+                                   const UpdateModalIds& ids,
+                                   const UpdateModalData& data) {
+    auto* rt = s.RenderTarget();
+    const auto& pal = s.Palette();
+    if (!rt) return;
+
+    const float vpW = s.ViewportWidthDip();
+    const float vpH = s.ViewportHeightDip();
+    const bool en = data.english;
+
+    // 1. Dimmed backdrop (blocks clicks to underlying window)
+    AddHit({ ids.backdropId, 0, HitKind::ModalBackdrop,
+             D2D1::RectF(0.0f, 0.0f, vpW, vpH), 0.0f, 0.0f, !data.isInstalling });
+    rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, vpW, vpH),
+                      s.Brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.58f)));
+
+    // 2. Centered Win11 popup card
+    const float mw = std::min(520.0f, vpW - 44.0f);
+    const float mh = std::min(336.0f, vpH - 44.0f);
+    const D2D1_RECT_F mrc{
+        (vpW - mw) * 0.5f, (vpH - mh) * 0.5f,
+        (vpW + mw) * 0.5f, (vpH + mh) * 0.5f
+    };
+    const D2D1_ROUNDED_RECT mrr = D2D1::RoundedRect(mrc, 14.0f, 14.0f);
+    rt->FillRoundedRectangle(mrr, s.Brush(pal.bgPopup));
+    rt->DrawRoundedRectangle(mrr, s.Brush(pal.borderStrong), 1.4f);
+
+    // Top accent strip
+    const D2D1_RECT_F stripRc{ mrc.left + 16.0f, mrc.top + 1.0f, mrc.right - 16.0f, mrc.top + 4.5f };
+    rt->FillRoundedRectangle(D2D1::RoundedRect(stripRc, 2.0f, 2.0f), s.Brush(pal.accent));
+
+    // 3. Header (download icon tile + title + subtitle + close X)
+    const D2D1_RECT_F iconBox{ mrc.left + 20.0f, mrc.top + 20.0f, mrc.left + 60.0f, mrc.top + 60.0f };
+    rt->FillRoundedRectangle(D2D1::RoundedRect(iconBox, 10.0f, 10.0f), s.Brush(pal.accentSoft));
+    DrawIcon(s, IconKind::Download,
+             D2D1::RectF(iconBox.left + 9.0f, iconBox.top + 9.0f, iconBox.right - 9.0f, iconBox.bottom - 9.0f),
+             pal.accent);
+
+    DrawTextBox(s, en ? L"Update Available" : L"Update verfügbar",
+                D2D1::RectF(iconBox.right + 12.0f, mrc.top + 18.0f, mrc.right - 56.0f, mrc.top + 40.0f),
+                s.FontTitle(), pal.textPrimary);
+    if (!data.subtitle.empty()) {
+        DrawTextBox(s, data.subtitle,
+                    D2D1::RectF(iconBox.right + 12.0f, mrc.top + 40.0f, mrc.right - 56.0f, mrc.top + 60.0f),
+                    s.FontCaption(), pal.textSecondary);
+    }
+
+    DrawButton(s, ids.closeId,
+               D2D1::RectF(mrc.right - 46.0f, mrc.top + 18.0f, mrc.right - 16.0f, mrc.top + 46.0f),
+               L"\x00D7", ButtonKind::Ghost, !data.isInstalling);
+
+    // 4. Version comparison box
+    const D2D1_RECT_F verRc{ mrc.left + 20.0f, mrc.top + 74.0f, mrc.right - 20.0f, mrc.top + 132.0f };
+    DrawCard(s, verRc, false, false, false, 8.0f);
+
+    const float verMidX = (verRc.left + verRc.right) * 0.5f;
+    DrawTextBox(s, en ? L"Installed" : L"Installiert",
+                D2D1::RectF(verRc.left + 14.0f, verRc.top + 8.0f, verMidX - 24.0f, verRc.top + 24.0f),
+                s.FontCaption(), pal.textSecondary);
+    DrawTextBox(s, L"v" + data.currentVersion,
+                D2D1::RectF(verRc.left + 14.0f, verRc.top + 26.0f, verMidX - 24.0f, verRc.bottom - 8.0f),
+                s.FontMono(), pal.textSecondary);
+
+    DrawTextBox(s, L"\x2192",
+                D2D1::RectF(verMidX - 20.0f, verRc.top + 8.0f, verMidX + 20.0f, verRc.bottom - 8.0f),
+                s.FontHeading(), pal.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    const float newLeft = verMidX + 22.0f;
+    DrawTextBox(s, en ? L"New Version" : L"Neue Version",
+                D2D1::RectF(newLeft, verRc.top + 8.0f, verRc.right - 12.0f, verRc.top + 24.0f),
+                s.FontCaption(), pal.textSecondary);
+    std::wstring badgeTxt = L"v" + data.newVersion;
+    if (!data.sizeText.empty()) {
+        badgeTxt += L" · " + data.sizeText;
+    }
+    const D2D1_COLOR_F badgeBg = D2D1::ColorF(pal.success.r, pal.success.g, pal.success.b, 0.16f);
+    DrawPillBadge(s, D2D1::RectF(newLeft, verRc.top + 27.0f, verRc.right - 14.0f, verRc.bottom - 9.0f),
+                  badgeTxt, pal.success, badgeBg, true);
+
+    // 5. Body / Installing Progress / Inline Error
+    const D2D1_RECT_F bodyRc{ mrc.left + 20.0f, mrc.top + 146.0f, mrc.right - 20.0f, mrc.bottom - 64.0f };
+    IDWriteTextFormat* wrapFmt = s.FontBodyWrap() ? s.FontBodyWrap() : s.FontBody();
+    if (data.isInstalling) {
+        DrawTextBox(s,
+                    en ? L"Downloading and preparing update package...\nScreen2PC will restart automatically."
+                       : L"Update-Paket wird heruntergeladen und vorbereitet...\nScreen2PC startet gleich automatisch neu.",
+                    D2D1::RectF(bodyRc.left, bodyRc.top, bodyRc.right, bodyRc.top + 44.0f),
+                    wrapFmt, pal.textPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+        const uint64_t phase = (GetTickCount64() / 22ULL) % 100ULL;
+        const float frac = 0.12f + 0.88f * (static_cast<float>(phase) / 100.0f);
+        DrawProgressBar(s, D2D1::RectF(bodyRc.left, bodyRc.top + 54.0f, bodyRc.right, bodyRc.top + 62.0f),
+                        frac, pal.accent);
+    } else if (!data.errorText.empty()) {
+        const D2D1_COLOR_F errBg = D2D1::ColorF(pal.danger.r, pal.danger.g, pal.danger.b, 0.14f);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(bodyRc, 8.0f, 8.0f), s.Brush(errBg));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(bodyRc, 8.0f, 8.0f), s.Brush(pal.danger), 1.0f);
+        DrawTextBox(s, data.errorText,
+                    D2D1::RectF(bodyRc.left + 12.0f, bodyRc.top + 10.0f, bodyRc.right - 12.0f, bodyRc.bottom - 10.0f),
+                    wrapFmt, pal.danger, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    } else if (!data.bodyText.empty()) {
+        DrawTextBox(s, data.bodyText, bodyRc, wrapFmt, pal.textSecondary,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
+
+    // 6. Footer action buttons
+    const float footTop = mrc.bottom - 52.0f;
+    const float footBot = mrc.bottom - 18.0f;
+    const float skipW = 104.0f;
+    DrawButton(s, ids.skipId,
+               D2D1::RectF(mrc.left + 16.0f, footTop, mrc.left + 16.0f + skipW, footBot),
+               en ? L"Skip" : L"Überspringen", ButtonKind::Ghost, !data.isInstalling);
+    if (ids.githubId != 0) {
+        DrawButton(s, ids.githubId,
+                   D2D1::RectF(mrc.left + 16.0f + skipW + 4.0f, footTop, mrc.left + 16.0f + skipW + 72.0f, footBot),
+                   L"GitHub", ButtonKind::Ghost, true);
+    }
+
+    const float installW = 148.0f;
+    const float laterW = 84.0f;
+    const float installLeft = mrc.right - 20.0f - installW;
+    const float laterLeft = installLeft - 8.0f - laterW;
+    DrawButton(s, ids.laterId,
+               D2D1::RectF(laterLeft, footTop, laterLeft + laterW, footBot),
+               en ? L"Later" : L"Später", ButtonKind::Secondary, !data.isInstalling);
+    const std::wstring installLbl = data.errorText.empty()
+        ? (en ? L"Install Now" : L"Jetzt installieren")
+        : (en ? L"Retry" : L"Erneut versuchen");
+    DrawButton(s, ids.installId,
+               D2D1::RectF(installLeft, footTop, mrc.right - 20.0f, footBot),
+               installLbl, ButtonKind::Primary, !data.isInstalling, IconKind::Download);
 }
 
 } // namespace s2p::d2d

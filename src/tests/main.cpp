@@ -1152,6 +1152,20 @@ void TestUpdaterParsing() {
     s2p::UpdateReleaseInfo noAssetInfo{};
     CHECK(!s2p::ParseLatestReleaseJson(noAssetJson, v25, noAssetInfo), "Release without ZIP asset must be rejected");
 
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(0) == 10000u, "Retry delay attempt 0 mismatch");
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(1) == 25000u, "Retry delay attempt 1 mismatch");
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(2) == 60000u, "Retry delay attempt 2 mismatch");
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(3) == 180000u, "Retry delay attempt 3 mismatch");
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(4) == 0u, "Retry delay attempt 4 must stop retrying");
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(99) == 0u, "Retry delay high attempt must stop retrying");
+    CHECK(s2p::NextAutoUpdateRetryDelayMs(-1) == 10000u, "Retry delay negative attempt fallback mismatch");
+
+    CHECK(s2p::ShouldAutoPromptUpdate(info, L"", L""), "Valid update should auto-prompt when neither skipped nor dismissed");
+    CHECK(!s2p::ShouldAutoPromptUpdate(info, info.tagName, L""), "Skipped tag must suppress auto-prompt");
+    CHECK(!s2p::ShouldAutoPromptUpdate(info, L"", info.tagName), "Dismissed tag must suppress auto-prompt");
+    CHECK(s2p::ShouldAutoPromptUpdate(info, L"v1.5.0.29", L"v1.5.0.28"), "Newer tag must override older skipped/dismissed tags");
+    CHECK(!s2p::ShouldAutoPromptUpdate(sameInfo, L"", L""), "Up-to-date release must not auto-prompt");
+
     std::cout << "[PASS] TestUpdaterParsing\n";
 }
 

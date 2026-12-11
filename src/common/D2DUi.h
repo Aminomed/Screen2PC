@@ -144,6 +144,7 @@ public:
     IDWriteTextFormat* FontTitle() const { return m_fmtTitle.Get(); }
     IDWriteTextFormat* FontHeading() const { return m_fmtHeading.Get(); }
     IDWriteTextFormat* FontBody() const { return m_fmtBody.Get(); }
+    IDWriteTextFormat* FontBodyWrap() const { return m_fmtBodyWrap.Get(); }
     IDWriteTextFormat* FontBodyBold() const { return m_fmtBodyBold.Get(); }
     IDWriteTextFormat* FontCaption() const { return m_fmtCaption.Get(); }
     IDWriteTextFormat* FontKpi() const { return m_fmtKpi.Get(); }
@@ -177,6 +178,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitle;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtHeading;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtBody;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtBodyWrap;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtBodyBold;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCaption;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtKpi;
@@ -333,6 +335,31 @@ public:
     void DrawOpenDropdownPopup(D2DWindowSurface& s);
     void DrawScrollBar(D2DWindowSurface& s, const D2D1_RECT_F& viewportRc, float contentHeightDip);
     void DrawToast(D2DWindowSurface& s, const std::wstring& msg, const D2D1_COLOR_F& dotCol);
+
+    struct UpdateModalIds {
+        int backdropId = 0;
+        int closeId = 0;
+        int installId = 0;
+        int laterId = 0;
+        int skipId = 0;
+        int githubId = 0;
+    };
+
+    struct UpdateModalData {
+        std::wstring currentVersion;
+        std::wstring newVersion;
+        std::wstring tagName;
+        std::wstring subtitle;
+        std::wstring bodyText;
+        std::wstring sizeText;
+        std::wstring errorText;
+        bool isInstalling = false;
+        bool english = false;
+    };
+
+    void DrawUpdateModal(D2DWindowSurface& s,
+                         const UpdateModalIds& ids,
+                         const UpdateModalData& data);
 
 private:
     const HitRegion* FindTopHit(float dipX, float dipY) const;

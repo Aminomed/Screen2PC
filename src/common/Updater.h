@@ -49,10 +49,29 @@ UpdateReleaseInfo CheckForGitHubUpdate(
 
 // Downloads release ZIP to %TEMP%\Screen2PC_Update_<pid>\update.zip, verifies ZIP magic/size,
 // writes atomic PowerShell self-updater script, and spawns it waiting for this PID to exit.
-// Caller MUST exit promptly after this returns true so the updater can overwrite binaries & relaunch.
+// Launches self-updater script and exits caller promptly so binaries can be replaced safely.
 bool DownloadAndLaunchSelfUpdate(const UpdateReleaseInfo& info,
                                  bool relaunchMinimizedToTray,
                                  bool checkDriverUpdate,
                                  std::wstring& outError);
+
+inline constexpr uint32_t kAutoUpdateInitialDelayMs = 4000u;
+inline constexpr uint64_t kAutoUpdatePeriodicIntervalMs = 6ULL * 60ULL * 60ULL * 1000ULL; // 6 hours
+
+inline uint32_t NextAutoUpdateRetryDelayMs(int failedAttemptCount) {
+    static constexpr uint32_t kDelaysMs[] = { 10000u, 25000u, 60000u, 180000u };
+    if (failedAttemptCount < 0) return kDelaysMs[0];
+    if (failedAttemptCount >= 4) return 0u;
+    return kDelaysMs[failedAttemptCount];
+}
+
+inline bool ShouldAutoPromptUpdate(const UpdateReleaseInfo& info,
+                                   const std::wstring& skippedTag,
+                                   const std::wstring& dismissedTag) {
+    if (!info.valid || !info.updateAvailable || info.tagName.empty()) return false;
+    if (!skippedTag.empty() && info.tagName == skippedTag) return false;
+    if (!dismissedTag.empty() && info.tagName == dismissedTag) return false;
+    return true;
+}
 
 } // namespace s2p
