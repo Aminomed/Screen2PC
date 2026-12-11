@@ -2576,20 +2576,20 @@ void TestLanCryptoAndEncryptedSockets() {
     std::atomic<bool> encSrvOk{false};
     std::atomic<bool> downgradeRejected{false};
     std::thread srvThread([&]() {
-        s2p::TcpSocket s1 = listener.Accept(2500);
+        s2p::TcpSocket s1 = listener.Accept(nullptr, 2500);
         if (s1.IsValid()) {
             s1.SetCrypto(cryptoR, s2p::CryptoChannel::ControlTcp, false);
             s2p::PacketHeader h{};
             std::vector<uint8_t> p;
             if (s1.RecvPacket(h, p) &&
-                h.type == static_cast<uint16_t>(s2p::MsgType::KvmClipboard) &&
+                h.type == static_cast<uint16_t>(s2p::MsgType::RequestKeyframe) &&
                 h.reserved == 4242 &&
                 p == std::vector<uint8_t>{ 0xDE, 0xAD, 0xBE, 0xEF }) {
                 encSrvOk.store(true);
             }
             s1.Close();
         }
-        s2p::TcpSocket s2 = listener.Accept(2500);
+        s2p::TcpSocket s2 = listener.Accept(nullptr, 2500);
         if (s2.IsValid()) {
             s2.SetCrypto(cryptoR, s2p::CryptoChannel::ControlTcp, false);
             s2p::PacketHeader h{};
@@ -2607,7 +2607,7 @@ void TestLanCryptoAndEncryptedSockets() {
     CHECK(cli.Connect("127.0.0.1", encPort, 2000), "Encrypted loopback connect #1 failed");
     cli.SetCrypto(cryptoS, s2p::CryptoChannel::ControlTcp, true);
     const std::vector<uint8_t> payload{ 0xDE, 0xAD, 0xBE, 0xEF };
-    CHECK(cli.SendPacket(s2p::MsgType::KvmClipboard, payload.data(), static_cast<uint32_t>(payload.size()), 4242),
+    CHECK(cli.SendPacket(s2p::MsgType::RequestKeyframe, payload.data(), static_cast<uint32_t>(payload.size()), 4242),
           "Encrypted TcpSocket::SendPacket failed");
     cli.Close();
 

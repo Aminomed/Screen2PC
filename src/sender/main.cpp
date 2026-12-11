@@ -2492,7 +2492,7 @@ void HandleUiClick(HWND hwnd, const s2p::d2d::UiInteractionResult& res) {
                 << L" | FEC Level: " << static_cast<int>(st.fecLevel)
                 << L" | QoS Limit: " << st.fileQosLimitBps << L" B/s\r\n";
             for (const auto& s : st.streams) {
-                rep << L"Stream #" << s.index << L": " << s.width << L"x" << s.height
+                rep << L"Stream #" << s.monitorIndex << L": " << s.width << L"x" << s.height
                     << L" | " << s.codecName << L" | " << s.fps << L" FPS | Enc "
                     << s.avgEncodeMs << L" ms | Jitter " << s.networkJitterMs << L" ms\r\n";
             }
