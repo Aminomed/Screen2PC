@@ -2779,6 +2779,7 @@ void TestAudioAdpcmAndDynamicFecQos() {
     vh.frameIndex = 99;
     vh.codec = static_cast<uint8_t>(s2p::CodecType::Auto);
     std::vector<uint8_t> videoData(12000, 0x5A);
+    vh.dataSize = static_cast<uint32_t>(videoData.size());
     std::vector<std::vector<uint8_t>> shards;
     size_t parCnt = 0;
     CHECK(fecTx.BuildPackets(0, 99, false, vh, videoData.data(), videoData.size(),
@@ -2967,8 +2968,25 @@ void TestDiagnosticBundleAndKvmHardening() {
 
     // 5. Spatial Monitor Diagram Layout
     std::vector<s2p::MonitorDesc> mons(2);
-    mons[0] = { 0, 0, 0, 2560, 1440, 2560, 1440, true };
-    mons[1] = { 1, 2560, 180, 4480, 1260, 1920, 1080, false };
+    mons[0].index = 0;
+    mons[0].width = 2560;
+    mons[0].height = 1440;
+    mons[0].refreshHz = 144;
+    mons[0].left = 0;
+    mons[0].top = 0;
+    mons[0].right = 2560;
+    mons[0].bottom = 1440;
+    mons[0].isPrimary = 1;
+
+    mons[1].index = 1;
+    mons[1].width = 1920;
+    mons[1].height = 1080;
+    mons[1].refreshHz = 60;
+    mons[1].left = 2560;
+    mons[1].top = 180;
+    mons[1].right = 4480;
+    mons[1].bottom = 1260;
+    mons[1].isPrimary = 0;
     auto boxes = s2p::ComputeMonitorDiagramLayout(mons, 10.0f, 20.0f, 400.0f, 140.0f, 10.0f, 2u);
     CHECK(boxes.size() == 2, "Expected 2 scaled monitor boxes");
     for (const auto& b : boxes) {
